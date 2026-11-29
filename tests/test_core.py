@@ -187,7 +187,7 @@ def _engine_core(sample_home, monkeypatch, urls):
     monkeypatch.setattr(core.engine, "running", lambda: state["on"])
     monkeypatch.setattr(core, "status", lambda: Status(True, "ok") if state["on"] else Status(False, ENGINE_DOWN))
 
-    def fake_build(s, engine_url=None):
+    def fake_build(s, role_name, engine_url=None, can_think=True):
         built.append(engine_url)
         return ScriptedModel(answer=CITES)
     monkeypatch.setattr(app, "build_model", fake_build)

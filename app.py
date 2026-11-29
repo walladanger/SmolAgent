@@ -638,6 +638,7 @@ class Library:
 
 # ===== AGENT =====
 import keyring  # noqa: E402
+import requests  # noqa: E402
 from smolagents import LiteLLMModel, Model, Tool, ToolCallingAgent  # noqa: E402
 from smolagents.monitoring import LogLevel  # noqa: E402
 
@@ -741,14 +742,86 @@ def _point_litellm_at(base: str | None) -> None:
         os.environ["OLLAMA_API_BASE"] = base
 
 
-def build_model(s: Settings, engine_url: str | None = None) -> Model:
-    if s.provider == "engine":
-        _point_litellm_at(engine_url)
-        return LiteLLMModel(model_id=f"ollama_chat/{s.engine_model}", api_base=engine_url, num_ctx=s.num_ctx)
-    if s.provider == "ollama":
-        _point_litellm_at(s.ollama_url)
-        return LiteLLMModel(model_id=f"ollama_chat/{s.ollama_model}", api_base=s.ollama_url, num_ctx=s.num_ctx)
-    return LiteLLMModel(model_id=s.cloud_model, api_key=keyring.get_password("SmolAgent", "cloud_api_key"))
+@dataclass(frozen=True)
+class CloudProvider:
+    label: str
+    prefix: str
+    key_user: str
+    models_url: str
+
+
+CLOUD_PROVIDERS: dict[str, CloudProvider] = {
+    "anthropic": CloudProvider("Anthropic (Claude)", "anthropic/", "anthropic_api_key",
+                               "https://api.anthropic.com/v1/models?limit=1000"),
+    "openai": CloudProvider("OpenAI", "openai/", "openai_api_key", "https://api.openai.com/v1/models"),
+    "gemini": CloudProvider("Google Gemini", "gemini/", "gemini_api_key",
+                            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"),
+}
+_OPENAI_DENY = ("embedding", "tts", "whisper", "dall-e", "moderation", "realtime", "transcribe", "audio",
+                "image", "search")
+
+
+class CloudError(Exception):
+    """A cloud provider problem with a message fit to show the user."""
+
+
+def cloud_key(provider: str) -> str | None:
+    try:
+        return keyring.get_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user) or None
+    except Exception:  # noqa: BLE001 - keyring backends raise assorted errors
+        return None
+
+
+def set_cloud_key(provider: str, key: str) -> None:
+    keyring.set_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user, key)
+
+
+def list_cloud_models(provider: str, key: str, get: Callable = requests.get, timeout: float = 10) -> list[str]:
+    """Model ids the key can use, sorted and de-duplicated."""
+    p = CLOUD_PROVIDERS[provider]
+    if provider == "anthropic":
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    elif provider == "openai":
+        headers = {"Authorization": f"Bearer {key}"}
+    else:
+        headers = {"x-goog-api-key": key}
+    try:
+        r = get(p.models_url, headers=headers, timeout=timeout)
+        if r.status_code in (401, 403):
+            raise CloudError(f"{p.label} rejected the API key.")
+        r.raise_for_status()
+        data = r.json()
+        if provider == "gemini":
+            ids = [m["name"].removeprefix("models/") for m in data.get("models", [])
+                   if "generateContent" in m.get("supportedGenerationMethods", [])]
+        else:
+            ids = [m["id"] for m in data.get("data", [])]
+            if provider == "openai":
+                ids = [i for i in ids if not any(d in i for d in _OPENAI_DENY)]
+    except CloudError:
+        raise
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as e:
+        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        raise CloudError(f"Couldn't reach {p.label}: {why}") from e
+    return sorted(set(ids))
+
+
+def build_model(s: Settings, role_name: str, engine_url: str | None = None, can_think: bool = True) -> Model:
+    """LiteLLM model for one role. Local roles always carry keep_alive=-1 and num_ctx; reasoning_effort is
+    sent only when `can_think` (the model reports the "thinking" capability). Cloud roles send neither."""
+    provider, model, think = role(s, role_name)
+    if provider in CLOUD_PROVIDERS:
+        cp = CLOUD_PROVIDERS[provider]
+        key = cloud_key(provider)
+        if not key:
+            raise CloudError(f"No {cp.label} API key set. Add an API key in Settings.")
+        return LiteLLMModel(model_id=cp.prefix + model, api_key=key)
+    base = engine_url if s.provider == "engine" else s.ollama_url
+    _point_litellm_at(base)
+    kw: dict = {"num_ctx": s.num_ctx, "keep_alive": -1}
+    if can_think:
+        kw["reasoning_effort"] = "high" if think else "none"
+    return LiteLLMModel(model_id=f"ollama_chat/{model}", api_base=base, **kw)
 
 
 def build_agent(library: "Library", model: Model) -> ToolCallingAgent:
@@ -1825,7 +1898,7 @@ class Core:
             st = self.status()
             if not st.ok:
                 raise EngineError(st.text)
-            self._model = build_model(s, url)
+            self._model = build_model(s, "thorough", url)
             self._model_key = (s.provider, url)
             return self._model
 
@@ -2619,7 +2692,7 @@ def _agent_roundtrip(library: "Library") -> None:
     try:
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
         url = f"http://127.0.0.1:{server.server_address[1]}"
-        model = build_model(Settings(provider="ollama", ollama_url=url, ollama_model="selftest"))
+        model = build_model(Settings(provider="ollama", ollama_url=url, thorough_model="selftest"), "thorough")
         agent = build_agent(library, model)
         searched, answer = False, None
         for item in agent.run(ENGINE_SELFTEST_QUESTION, stream=True):
@@ -2707,6 +2780,7 @@ def _engine_selftest_body(model: str) -> None:
                 raise AssertionError(f"pulling {model} didn't finish (last status: {last!r})")
             s = core.get_settings()
             s.provider, s.engine_model = "engine", model
+            s.thorough_model = s.quick_model = model
             core.set_settings(s)
             step("indexing the sample PDF")
             core.index_folder(str(folder))
