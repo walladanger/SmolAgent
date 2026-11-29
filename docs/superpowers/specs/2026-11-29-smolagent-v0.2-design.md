@@ -21,7 +21,7 @@ Make SmolAgent fast and accurate on Warwick's rig:
 | Why Ollama | Already built and verified on Windows CI (renamed exe, own port, Job Object). Ollama ≥0.30 runs on llama.cpp internally. It puts a model on one GPU if it fits, otherwise spreads it across the allowed GPUs, which covers Thorough-on-both plus Quick-on-one with no new engine code. | Claude |
 | Models drive | Local NVMe today. May move to SATA. | Warwick |
 | Swapping | Model swapping must be switchable off for SATA. | Warwick |
-| GPUs | The 4070 is never used. The user can pick GPUs and choose CPU only. | Warwick |
+| GPUs | The user can pick GPUs and choose CPU only. Every GPU is used by default; Warwick unticks the 4070 once and it stays off. | Warwick |
 | Cloud | Anthropic (Claude), OpenAI, Google Gemini, with live model lists. | Warwick |
 | Presets | A, B and C are all available. | Warwick |
 
@@ -31,8 +31,12 @@ Make SmolAgent fast and accurate on Warwick's rig:
    - Lists each NVIDIA GPU from `nvidia-smi`: name, VRAM, PCIe gen/width, whether a display is attached, and UUID. Each GPU has a checkbox.
    - A **CPU only** option.
    - Applied as `CUDA_VISIBLE_DEVICES=<UUIDs>`, or `-1` for CPU only. Unticked GPUs are invisible to the engine.
-   - **Rule:** a GPU with a display attached starts unticked. That is the 4070.
-   - SmolAgent never ticks a GPU by itself. A newly detected GPU starts unticked, and the selection is saved by UUID.
+   - **Rule** (changed per Warwick: must work on single-GPU PCs and on changed setups):
+     - **First run:** every detected GPU is ticked. One GPU just works.
+     - **Your choices stick:** ticks are saved by UUID, so a GPU you untick (the 4070) stays unticked through restarts, driver updates and slot moves.
+     - **GPU added later:** ticked, with a one-time banner: "New GPU found: <name>. In use. Change in Settings → GPUs."
+     - **Saved GPUs gone** (e.g. the app was copied to another PC): if none of the ticked GPUs are present, use all detected GPUs and show a banner saying so.
+     - **Monitor badge:** a GPU driving a monitor shows a 🖥 badge in the list, as information only. It is never auto-unticked.
    - Changing the selection restarts the engine, which reloads the models.
 2. **Model roles: Thorough and Quick.**
    - Each role has a model and a thinking switch. Defaults: Thorough has thinking on; Quick has thinking off.
@@ -99,7 +103,7 @@ Make SmolAgent fast and accurate on Warwick's rig:
 
 ## 6. Verify during build / on Warwick's PC
 
-- On Windows, `nvidia-smi --query-gpu=display_active` reports the 4070 as having a display attached. If not, fall back to: a GPU on a PCIe x1 link starts unticked.
+- On Windows, `nvidia-smi --query-gpu=display_active` marks the 4070, which drives the badge only. If it doesn't, show no badge.
 - Preset A really stays fully on the two 3090s at 32K context, with both models resident.
 - Thorough `27b-q8_0` vs `27b-mtp-q8_0` (multi-token prediction): benchmark both and keep the faster if quality holds.
 - Inkling-2-Mini via `hf.co/…` loads and passes the tools check.
