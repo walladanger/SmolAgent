@@ -458,3 +458,74 @@ def test_engine_action_install_when_installed_says_so(tmp_home, monkeypatch):
     monkeypatch.setattr(core.engine, "installed_version", lambda: "v0.40.9")
     monkeypatch.setattr(core.engine, "install", lambda *a, **k: pytest.fail("no reinstall"))
     assert list(engine_action(core, "install"))[-1] == "Engine v0.40.9 is already installed."
+
+
+# ---- I7(a) / M14: page-level progress names the file being read ----
+def test_progress_text_page_level():
+    assert app._progress_text("a.pdf", 0, 2, 3, 40) == "Indexing a.pdf — page 3/40 (1/2 files)"
+    assert app._progress_text("a.pdf", 1, 2) == "Indexing a.pdf (1/2)"
+
+
+def test_index_run_and_first_run_show_page_progress(tmp_home, sample_folder, monkeypatch):
+    import threading
+    core = app.Core(home=tmp_home)
+    gate = threading.Event()
+
+    def fake_index(folder, progress=None):
+        progress("b.pdf", 1, 2, 7, 40)
+        gate.wait(5)
+        return app.IndexReport([], [], [], [], [])
+
+    monkeypatch.setattr(core, "index_folder", fake_index)
+    job = IndexJob(core)
+    job.start(str(sample_folder))
+    end = time.time() + 5
+    while "page" not in job.text and time.time() < end:
+        time.sleep(0.02)
+    assert job.text == "Indexing b.pdf — page 7/40 (2/2 files)"
+    gate.set()
+    frames = list(index_run(core, str(sample_folder)))
+    assert ("Indexing b.pdf — page 7/40 (2/2 files)" in [f[0] for f in frames])
+
+
+def test_index_run_real_folder_reports_pages(tmp_home, sample_folder, monkeypatch):
+    seen = []
+    real = app._progress_text
+    monkeypatch.setattr(app, "_progress_text", lambda *a: seen.append(a) or real(*a))
+    list(index_run(app.Core(home=tmp_home), str(sample_folder)))
+    assert ("sample.pdf", 0, 1, 2, 2) in seen and ("sample.pdf", 1, 1) in seen
+
+
+# ---- I9: every startup re-runs the (cheap, incremental) index ----
+def test_background_startup_reindexes_non_empty_library(sample_home, monkeypatch):
+    import threading
+    from conftest import ScriptedModel
+    folder = sample_home.parent / "pdfs"  # where sample_home was indexed from
+    core = app.Core(home=sample_home, model=ScriptedModel())
+    s = core.get_settings()
+    s.provider, s.pdf_folder = "cloud", str(folder)
+    core.set_settings(s)
+    assert core.library.page_counts()
+    calls, gate = [], threading.Event()
+    real = core.index_folder
+
+    def spy(f, progress=None):
+        calls.append(f)
+        gate.wait(5)
+        return real(f, progress)
+
+    monkeypatch.setattr(core, "index_folder", spy)
+    job = IndexJob(core)
+    app._background_startup(core, job)
+    try:
+        end = time.time() + 5
+        while not calls and time.time() < end:
+            time.sleep(0.02)
+        assert calls == [str(folder)] and job.active()
+        assert selected_tab(job) == "chat"  # not a first run: stay on Chat
+    finally:
+        gate.set()
+    end = time.time() + 30
+    while job.active() and time.time() < end:
+        time.sleep(0.05)
+    assert "Added 0, updated 0, removed 0, skipped 0." in job.log

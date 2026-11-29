@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -115,7 +116,10 @@ def _norm(s: str) -> str:
     return "".join(s.upper().split())
 
 
-def extract_pages(pdf_path: Path, rel_name: str, ocr: Callable[[bytes], list[str]] = ocr_png) -> Iterator[Page]:
+def extract_pages(pdf_path: Path, rel_name: str, ocr: Callable[[bytes], list[str]] = ocr_png,
+                  on_page: Callable[[int, int], None] | None = None) -> Iterator[Page]:
+    """Yield each page's text (+ OCR diagram text). on_page(done, pages) is called once the file is
+    open (done=0) and after each page is read."""
     import pymupdf as fitz
 
     try:
@@ -125,6 +129,9 @@ def extract_pages(pdf_path: Path, rel_name: str, ocr: Callable[[bytes], list[str
     with doc:
         if doc.needs_pass or doc.is_encrypted:
             raise IngestError(f"{rel_name} is encrypted")
+        n = doc.page_count
+        if on_page:
+            on_page(0, n)
         for i, page in enumerate(doc):
             text = page.get_text().strip()
             has_images = bool(page.get_images())
@@ -134,6 +141,8 @@ def extract_pages(pdf_path: Path, rel_name: str, ocr: Callable[[bytes], list[str
                 layer = _norm(text)
                 lines = [ln for ln in ocr(png) if _norm(ln) and _norm(ln) not in layer]
                 diagram_text = "\n".join(lines)
+            if on_page:
+                on_page(i + 1, n)
             yield Page(rel_name, i + 1, text, diagram_text, has_images)
 
 
@@ -285,12 +294,37 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _list_pdfs(folder: Path) -> dict[str, Path]:
+    """Every PDF under `folder`, keyed by its posix path relative to it. Any listing error aborts the
+    run: Path.rglob silently skips a folder it can't read, and its files would then be purged."""
+    def fail(e: OSError) -> None:
+        raise IngestError(f"Can't read {e.filename or folder}: {e.strerror or e}") from e
+
+    out: dict[str, Path] = {}
+    for dirpath, _dirs, names in os.walk(folder, onerror=fail):
+        for name in names:
+            if name.lower().endswith(".pdf"):
+                p = Path(dirpath) / name
+                out[p.relative_to(folder).as_posix()] = p
+    return out
+
+
+def _wants_pages(progress: Callable) -> bool:
+    """True if an index progress callback accepts the page-level form (file, done, total, page, pages)."""
+    try:
+        inspect.signature(progress).bind("", 0, 0, 0, 0)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 class Library:
     def __init__(self, home: Path, embedder: Embedder) -> None:
         self.home = Path(home)
         self.home.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()  # database access
+        self._index_lock = threading.Lock()  # one index_folder() run at a time
         self._db = sqlite3.connect(self.home / "index.db", check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(_SCHEMA)
@@ -305,32 +339,58 @@ class Library:
 
     # -- indexing ---------------------------------------------------------
 
-    def index_folder(self, folder: Path, progress: Callable[[str, int, int], None] | None = None) -> IndexReport:
+    def index_folder(self, folder: Path, progress: Callable[..., None] | None = None) -> IndexReport:
+        """Index new and changed PDFs under `folder` and purge the ones that are gone.
+
+        progress(file, done, total) is called after each file. A callback that also accepts
+        (page, pages) is called while a file is read too: progress(file, done, total, page, pages),
+        where `done` counts the files already finished and page 0 means the file was just opened.
+        Raises IngestError, leaving the index unchanged, if the folder is missing, can't be fully
+        listed, or holds no PDFs while the index has some. Listing and hashing run without the
+        library lock; only database reads and writes take it."""
         folder = Path(folder)
-        report = IndexReport([], [], [], [], [])
-        on_disk = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*")
-                   if p.is_file() and p.suffix.lower() == ".pdf"}
+        if not folder.is_dir():
+            raise IngestError(f"PDF folder not found: {folder}")
+        with self._index_lock:  # one run at a time (startup indexing vs the Index now button)
+            return self._index(folder, progress)
+
+    def _index(self, folder: Path, progress: Callable[..., None] | None) -> IndexReport:
+        on_disk = _list_pdfs(folder)
         with self._lock:
-            known = {r[0]: r[1:] for r in self._db.execute("SELECT file, sha256, mtime FROM files")}
-            for gone in sorted(set(known) - set(on_disk)):
-                self._delete_file(gone)
-                report.removed.append(gone)
-            todo: list[tuple[str, Path, str, float, bool]] = []
-            for rel in sorted(on_disk):
-                path = on_disk[rel]
+            known = {r[0]: r[1:] for r in self._db.execute("SELECT file, sha256, mtime, path FROM files")}
+        if known and not on_disk:
+            raise IngestError(f"No PDFs found in {folder}; index left unchanged.")
+        report = IndexReport([], [], [], [], [])
+        gone = sorted(set(known) - set(on_disk))
+        if gone:
+            with self._lock:
+                for rel in gone:
+                    self._delete_file(rel)
+            report.removed += gone
+        todo: list[tuple[str, Path, str, float, bool]] = []
+        for rel in sorted(on_disk):
+            path, old = on_disk[rel], known.get(rel)
+            try:  # an unreadable file is skipped; the rest of the run goes on
                 mtime = path.stat().st_mtime
-                old = known.get(rel)
-                if old and old[1] == mtime:
-                    continue
-                digest = _sha256(path)
-                if old and old[0] == digest:
-                    self._db.execute("UPDATE files SET mtime=?, path=? WHERE file=?", (mtime, str(path), rel))
-                    continue
-                todo.append((rel, path, digest, mtime, old is not None))
-            self._cache = None
-        for i, (rel, path, digest, mtime, existed) in enumerate(todo, 1):
+                digest = None if old and old[1] == mtime else _sha256(path)
+            except Exception as e:
+                report.skipped.append((rel, f"{type(e).__name__}: {e}"))
+                continue
+            if old and digest in (None, old[0]):  # same content: keep mtime and path current
+                if (old[1], old[2]) != (mtime, str(path)):  # e.g. the folder was moved or re-lettered
+                    with self._lock:
+                        self._db.execute("UPDATE files SET mtime=?, path=? WHERE file=?", (mtime, str(path), rel))
+                continue
+            todo.append((rel, path, digest, mtime, old is not None))
+        pages_cb = progress if progress is not None and _wants_pages(progress) else None
+        total = len(todo)
+        for done, (rel, path, digest, mtime, existed) in enumerate(todo):
+            on_page = None
+            if pages_cb is not None:
+                def on_page(page: int, pages: int, rel=rel, done=done) -> None:
+                    pages_cb(rel, done, total, page, pages)
             try:
-                pages = list(extract_pages(path, rel))
+                pages = list(extract_pages(path, rel, on_page=on_page))
                 chunks = [c for p in pages for c in chunk_page(p)]
                 embs = self.embedder.embed_docs([c.text for c in chunks])
                 self._write_file(rel, path, digest, mtime, pages, chunks, embs)
@@ -342,7 +402,7 @@ class Library:
                 report.no_text_pages += [(rel, p.page) for p in pages
                                          if not p.text.strip() and not p.diagram_text.strip()]
             if progress:
-                progress(rel, i, len(todo))
+                progress(rel, done + 1, total)
         return report
 
     def _delete_file(self, rel: str) -> None:
@@ -1522,14 +1582,17 @@ def _theme(name: str) -> "gr.themes.ThemeClass":
     return THEMES.get(name, THEMES["Soft"])()
 
 
-def _run_bg(work: Callable[[Callable[[str, int, int], None]], object]) -> Iterator[tuple[str, object]]:
-    """Run work(progress) on a thread. Yields ("progress", (name, done, total)) at most ~5x a second,
-    then ("done", result) or ("error", exception)."""
+def _run_bg(work: Callable[[Callable[..., None]], object]) -> Iterator[tuple[str, object]]:
+    """Run work(progress) on a thread. Yields ("progress", <the args progress was called with>) at most
+    ~5x a second, then ("done", result) or ("error", exception)."""
     q: queue.Queue = queue.Queue()
+
+    def progress(*payload) -> None:  # (name, done, total[, page, pages]) or a one-item phase text
+        q.put(("progress", payload))
 
     def target() -> None:
         try:
-            q.put(("done", work(lambda name, done, total: q.put(("progress", (name, done, total))))))
+            q.put(("done", work(progress)))
         except Exception as e:
             q.put(("error", e))
 
@@ -1720,18 +1783,22 @@ def _report_text(r: IndexReport) -> str:
     return "\n".join(out)
 
 
-def _progress_text(name: str, done: int, total: int) -> str:
-    return f"Indexing {name} ({done}/{total})"
+def _progress_text(name: str, done: int, total: int, page: int | None = None, pages: int | None = None) -> str:
+    """After a file: "Indexing a.pdf (1/2)". While one is read: "Indexing b.pdf — page 3/40 (2/2 files)"."""
+    if page is None:
+        return f"Indexing {name} ({done}/{total})"
+    return f"Indexing {name} — page {page}/{pages} ({done + 1}/{total} files)"
 
 
 class IndexJob:
-    """A background index run (first-run indexing). The UI polls text/log; progress text and the
-    summary use the same formatters as the Index now button."""
+    """A background index run (at startup). The UI polls text/log; progress text and the summary use
+    the same formatters as the Index now button. first_run: the library was empty when it started."""
 
     def __init__(self, core: Core):
         self.core = core
         self.text = ""
         self.log = ""
+        self.first_run = False
         self._thread: threading.Thread | None = None
         self._finished_unseen = False
 
@@ -1742,16 +1809,21 @@ class IndexJob:
         was, self._finished_unseen = self._finished_unseen, False
         return was
 
-    def start(self, folder: str) -> None:
+    def start(self, folder: str, first_run: bool = True) -> None:
         if self.active():
             return
+        self.first_run = first_run
         self.text, self.log = "Indexing…", ""
         self._thread = threading.Thread(target=self._run, args=(folder,), name="first-index", daemon=True)
         self._thread.start()
 
     def _run(self, folder: str) -> None:
         try:
-            report = self.core.index_folder(folder, lambda n, d, t: setattr(self, "text", _progress_text(n, d, t)))
+            def on_progress(name: str, done: int, total: int, page: int | None = None,
+                            pages: int | None = None) -> None:
+                self.text = _progress_text(name, done, total, page, pages)
+
+            report = self.core.index_folder(folder, on_progress)
             self.text, self.log = "Done.", _report_text(report)
         except Exception as e:
             self.text = f"Indexing failed: {_one_line(e)}"
@@ -1770,7 +1842,7 @@ def index_view(core: Core, job: IndexJob):
 
 def selected_tab(job: IndexJob) -> str:
     """The tab to open on: Library while a first-run index is running, else Chat."""
-    return "library" if job.active() else "chat"
+    return "library" if job.active() and job.first_run else "chat"
 
 
 def index_run(core: Core, folder: str) -> Iterator[tuple[str, str, str]]:
@@ -1786,8 +1858,7 @@ def index_run(core: Core, folder: str) -> Iterator[tuple[str, str, str]]:
     yield "Indexing…", _stats_text(core), ""
     for kind, payload in _run_bg(lambda progress: core.index_folder(folder, progress)):
         if kind == "progress":
-            name, done, total = payload
-            yield _progress_text(name, done, total), _stats_text(core), ""
+            yield _progress_text(*payload), _stats_text(core), ""
         elif kind == "error":
             yield f"Indexing failed: {_one_line(payload)}", _stats_text(core), ""
         else:
@@ -2258,21 +2329,22 @@ def _free_port() -> int:
 
 
 def _background_startup(core: Core, job: IndexJob) -> None:
-    """Thread A: install then start the engine. Thread B: first-run indexing. They run in parallel."""
+    """Thread A: install (if needed) then start the engine. Thread B: index the PDF folder. They run in
+    parallel. Indexing runs at every startup: it is incremental (cheap once done) and so also resumes
+    an interrupted first run. The UI opens on the Library tab only when the library was empty."""
     s = core.get_settings()
 
     def engine_job() -> None:
         try:
-            if core.engine.installed_version() is None:
-                core.install_engine()
+            core.install_engine()  # a no-op when the engine is installed
             core.start_engine()
         except Exception as e:
             print(f"engine startup failed: {_one_line(e)}", file=sys.stderr)
 
     if s.provider == "engine":
         threading.Thread(target=engine_job, name="engine-startup", daemon=True).start()
-    if s.pdf_folder and Path(s.pdf_folder).is_dir() and not core.library.page_counts():
-        job.start(s.pdf_folder)
+    if s.pdf_folder and Path(s.pdf_folder).is_dir():
+        job.start(s.pdf_folder, first_run=not core.library.page_counts())
 
 
 def main(argv: list[str] | None = None) -> int:

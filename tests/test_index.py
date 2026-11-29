@@ -28,8 +28,9 @@ def test_diagram_label_search(lib_with_sample):
     assert lib_with_sample.diagram_pages("sample.pdf") == {2}
 
 
-def test_incremental_reindex(tmp_path, embedder, _sample_pdf):
-    folder = _folder(tmp_path, (_sample_pdf, "sample.pdf"))
+def test_incremental_reindex(tmp_path, embedder, _sample_pdf, corrupt_pdf):
+    # bad.pdf keeps the folder non-empty: an empty folder never purges the index (I1)
+    folder = _folder(tmp_path, (_sample_pdf, "sample.pdf"), (corrupt_pdf, "bad.pdf"))
     lib = app.Library(tmp_path / "home", embedder)
     assert lib.index_folder(folder).added == ["sample.pdf"]
     r = lib.index_folder(folder)
@@ -175,3 +176,119 @@ def test_library_close_releases_db_files(lib_with_sample):
     assert not home.exists()
     with pytest.raises(sqlite3.ProgrammingError):
         lib_with_sample.page_counts()
+
+
+# ---- final fix wave: I1 (never purge on a listing failure) ----
+import os  # noqa: E402
+import threading  # noqa: E402
+
+
+def test_missing_folder_raises_and_keeps_index(lib_with_sample, tmp_path):
+    with pytest.raises(app.IngestError, match="not found"):
+        lib_with_sample.index_folder(tmp_path / "gone")
+    assert lib_with_sample.page_counts() == {"sample.pdf": 2}
+
+
+def test_listing_error_mid_walk_aborts_before_purging(tmp_path, embedder, _sample_pdf, monkeypatch):
+    folder = _folder(tmp_path, (_sample_pdf, "a.pdf"))
+    (folder / "sub").mkdir()
+    shutil.copy(_sample_pdf, folder / "sub" / "b.pdf")
+    lib = app.Library(tmp_path / "home", embedder)
+    assert sorted(lib.index_folder(folder).added) == ["a.pdf", "sub/b.pdf"]
+    real = os.scandir
+
+    def flaky(path="."):
+        if os.path.basename(os.fspath(path)) == "sub":
+            raise PermissionError(13, "Permission denied", os.fspath(path))  # an SMB hiccup
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", flaky)
+    with pytest.raises(app.IngestError, match="sub"):
+        lib.index_folder(folder)
+    assert sorted(lib.page_counts()) == ["a.pdf", "sub/b.pdf"]
+
+
+def test_empty_folder_with_existing_index_is_refused(lib_with_sample, tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(app.IngestError) as ei:
+        lib_with_sample.index_folder(empty)
+    assert str(ei.value) == f"No PDFs found in {empty}; index left unchanged."
+    assert lib_with_sample.page_counts() == {"sample.pdf": 2}
+
+
+# ---- I2 (moved folder updates paths) ----
+def test_moved_folder_updates_paths_and_render_works(tmp_path, embedder, _sample_pdf, monkeypatch):
+    monkeypatch.setenv("SMOLAGENT_HOME", str(tmp_path / "data"))
+    old = _folder(tmp_path, (_sample_pdf, "sample.pdf"))
+    lib = app.Library(tmp_path / "home", embedder)
+    lib.index_folder(old)
+    new = tmp_path / "moved"
+    shutil.copytree(old, new)  # copy2: mtimes preserved, so the mtime shortcut applies
+    shutil.rmtree(old)
+    r = lib.index_folder(new)
+    assert r.added == r.updated == r.removed == []
+    assert lib.pdf_path("sample.pdf") == new / "sample.pdf"
+    assert app.render_page(lib, "sample.pdf", 1).read_bytes()[:4] == b"\x89PNG"
+
+
+# ---- I3 (one unreadable file is skipped, not fatal) ----
+def test_unreadable_file_is_skipped_others_indexed(tmp_path, embedder, _sample_pdf, monkeypatch):
+    folder = _folder(tmp_path, (_sample_pdf, "a.pdf"), (_sample_pdf, "b.pdf"))
+    real = app._sha256
+
+    def picky(path):
+        if path.name == "a.pdf":
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+
+    monkeypatch.setattr(app, "_sha256", picky)
+    lib = app.Library(tmp_path / "home", embedder)
+    r = lib.index_folder(folder)
+    assert r.added == ["b.pdf"]
+    assert r.skipped == [("a.pdf", "PermissionError: [Errno 13] Permission denied")]
+    assert list(lib.page_counts()) == ["b.pdf"]
+
+
+# ---- I7 (page-level progress; lock not held while hashing) ----
+def test_page_level_progress_events(tmp_path, embedder, _sample_pdf):
+    folder = _folder(tmp_path, (_sample_pdf, "sample.pdf"))
+    events = []
+    app.Library(tmp_path / "home", embedder).index_folder(
+        folder, lambda f, d, t, page=None, pages=None: events.append((f, d, t, page, pages)))
+    assert events == [("sample.pdf", 0, 1, 0, 2), ("sample.pdf", 0, 1, 1, 2), ("sample.pdf", 0, 1, 2, 2),
+                      ("sample.pdf", 1, 1, None, None)]
+
+
+def test_three_arg_progress_callbacks_still_work(tmp_path, embedder, _sample_pdf):
+    folder = _folder(tmp_path, (_sample_pdf, "sample.pdf"))
+    events = []
+    app.Library(tmp_path / "home", embedder).index_folder(folder, lambda f, d, t: events.append((f, d, t)))
+    assert events == [("sample.pdf", 1, 1)]
+
+
+def test_lock_not_held_while_hashing(lib_with_sample, tmp_path, _sample_pdf, monkeypatch):
+    folder = _folder(tmp_path, (_sample_pdf, "slow.pdf"))
+    shutil.copy(_sample_pdf, folder / "sample.pdf")
+    hashing, done = threading.Event(), threading.Event()
+    real = app._sha256
+
+    def slow(path):
+        if path.name == "slow.pdf":
+            hashing.set()
+            done.wait(10)
+        return real(path)
+
+    monkeypatch.setattr(app, "_sha256", slow)
+    t = threading.Thread(target=lib_with_sample.index_folder, args=(folder,))
+    t.start()
+    try:
+        assert hashing.wait(10)
+        got = []
+        reader = threading.Thread(target=lambda: got.append(lib_with_sample.page_counts()))
+        reader.start()
+        reader.join(3)
+        assert got == [{"sample.pdf": 2}], "page_counts() blocked while a file was being hashed"
+    finally:
+        done.set()
+        t.join(60)
