@@ -897,9 +897,11 @@ def resolve_gpus(s: Settings, detected: list[GpuInfo]) -> GpuChoice:
     """Which GPUs the engine may use. Pure: returns a new Settings, never edits `s` or shares its lists."""
     out = replace(s, gpus=None if s.gpus is None else list(s.gpus), gpus_known=list(s.gpus_known))
     notices: list[str] = []
+    if s.cpu_only:  # explicit choice wins, even when no NVIDIA GPU was detected
+        return GpuChoice("-1", out, notices)
     if not detected:
         return GpuChoice(None, out, notices)
-    if s.cpu_only or s.gpus == []:
+    if s.gpus == []:
         return GpuChoice("-1", out, notices)
     uuids = [g.uuid for g in detected]
     if s.gpus is None:
@@ -1617,6 +1619,7 @@ class Core:
             self._model = None
             keys = ("engine_port", "engine_models_dir", "gpus", "cpu_only", "kv_cache")
             if any(getattr(s, k) != getattr(old, k) for k in keys) and self.engine.running():
+                self.engine.gpu_visible = resolve_gpus(s, self._gpus).visible  # cached detection
                 self.engine.stop()
                 self.engine.start()
 

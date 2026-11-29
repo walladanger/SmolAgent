@@ -355,17 +355,25 @@ def test_core_default_roles_cpu_only_and_no_nvidia(tmp_home, monkeypatch):
 
 
 def test_set_settings_restarts_on_gpu_change(tmp_home, monkeypatch):
-    core = Core(model=ScriptedModel())
+    core = Core(model=ScriptedModel(), detect=lambda: _fake_gpus("aaa", "bbb"))
     calls = []
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: "http://x")
+    core.start_engine()  # caches the detection
     monkeypatch.setattr(core.engine, "running", lambda: True)
     monkeypatch.setattr(core.engine, "stop", lambda: calls.append("stop"))
-    monkeypatch.setattr(core.engine, "start", lambda *a, **k: calls.append("start") or "http://x")
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: calls.append(("start", core.engine.gpu_visible)) or "http://x")
     s = core.get_settings()
     s.theme = "Dark"
     core.set_settings(s)
     assert calls == []
-    for field_, value in (("gpus", ["GPU-aaa"]), ("cpu_only", True), ("kv_cache", "q8_0")):
-        calls.clear()
-        setattr(s, field_, value)
-        core.set_settings(s)
-        assert calls == ["stop", "start"], field_
+    s.gpus = ["GPU-bbb"]
+    core.set_settings(s)
+    assert calls == ["stop", ("start", "GPU-bbb")]
+    calls.clear()
+    s.cpu_only = True
+    core.set_settings(s)
+    assert calls == ["stop", ("start", "-1")]
+    calls.clear()
+    s.cpu_only, s.kv_cache = False, "q8_0"
+    core.set_settings(s)
+    assert calls == ["stop", ("start", "GPU-bbb")]

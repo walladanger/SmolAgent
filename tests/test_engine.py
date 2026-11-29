@@ -395,6 +395,8 @@ def test_resolve_no_nvidia():
     s = Settings()
     c = resolve_gpus(s, [])
     assert c.visible is None and c.settings == s and c.notices == []
+    c = resolve_gpus(Settings(cpu_only=True), [])  # explicit CPU only wins even with nothing detected
+    assert c.visible == "-1" and c.notices == []
 
 
 def test_env_gpu_and_kv(tmp_home, monkeypatch):
