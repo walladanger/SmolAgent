@@ -74,6 +74,7 @@ def save_settings(s: Settings) -> None:
 # ===== INGEST =====
 
 OCR_MIN_TEXT_CHARS = 50
+OCR_MIN_IMAGE_COVER = 0.10  # OCR a page when its images cover at least this share of it (ruling R12)
 OCR_DPI = 200
 
 
@@ -116,6 +117,18 @@ def _norm(s: str) -> str:
     return "".join(s.upper().split())
 
 
+def _image_cover(page) -> float:
+    """Share of the page covered by embedded images (bbox areas clipped to the page, summed, max 1).
+    A header logo covers ~1%; a wiring diagram usually a large part of the page."""
+    import pymupdf as fitz
+
+    area = abs(page.rect)
+    if not area:
+        return 0.0
+    covered = sum(abs(fitz.Rect(info["bbox"]) & page.rect) for info in page.get_image_info())
+    return min(1.0, covered / area)
+
+
 def extract_pages(pdf_path: Path, rel_name: str, ocr: Callable[[bytes], list[str]] = ocr_png,
                   on_page: Callable[[int, int], None] | None = None) -> Iterator[Page]:
     """Yield each page's text (+ OCR diagram text). on_page(done, pages) is called once the file is
@@ -136,7 +149,7 @@ def extract_pages(pdf_path: Path, rel_name: str, ocr: Callable[[bytes], list[str
             text = page.get_text().strip()
             has_images = bool(page.get_images())
             diagram_text = ""
-            if has_images or len(text) < OCR_MIN_TEXT_CHARS:
+            if len(text) < OCR_MIN_TEXT_CHARS or (has_images and _image_cover(page) >= OCR_MIN_IMAGE_COVER):
                 png = page.get_pixmap(dpi=OCR_DPI).tobytes("png")
                 layer = _norm(text)
                 lines = [ln for ln in ocr(png) if _norm(ln) and _norm(ln) not in layer]
