@@ -1711,7 +1711,6 @@ PAGE_ZOOM = 1.5
 EMPTY_LIBRARY_TEXT = "No manuals indexed yet. Add your PDF folder in the Library tab."
 NO_ENGINE_TEXT = "Engine isn't installed. Click Install engine in Settings."
 ENGINE_STOPPED_TEXT = "Engine isn't running. Click Start engine in Settings."
-NO_MODEL_TEXT = "No model installed yet. Click Pull recommended model."
 ENGINE_STARTING_TEXT = "Starting the engine…"
 ENGINE_BUSY_TEXT = "Engine is already {job}."  # job: installing | updating | starting
 STATUS_TIMEOUT = 2  # seconds; every network call in status() is bounded by this
@@ -1722,6 +1721,7 @@ class Event:
     kind: str  # "step" | "answer" | "error"
     text: str
     pages: list[tuple[str, int, Path]] = field(default_factory=list)
+    header: str = ""  # "answer" events: who answered, e.g. "Thorough · qwen3:8b · thinking on"
 
 
 @dataclass
@@ -1768,7 +1768,8 @@ class Core:
     """The only thing the UI talks to. Construction never starts the engine or touches the network."""
 
     def __init__(self, home: Path | None = None, model: Model | None = None, engine: "Engine | None" = None,
-                 detect: Callable[[], list[GpuInfo]] = detect_gpus):
+                 detect: Callable[[], list[GpuInfo]] = detect_gpus,
+                 models_by_role: dict[str, Model] | None = None):
         self.home = Path(home) if home is not None else data_dir()
         self.settings = load_settings()
         self.library = Library(self.home, Embedder())  # Embedder loads its model on first use
@@ -1776,9 +1777,14 @@ class Core:
         self._detect = detect  # test seam; only called from start_engine
         self._gpus: list[GpuInfo] = []
         self.notices: list[str] = []
-        self._injected = model  # test seam: kept across set_settings()
-        self._model: Model | None = None
-        self._model_key: tuple | None = None
+        # test seam, kept across set_settings(): `model` stands in for both roles, models_by_role per role
+        self._injected: dict[str, Model] = {r: model for r in ROLES} if model is not None else {}
+        self._injected.update(models_by_role or {})
+        self._role_models: dict[str, tuple[tuple, Model]] = {}  # role -> (cache key, model)
+        self._caps: dict[str, list[str]] = {}  # model name -> /api/show capabilities (successes only)
+        self.load_times: dict[str, float] = {}  # role -> seconds its last load took
+        self.both_fit = True
+        self.loading_text: str | None = None  # banner text while a preload or swap runs
         self._lock = threading.RLock()
         self._job_lock = threading.Lock()
         self._engine_job: str | None = None  # "installing" | "updating" | "starting" while one runs
@@ -1795,7 +1801,7 @@ class Core:
             save_settings(s)
             self.settings = s
             self.engine.settings = s
-            self._model = None
+            self._role_models.clear()
             keys = ("engine_port", "engine_models_dir", "gpus", "cpu_only", "kv_cache")
             if any(getattr(s, k) != getattr(old, k) for k in keys) and self.engine.running():
                 self.engine.gpu_visible = resolve_gpus(s, self._gpus).visible  # cached detection
@@ -1868,7 +1874,7 @@ class Core:
                 raise
             self.engine.start()
         with self._lock:
-            self._model = None
+            self._role_models.clear()
         return latest
 
     def gpus(self) -> list[GpuInfo]:
@@ -1891,7 +1897,7 @@ class Core:
                 save_settings(s)
                 self.settings = s
                 self.engine.settings = s
-                self._model = None
+                self._role_models.clear()
             self.engine.gpu_visible = choice.visible
             self.notices.extend(choice.notices)
 
@@ -1900,12 +1906,31 @@ class Core:
             self._apply_gpus()
             url = self.engine.start()
         with self._lock:
-            self._model = None
+            self._role_models.clear()
         return url
 
     def shutdown(self) -> None:
+        """Unload the role models from an external Ollama (best effort, 2 s limits), stop our engine,
+        close the library. The built-in engine takes its models down with it."""
+        if self.settings.provider == "ollama":
+            self._unload_roles(self.settings.ollama_url.rstrip("/"))
         self.engine.stop()
         self.library.close()
+
+    def _unload_roles(self, base: str) -> None:
+        wanted = set(self._local_role_models())
+        try:
+            r = requests.get(base + "/api/ps", timeout=2)
+            r.raise_for_status()
+            loaded = [m.get("name") or m.get("model") or "" for m in r.json().get("models", [])]
+        except (requests.RequestException, ValueError):
+            return
+        for name in loaded:
+            if name in wanted:
+                try:
+                    requests.post(base + "/api/generate", json={"model": name, "keep_alive": 0}, timeout=2)
+                except requests.RequestException:
+                    pass
 
     # ---- status / models ----
     def _base_url(self) -> str | None:
@@ -1913,16 +1938,57 @@ class Core:
         if s.provider == "engine":
             return self.engine.url if self.engine.running() else None
         if s.provider == "ollama":
-            return s.ollama_url
+            return s.ollama_url.rstrip("/")
         return None
 
     def models(self) -> "Models":
-        if self.settings.provider == "cloud":
-            raise EngineError("Models are managed by your cloud provider.")
         base = self._base_url()
         if base is None:
             raise EngineError(self.status().text)
         return Models(base)
+
+    def _local_role_models(self) -> list[str]:
+        """Distinct models of the roles that run on the local backend, in role order."""
+        out: list[str] = []
+        for r in ROLES:
+            provider, model, _ = role(self.settings, r)
+            if provider not in CLOUD_IDS and model and model not in out:
+                out.append(model)
+        return out
+
+    def _installed_names(self, base: str, timeout: float = STATUS_TIMEOUT) -> set[str] | None:
+        """Installed model names, or None when the backend can't be reached."""
+        try:
+            r = requests.get(base + "/api/tags", timeout=timeout)
+            r.raise_for_status()
+            return {m.get("name") or m.get("model") or "" for m in r.json().get("models", [])}
+        except (requests.RequestException, ValueError):
+            return None
+
+    @staticmethod
+    def _is_installed(model: str, names: set[str]) -> bool:
+        return bool({model, f"{model}:latest"} & names)
+
+    def _capabilities(self, base: str, model: str, timeout: float = STATUS_TIMEOUT) -> list[str] | None:
+        """/api/show capabilities, cached per model name; None when unknown (not cached)."""
+        if model in self._caps:
+            return self._caps[model]
+        try:
+            r = requests.post(base + "/api/show", json={"model": model}, timeout=timeout)
+            r.raise_for_status()
+            caps = list(r.json().get("capabilities") or [])
+        except (requests.RequestException, ValueError, AttributeError):
+            return None
+        self._caps[model] = caps
+        return caps
+
+    def missing_role_models(self) -> list[str]:
+        """Local role models that aren't installed, in role order. Empty when the backend is unknown."""
+        base = self._base_url()
+        names = self._installed_names(base) if base else None
+        if names is None:
+            return []
+        return [m for m in self._local_role_models() if not self._is_installed(m, names)]
 
     def status(self) -> Status:
         try:
@@ -1932,48 +1998,54 @@ class Core:
 
     def _status(self) -> Status:
         s = self.settings
-        if s.provider == "cloud":
-            try:
-                key = keyring.get_password("SmolAgent", "cloud_api_key")
-            except Exception:
-                key = None
-            if not key or not s.cloud_model:
-                return Status(False, "Add your API key in Settings.")
-            return Status(True, f"Cloud · {s.cloud_model}")
-        if s.provider == "engine":
-            busy = self._install_text
-            if busy is not None and not self.engine.running():
-                return Status(False, busy)
-            if self.engine.installed_version() is None:
-                return Status(False, NO_ENGINE_TEXT)
-            base = self._base_url()
-            if base is None:
-                return Status(False, ENGINE_STARTING_TEXT if self._engine_job == "starting" else ENGINE_STOPPED_TEXT)
-            model, label = s.engine_model, "Engine ready"
-        else:
-            base, model, label = s.ollama_url.rstrip("/"), s.ollama_model, "Ollama"
-            try:
-                requests.get(base + "/api/version", timeout=STATUS_TIMEOUT).raise_for_status()
-            except requests.RequestException:
-                return Status(False, f"Can't reach Ollama at {s.ollama_url}. Start it, or switch to Built-in engine.")
-        try:
-            r = requests.get(base + "/api/tags", timeout=STATUS_TIMEOUT)
-            r.raise_for_status()
-            names = {m.get("name") or m.get("model") or "" for m in r.json().get("models", [])}
-        except (requests.RequestException, ValueError):
+        roles = {r: role(s, r) for r in ROLES}
+        local = [r for r in ROLES if roles[r][0] not in CLOUD_IDS]
+        base, label = None, "Cloud"
+        if local:
             if s.provider == "engine":
-                return Status(False, ENGINE_STOPPED_TEXT)
-            return Status(False, f"Can't reach Ollama at {s.ollama_url}. Start it, or switch to Built-in engine.")
-        if not model or not ({model, f"{model}:latest"} & names):
-            return Status(False, NO_MODEL_TEXT)
-        try:
-            r = requests.post(base + "/api/show", json={"model": model}, timeout=STATUS_TIMEOUT)
-            r.raise_for_status()
-            if "tools" not in (r.json().get("capabilities") or []):
-                return Status(False, NO_TOOLS_WARNING)
-        except (requests.RequestException, ValueError):
-            pass  # unknown capabilities: don't block the user
-        return Status(True, f"{label} · {model} · {base}")
+                label = "Engine ready"
+                busy = self._install_text
+                if busy is not None and not self.engine.running():
+                    return Status(False, busy)
+                if self.engine.installed_version() is None:
+                    return Status(False, NO_ENGINE_TEXT)
+                base = self._base_url()
+                if base is None:
+                    return Status(False, ENGINE_STARTING_TEXT if self._engine_job == "starting"
+                                  else ENGINE_STOPPED_TEXT)
+            else:
+                label = "Ollama"
+                base = s.ollama_url.rstrip("/")
+                try:
+                    requests.get(base + "/api/version", timeout=STATUS_TIMEOUT).raise_for_status()
+                except requests.RequestException:
+                    return Status(False, f"Can't reach Ollama at {s.ollama_url}. "
+                                         "Start it, or switch to Built-in engine.")
+        for r in ROLES:
+            provider = roles[r][0]
+            if provider in CLOUD_IDS and not cloud_key(provider):
+                return Status(False, f"Add your {CLOUD_PROVIDERS[provider].label} API key in Settings.")
+        if self.loading_text:
+            return Status(False, self.loading_text)
+        if base is not None:
+            names = self._installed_names(base)
+            if names is None:
+                if s.provider == "engine":
+                    return Status(False, ENGINE_STOPPED_TEXT)
+                return Status(False, f"Can't reach Ollama at {s.ollama_url}. Start it, or switch to Built-in engine.")
+            missing = [m for m in self._local_role_models() if not self._is_installed(m, names)]
+            if missing:
+                return Status(False, f"Not installed: {', '.join(missing)}. Click Pull role models.")
+            for m in self._local_role_models():
+                caps = self._capabilities(base, m)
+                if caps is not None and "tools" not in caps:  # unknown capabilities: don't block the user
+                    return Status(False, f"{m}: {NO_TOOLS_WARNING}")
+        parts = []
+        for r in ROLES:
+            provider, model, _ = roles[r]
+            shown = model if provider not in CLOUD_IDS else f"{CLOUD_PROVIDERS[provider].label} {model}"
+            parts.append(f"{r.capitalize()} {shown}")
+        return Status(True, " · ".join([label, *parts]))
 
     # ---- library ----
     def index_folder(self, folder: str, progress: Callable[[str, int, int], None] | None = None) -> IndexReport:
@@ -1982,40 +2054,125 @@ class Core:
     def library_stats(self) -> dict:
         return self.library.stats()
 
+    # ---- roles: preload ----
+    def _slots(self, base: str) -> "RoleSlots":
+        s = self.settings
+        gpu = self.engine.gpu_visible not in (None, "-1") if s.provider == "engine" else False
+        return RoleSlots(Models(base), s.num_ctx, gpu)
+
+    def preload_roles(self) -> "SlotReport | None":
+        """Load the role models and pin them. None (nothing done) when there's no local role or the
+        backend can't be reached; failures become a notice, never an exception."""
+        s = self.settings
+        base = self._base_url()
+        thorough, quick = (role(s, r)[1] if role(s, r)[0] not in CLOUD_IDS else None for r in ROLES)
+        if base is None or (thorough is None and quick is None):
+            return None
+        first = ROLES[0] if thorough is not None else ROLES[1]
+        self.loading_text = f"Loading {first.capitalize()} ({thorough or quick})…"
+        try:
+            report = self._slots(base).preload(thorough, quick, s.swapping)
+        except requests.ConnectionError:
+            return None  # backend not reachable (yet): status() says so
+        except (ModelError, requests.RequestException) as e:
+            self.notices.append(f"Couldn't load the role models: {_one_line(e)}")
+            return None
+        finally:
+            self.loading_text = None
+        self.load_times = {r: report.load_s[m] for r, m in zip(ROLES, (thorough, quick)) if m in report.load_s}
+        self.both_fit = report.both_fit
+        self.notices.extend(report.notices)
+        return report
+
     # ---- chat ----
     def new_session(self) -> ChatSession:
         return ChatSession()
 
-    def _get_model(self) -> Model:
-        """The injected model, else one built for the current provider. Never builds an engine model
-        without a running engine (that would silently fall back to the user's own Ollama). The cached
-        model is reused only while the base URL it was built against is still the live one."""
-        if self._injected is not None:
-            return self._injected
+    def _model_for(self, role_name: str, base: str | None, can_think: bool, model_name: str | None = None) -> Model:
+        """The chat model for a role, cached by (role, provider, backend url, model, think, can_think)."""
+        s = self.settings
+        if model_name is not None:
+            s = replace(s, **{f"{role_name}_model": model_name})
+        provider, model, think = role(s, role_name)
+        key = (role_name, provider, base, model, think, can_think)
         with self._lock:
-            s = self.settings
-            url = None
-            if s.provider == "engine":
-                url = self._base_url()  # read once; used for both the check and the build
-                if url is None:
-                    raise EngineError(self.status().text)
-            if self._model is not None and self._model_key == (s.provider, url):
-                return self._model
-            st = self.status()
-            if not st.ok:
-                raise EngineError(st.text)
-            self._model = build_model(s, "thorough", url)
-            self._model_key = (s.provider, url)
-            return self._model
+            hit = self._role_models.get(role_name)
+            if hit is not None and hit[0] == key:
+                return hit[1]
+            m = build_model(s, role_name, base, can_think)
+            self._role_models[role_name] = (key, m)
+            return m
 
-    def ask(self, question: str, session: ChatSession) -> Iterator[Event]:
+    def _header(self, role_name: str, can_think: bool) -> str:
+        provider, model, think = role(self.settings, role_name)
+        head = role_name.capitalize()
+        if provider in CLOUD_IDS:
+            return f"{head} · {CLOUD_PROVIDERS[provider].label} · {model}"
+        return f"{head} · {model} · thinking {'on' if think and can_think else 'off'}"
+
+    def _prepare(self, role_name: str) -> tuple[Model, str]:
+        """(model, answer header) for a role, with its model loaded. Raises EngineError / CloudError /
+        ModelError / requests errors; ask() turns them into one error event."""
+        s = self.settings
+        provider, model, think = role(s, role_name)
+        if provider in CLOUD_IDS:
+            if not cloud_key(provider):
+                raise CloudError(f"No {CLOUD_PROVIDERS[provider].label} API key set. Add an API key in Settings.")
+            if self._injected.get(role_name) is not None:
+                return self._injected[role_name], self._header(role_name, False)
+            return self._model_for(role_name, None, False), self._header(role_name, False)
+        if self._injected.get(role_name) is not None:
+            return self._injected[role_name], self._header(role_name, False)
+        # Never build a local model without a reachable backend: LiteLLM would fall back to the
+        # user's own Ollama on port 11434.
+        base = self._base_url()
+        if base is None:
+            raise EngineError(self.status().text)
+        names = self._installed_names(base, 10)
+        if names is None:
+            raise EngineError(self.status().text)
+        if not self._is_installed(model, names):
+            raise EngineError(f"Not installed: {model}. Click Pull role models.")
+        caps = self._capabilities(base, model, 10)
+        if caps is not None and "tools" not in caps:
+            raise EngineError(f"{model}: {NO_TOOLS_WARNING}")
+        can_think = caps is not None and "thinking" in caps
+        other = ROLES[1] if role_name == ROLES[0] else ROLES[0]
+        o_provider, o_model, _ = role(s, other)
+        o_local = o_model if o_provider not in CLOUD_IDS and not self._injected.get(other) else None
+        self.loading_text = f"Loading {role_name.capitalize()} ({model})…"
+        try:
+            ens = self._slots(base).ensure(model, o_local, s.swapping, self.both_fit)
+        finally:
+            self.loading_text = None
+        if ens.load_s is not None:
+            self.load_times[role_name] = ens.load_s
+            if s.swapping and ens.load_s > SLOW_LOAD_S:
+                note = (f"Loading took {ens.load_s:.0f} s. If your models are on a slow "
+                        "drive, turn Model swapping off in Settings.")
+                if note not in self.notices:
+                    self.notices.append(note)
+        if ens.fallback:
+            used = other
+            used_caps = self._capabilities(base, ens.model, 10)
+            used_think = used_caps is not None and "thinking" in used_caps
+            chat = self._model_for(used, base, used_think, ens.model)
+            return chat, (f"{role_name.capitalize()} model isn't loaded; "
+                          f"answered with {used.capitalize()} ({ens.model}).")
+        return self._model_for(role_name, base, can_think), self._header(role_name, can_think)
+
+    def ask(self, question: str, session: ChatSession, mode: str = "auto") -> Iterator[Event]:
         if not self.library.page_counts():
             yield Event("error", EMPTY_LIBRARY_TEXT)
             return
+        role_name = route(question, mode)
         try:
-            model = self._get_model()
-        except EngineError as e:
+            model, header = self._prepare(role_name)
+        except (EngineError, CloudError) as e:
             yield Event("error", str(e))
+            return
+        except (ModelError, requests.RequestException) as e:
+            yield Event("error", f"Couldn't load the {role_name.capitalize()} model: {_one_line(e)}")
             return
         except Exception as e:
             yield Event("error", f"Couldn't get an answer from the model: {_one_line(e)}. "
@@ -2037,7 +2194,7 @@ class Core:
                     answer = str(item.output)
             if answer is None:
                 raise RuntimeError("the model gave no answer")
-            yield Event("answer", answer, self._pages_for(answer))
+            yield Event("answer", answer, self._pages_for(answer), header)
         except Exception as e:
             yield Event("error", f"Couldn't get an answer from the model: {_one_line(e)}. "
                                  "Check Settings → Test connection.")
@@ -2265,7 +2422,7 @@ def status_view(core: Core, pulls: PullManager) -> tuple[str, bool, float]:
         text += f" · pulling {pulls.name} {pulls.percent()}%"
     elif pulls.message and not st.ok:
         text += f"\n\n{pulls.message}"
-    show = st.text == NO_MODEL_TEXT and not pulls.active()
+    show = bool(core.missing_role_models()) and not pulls.active()
     return text, show, STATUS_SLOW if st.ok and not pulls.active() else STATUS_FAST
 
 
@@ -2609,7 +2766,8 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
             err = pulls.start(name)
             return err, gr.Timer(1, active=not err)
 
-        pull_rec.click(lambda: start_pull(DEFAULT_ENGINE_MODEL), outputs=[models_msg, pull_timer])
+        pull_rec.click(lambda: start_pull((core.missing_role_models() or [DEFAULT_ENGINE_MODEL])[0]),
+                       outputs=[models_msg, pull_timer])
         pull_name_btn.click(start_pull, inputs=[name_box], outputs=[models_msg, pull_timer])
         pull_pick_btn.click(lambda n, sz: start_pull(f"{n}:{sz}" if sz else n),
                             inputs=[search_pick, size_dd], outputs=[models_msg, pull_timer])
@@ -2885,13 +3043,15 @@ def _engine_selftest_body(model: str) -> None:
             if last != "success":
                 raise AssertionError(f"pulling {model} didn't finish (last status: {last!r})")
             s = core.get_settings()
-            s.provider, s.engine_model = "engine", model
+            s.provider = "engine"
+            s.thorough_provider = s.quick_provider = "local"
             s.thorough_model = s.quick_model = model
+            s.roles_set = True
             core.set_settings(s)
             step("indexing the sample PDF")
             core.index_folder(str(folder))
             step(f"asking: {ENGINE_SELFTEST_QUESTION}")
-            events = list(core.ask(ENGINE_SELFTEST_QUESTION, core.new_session()))
+            events = list(core.ask(ENGINE_SELFTEST_QUESTION, core.new_session(), mode="thorough"))
             for e in events:
                 step(f"{e.kind}: {e.text[:300]}")
             failures, warnings = check_engine_selftest(events, core.library.page_counts())
@@ -2970,11 +3130,24 @@ def _background_startup(core: Core, job: IndexJob) -> None:
         try:
             core.install_engine()  # a no-op when the engine is installed
             core.start_engine()
+            preload()
         except Exception as e:
             print(f"engine startup failed: {_one_line(e)}", file=sys.stderr)
 
+    def preload() -> None:
+        if not core.missing_role_models():  # never load (or pull) what isn't installed
+            core.preload_roles()
+
+    def ollama_job() -> None:
+        try:
+            preload()
+        except Exception as e:
+            print(f"model preload failed: {_one_line(e)}", file=sys.stderr)
+
     if s.provider == "engine":
         threading.Thread(target=engine_job, name="engine-startup", daemon=True).start()
+    elif s.provider == "ollama":
+        threading.Thread(target=ollama_job, name="role-preload", daemon=True).start()
     if s.pdf_folder and Path(s.pdf_folder).is_dir():
         job.start(s.pdf_folder, first_run=not core.library.page_counts())
 

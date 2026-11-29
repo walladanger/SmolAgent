@@ -5,7 +5,7 @@ import pytest
 
 import app
 from app import Core, Event, EngineError, NO_TOOLS_WARNING, Status, render_page
-from conftest import FAKE_OLLAMA, RaisingModel, ScriptedModel  # noqa: F401
+from conftest import CITES_P1_P2, FAKE_OLLAMA, RaisingModel, ScriptedModel  # noqa: F401
 
 
 def test_render_page_cached(core_with_sample):
@@ -59,34 +59,38 @@ def test_status_external_unreachable(tmp_home):
     assert json.loads((app.data_dir() / "config.json").read_text())["provider"] == "ollama"
 
 
+def _ext(core, url, thorough, quick):
+    s = core.get_settings()
+    s.provider, s.ollama_url = "ollama", url
+    s.thorough_model, s.quick_model = thorough, quick
+    core.set_settings(s)
+    return s
+
+
 def test_status_external_ok_no_model_and_no_tools(tmp_home, fake_ollama_url):
     core = Core(model=ScriptedModel())
-    s = core.get_settings()
-    s.provider, s.ollama_url, s.ollama_model = "ollama", fake_ollama_url, "missing:1b"
-    core.set_settings(s)
-    assert core.status() == Status(False, "No model installed yet. Click Pull recommended model.")
+    _ext(core, fake_ollama_url, "missing:1b", "missing:1b")
+    assert core.status() == Status(False, "Not installed: missing:1b. Click Pull role models.")
     for name in ("good:1b", "notools:1b"):
         list(core.models().pull(name))
-    notools, good = "notools:1b", "good:1b"
-    s.ollama_model = notools
-    core.set_settings(s)
-    assert core.status() == Status(False, NO_TOOLS_WARNING)
-    s.ollama_model = good
-    core.set_settings(s)
-    assert core.status() == Status(True, f"Ollama · {good} · {fake_ollama_url}")
+    _ext(core, fake_ollama_url, "notools:1b", "good:1b")
+    assert core.status() == Status(False, f"notools:1b: {NO_TOOLS_WARNING}")
+    _ext(core, fake_ollama_url, "good:1b", "good:1b")
+    assert core.status() == Status(True, "Ollama · Thorough good:1b · Quick good:1b")
 
 
-def test_status_cloud(tmp_home, monkeypatch):
+def test_status_cloud_role_without_key(tmp_home, monkeypatch):
     monkeypatch.setattr(app.keyring, "get_password", lambda *a: None)
     core = Core(model=ScriptedModel())
     s = core.get_settings()
-    s.provider, s.cloud_model = "cloud", "gpt-x"
+    s.thorough_provider, s.thorough_model = "openai", "gpt-x"
+    s.quick_provider, s.quick_model = "openai", "gpt-x"
     core.set_settings(s)
-    assert core.status() == Status(False, "Add your API key in Settings.")
+    assert core.status() == Status(False, "Add your OpenAI API key in Settings.")
     monkeypatch.setattr(app.keyring, "get_password", lambda *a: "k")
-    assert core.status() == Status(True, "Cloud · gpt-x")
+    assert core.status() == Status(True, "Cloud · Thorough OpenAI gpt-x · Quick OpenAI gpt-x")
     with pytest.raises(EngineError):
-        core.models()
+        core.models()  # cloud-only roles: no local backend to manage models on
 
 
 def test_models_engine_not_running_raises(tmp_home):
@@ -159,7 +163,8 @@ def test_injected_model_survives_set_settings(sample_home):
     m = ScriptedModel(answer="(sample.pdf, p.1)")
     core = Core(home=sample_home, model=m)
     core.set_settings(core.get_settings())
-    assert core._get_model() is m
+    sess = core.new_session()
+    assert list(core.ask("x", sess))[-1].kind == "answer" and sess.model is m
 
 
 def test_library_stats_and_index_folder(tmp_home, tmp_path, text_pdf):
@@ -181,11 +186,15 @@ def test_shutdown_twice_is_safe(tmp_home):
 def _engine_core(sample_home, monkeypatch, urls):
     """Core on provider engine with a fake engine whose url comes from `urls[0]`; build_model captured."""
     core = Core(home=sample_home)
+    core.settings.thorough_model = core.settings.quick_model = "qwen3:8b"
     built = []
     state = {"on": True}
     monkeypatch.setattr(core.engine, "installed_version", lambda: "v1")
     monkeypatch.setattr(core.engine, "running", lambda: state["on"])
     monkeypatch.setattr(core, "status", lambda: Status(True, "ok") if state["on"] else Status(False, ENGINE_DOWN))
+    monkeypatch.setattr(core, "_installed_names", lambda base, timeout=2: {core.settings.thorough_model})
+    monkeypatch.setattr(core, "_capabilities", lambda base, model, timeout=2: ["completion", "tools"])
+    monkeypatch.setattr(app.RoleSlots, "ensure", lambda self, want, *a, **k: app.Ensure(want, None, False))
 
     def fake_build(s, role_name, engine_url=None, can_think=True):
         built.append(engine_url)
@@ -216,7 +225,7 @@ def test_engine_restart_on_new_port_rebuilds_model_and_keeps_memory(sample_home,
     core.engine.url = "http://127.0.0.1:11437"
     assert list(core.ask("b", sess))[-1].kind == "answer"
     assert built == ["http://127.0.0.1:11435", "http://127.0.0.1:11437"]
-    assert sess.agent is agent and agent.model is core._model and len(agent.memory.steps) > steps
+    assert sess.agent is agent and agent.model is core._role_models['thorough'][1] and len(agent.memory.steps) > steps
 
 
 def test_build_model_exception_is_standard_error(sample_home, monkeypatch):
@@ -377,3 +386,195 @@ def test_set_settings_restarts_on_gpu_change(tmp_home, monkeypatch):
     s.cpu_only, s.kv_cache = False, "q8_0"
     core.set_settings(s)
     assert calls == ["stop", ("start", "GPU-bbb")]
+
+
+# ---- Task 5: role-aware core ----
+import requests  # noqa: E402
+
+
+def _cfg(url, payload):
+    requests.post(url + "/_config", json=payload, timeout=5).raise_for_status()
+
+
+def _fake_get(url, path):
+    return requests.get(url + path, timeout=5).json()
+
+
+def _role_core(home, url, thorough, quick, **kw):
+    core = Core(home=home, **kw)
+    s = core.get_settings()
+    s.provider, s.ollama_url, s.roles_set = "ollama", url, True
+    s.thorough_model, s.quick_model = thorough, quick
+    core.set_settings(s)
+    return core
+
+
+def test_ask_routes_by_mode(sample_home):
+    m1, m2 = ScriptedModel(answer=CITES_P1_P2), ScriptedModel(answer=CITES_P1_P2)
+    core = Core(home=sample_home, models_by_role={"thorough": m1, "quick": m2})
+    ev = list(core.ask("anything", core.new_session(), mode="quick"))[-1]
+    assert ev.kind == "answer" and ev.header.startswith("Quick · ") and m2.calls and not m1.calls
+    ev = list(core.ask("why does P0301 happen", core.new_session()))[-1]
+    assert ev.header.startswith("Thorough · ") and m1.calls
+    assert ev.header == "Thorough · qwen3:8b · thinking off"  # injected: capabilities unknown -> off
+
+
+def test_injected_model_serves_both_roles(sample_home):
+    m = ScriptedModel(answer=CITES_P1_P2)
+    core = Core(home=sample_home, model=m)
+    for mode in ("quick", "thorough"):
+        assert list(core.ask("x", core.new_session(), mode=mode))[-1].kind == "answer"
+
+
+def test_ask_fallback_header(sample_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = _role_core(sample_home, fake_ollama_url, "a:1", "b:1")
+    monkeypatch.setattr(app.RoleSlots, "ensure", lambda self, *a, **k: app.Ensure("big", None, True))
+    monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
+    ev = list(core.ask("x", core.new_session(), mode="quick"))[-1]
+    assert ev.kind == "answer"
+    assert ev.header == "Quick model isn't loaded; answered with Thorough (big)."
+
+
+def test_ask_local_header_and_think_from_capabilities(sample_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {"capabilities": ["completion", "tools", "thinking"]},
+                                      "b:1": {"capabilities": ["completion", "tools"]}}})
+    core = _role_core(sample_home, fake_ollama_url, "a:1", "b:1")
+    ev = list(core.ask("why?", core.new_session()))[-1]
+    assert ev.kind == "answer" and ev.header == "Thorough · a:1 · thinking on"
+    ev = list(core.ask("x", core.new_session(), mode="quick"))[-1]
+    assert ev.header == "Quick · b:1 · thinking off"
+    assert ["a:1", -1] in _fake_get(fake_ollama_url, "/_generates")["generates"]
+
+
+def test_ask_cloud_role_without_key(sample_home, monkeypatch):
+    monkeypatch.setattr(app.keyring, "get_password", lambda *a: None)
+    core = Core(home=sample_home, model=ScriptedModel(answer=CITES_P1_P2))
+    s = core.get_settings()
+    s.thorough_provider, s.thorough_model = "anthropic", "claude-x"
+    core.set_settings(s)
+    sess = core.new_session()
+    evs = list(core.ask("why?", sess))
+    assert len(evs) == 1 and evs[0].kind == "error" and "Anthropic (Claude) API key" in evs[0].text
+    ev = list(core.ask("torque spec", sess))[-1]
+    assert ev.kind == "answer" and ev.header.startswith("Quick · ")
+
+
+def test_ask_cloud_header(sample_home, monkeypatch):
+    monkeypatch.setattr(app.keyring, "get_password", lambda *a: "k")
+    core = Core(home=sample_home, model=ScriptedModel(answer=CITES_P1_P2))
+    s = core.get_settings()
+    s.thorough_provider, s.thorough_model = "anthropic", "claude-x"
+    core.set_settings(s)
+    assert list(core.ask("why?", core.new_session()))[-1].header == "Thorough · Anthropic (Claude) · claude-x"
+
+
+def test_ask_load_error_is_one_line_error(sample_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = _role_core(sample_home, fake_ollama_url, "a:1", "b:1")
+
+    def boom(self, *a, **k):
+        raise requests.ConnectionError("refused\nsecond line")
+    monkeypatch.setattr(app.RoleSlots, "ensure", boom)
+    evs = list(core.ask("x", core.new_session()))
+    assert len(evs) == 1 and evs[0].kind == "error" and "\n" not in evs[0].text
+    assert evs[0].text.startswith("Couldn't load the Thorough model")
+
+
+def test_missing_role_models(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "qwen3:latest": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    assert core.missing_role_models() == ["b:1"]
+    assert core.status() == Status(False, "Not installed: b:1. Click Pull role models.")
+    _ext(core, fake_ollama_url, "qwen3", "qwen3")  # implicit :latest
+    assert core.missing_role_models() == []
+    _ext(core, fake_ollama_url, "x:1", "x:1")
+    assert core.missing_role_models() == ["x:1"]
+    _ext(core, "http://127.0.0.1:9", "x:1", "x:1")
+    assert core.missing_role_models() == []  # unreachable: unknown, not missing
+
+
+def test_status_ok_lists_roles(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    st = core.status()
+    assert st.ok and "Thorough a:1" in st.text and "Quick b:1" in st.text
+
+
+def test_status_loading_text(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "a:1")
+    core.loading_text = "Loading Thorough (a:1)…"
+    assert core.status() == Status(False, "Loading Thorough (a:1)…")
+
+
+def test_preload_roles_records_times_and_notices(tmp_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"vram": 5000, "models": {"a:1": {"size": 2000, "load_ns": 3_000_000_000},
+                                                    "b:1": {"size": 1000, "load_ns": 2_000_000_000}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    rep = core.preload_roles()
+    assert rep is not None and rep.both_fit and core.both_fit
+    assert core.load_times == {"thorough": 3.0, "quick": 2.0} and core.notices == [] and core.loading_text is None
+    # a budget that can't hold both, GPU engine, swapping off -> the swapping notice
+    for n in ("a:1", "b:1"):
+        requests.post(fake_ollama_url + "/api/generate", json={"model": n, "keep_alive": 0}, timeout=5)
+    _cfg(fake_ollama_url, {"vram": 2500})
+    core2 = Core()
+    s = core2.get_settings()
+    s.provider, s.thorough_model, s.quick_model, s.swapping = "engine", "a:1", "b:1", False
+    core2.set_settings(s)
+    monkeypatch.setattr(core2.engine, "running", lambda: True)
+    core2.engine.url, core2.engine.gpu_visible = fake_ollama_url, "GPU-x"
+    core2.preload_roles()
+    assert not core2.both_fit and app.NOTICE_NO_FIT in core2.notices
+
+
+def test_preload_roles_unreachable_is_noop(tmp_home):
+    core = Core()
+    _ext(core, "http://127.0.0.1:9", "a:1", "b:1")
+    assert core.preload_roles() is None and core.notices == [] and core.loading_text is None
+    core.settings.provider = "engine"  # engine not running
+    assert core.preload_roles() is None
+
+
+def test_preload_roles_model_error_becomes_notice(tmp_home, fake_ollama_url):
+    core = Core()
+    _ext(core, fake_ollama_url, "nope:1", "nope:1")  # not installed: the fake's generate answers 404
+    assert core.preload_roles() is None
+    assert len(core.notices) == 1 and core.notices[0].startswith("Couldn't load the role models")
+
+
+def test_shutdown_unloads_on_external_ollama(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}, "other:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    core.preload_roles()
+    requests.post(fake_ollama_url + "/api/generate", json={"model": "other:1", "keep_alive": -1}, timeout=5)
+    core.shutdown()
+    gens = _fake_get(fake_ollama_url, "/_generates")["generates"]
+    assert [g for g in gens if g[1] == 0] == [["a:1", 0], ["b:1", 0]]
+
+
+def test_shutdown_engine_provider_makes_no_unload_calls(tmp_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}}})
+    core = Core()
+    s = core.get_settings()
+    s.thorough_model = s.quick_model = "a:1"
+    core.set_settings(s)
+    stopped = []
+    monkeypatch.setattr(core.engine, "stop", lambda: stopped.append(1))
+    monkeypatch.setattr(core, "_unload_roles", lambda base: pytest.fail("no unload on the built-in engine"))
+    core.shutdown()
+    assert stopped == [1] and _fake_get(fake_ollama_url, "/_generates")["generates"] == []
+
+
+def test_core_starts_from_v1_config(tmp_home):
+    tmp_home.mkdir(parents=True, exist_ok=True)
+    (tmp_home / "config.json").write_text(json.dumps(
+        {"provider": "cloud", "cloud_model": "anthropic/claude-x", "theme": "Ocean"}))
+    core = Core(home=tmp_home)
+    assert core.status().text and app.role(core.get_settings(), "thorough")[0] == "anthropic"

@@ -222,7 +222,7 @@ def test_streaming_handlers_are_generator_functions(core_with_sample):
 # ---- status line ----
 def test_status_view_no_model_shows_button_and_polls_fast(ext_core):
     text, show, every = status_view(ext_core, PullManager(ext_core))
-    assert text == app.NO_MODEL_TEXT and show is True and every == app.STATUS_FAST == 3
+    assert text == "Not installed: qwen3:8b. Click Pull role models." and show is True and every == app.STATUS_FAST == 3
 
 
 def test_status_view_ok_hides_button_and_polls_slow(ext_core):
@@ -231,10 +231,10 @@ def test_status_view_ok_hides_button_and_polls_slow(ext_core):
     wait(pm)
     text, show, every = status_view(ext_core, pm)
     s = ext_core.get_settings()
-    s.ollama_model = "tiny:1b"
+    s.thorough_model = s.quick_model = "tiny:1b"
     ext_core.set_settings(s)
     text, show, every = status_view(ext_core, pm)
-    assert "tiny:1b" in text and show is False and every == app.STATUS_SLOW
+    assert "Thorough tiny:1b" in text and show is False and every == app.STATUS_SLOW
 
 
 def test_status_view_hides_button_while_pulling(ext_core, monkeypatch):
@@ -657,3 +657,71 @@ def test_agent_roundtrip_fails_when_no_tool_runs(lib_with_sample, monkeypatch):
     monkeypatch.setattr(app, "SearchManualsTool", NoSearch)
     with pytest.raises(AssertionError, match="search_manuals"):
         app._agent_roundtrip(lib_with_sample)
+
+
+# ---- Task 5: role-aware startup, engine selftest, banner button ----
+def _wait_for(pred, secs=10):
+    end = time.time() + secs
+    while not pred() and time.time() < end:
+        time.sleep(0.02)
+    return pred()
+
+
+def test_background_startup_preloads_on_ollama(tmp_home, fake_ollama_url):
+    import requests
+    requests.post(fake_ollama_url + "/_config", json={"models": {"a:1": {}, "b:1": {}}}, timeout=5)
+    core = app.Core(home=tmp_home)
+    s = core.get_settings()
+    s.provider, s.ollama_url, s.thorough_model, s.quick_model = "ollama", fake_ollama_url, "a:1", "b:1"
+    core.set_settings(s)
+    app._background_startup(core, IndexJob(core))
+    assert _wait_for(lambda: set(core.load_times) == {"thorough", "quick"})
+
+
+def test_background_startup_skips_preload_when_role_model_missing(tmp_home, fake_ollama_url):
+    import requests
+    requests.post(fake_ollama_url + "/_config", json={"models": {"a:1": {}}}, timeout=5)
+    core = app.Core(home=tmp_home)
+    s = core.get_settings()
+    s.provider, s.ollama_url, s.thorough_model, s.quick_model = "ollama", fake_ollama_url, "a:1", "b:1"
+    core.set_settings(s)
+    app._background_startup(core, IndexJob(core))
+    time.sleep(0.5)
+    assert requests.get(fake_ollama_url + "/_generates", timeout=5).json()["generates"] == []
+
+
+def test_pull_button_pulls_first_missing_role_model(ext_core):
+    s = ext_core.get_settings()
+    s.thorough_model, s.quick_model = "tiny:1b", "other:1b"
+    ext_core.set_settings(s)
+    assert ext_core.missing_role_models() == ["tiny:1b", "other:1b"]
+    _, show, _ = status_view(ext_core, PullManager(ext_core))
+    assert show is True
+
+
+def test_engine_selftest_sets_both_roles(tmp_home, monkeypatch):
+    seen = []
+
+    class FakeCore:
+        def __init__(self, *a, **k):
+            self.settings = app.Settings()
+            self.engine = types.SimpleNamespace(running=lambda: False)
+            self.library = types.SimpleNamespace(page_counts=lambda: {"sample.pdf": 2})
+
+        def install_engine(self): pass
+        def start_engine(self): pass
+        def models(self): return types.SimpleNamespace(pull=lambda m: iter([types.SimpleNamespace(status="success")]))
+        def get_settings(self): return app.Settings()
+        def set_settings(self, s): seen.append(s)
+        def index_folder(self, f): pass
+        def new_session(self): return None
+        def ask(self, q, sess, mode="auto"):
+            seen.append(mode)
+            yield app.Event("step", 'searched "x"')
+            yield app.Event("answer", "Remove the caliper (sample.pdf, p.1).")
+        def shutdown(self): pass
+
+    monkeypatch.setattr(app, "Core", FakeCore)
+    assert main(["--engine-selftest", "--model", "tiny:1b"]) == 0
+    s = next(x for x in seen if isinstance(x, app.Settings))
+    assert s.thorough_model == s.quick_model == "tiny:1b" and s.roles_set is True and "thorough" in seen
