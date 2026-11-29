@@ -108,7 +108,7 @@ def test_start_early_exit_reports_log_tail(tmp_home, monkeypatch):
 def test_env_points_at_own_models_dir_and_port(tmp_home):
     e = Engine(data_dir(), Settings()).env(11435)
     assert e["OLLAMA_HOST"] == "127.0.0.1:11435" and e["OLLAMA_MODELS"].endswith("models")
-    assert e["OLLAMA_CONTEXT_LENGTH"] == "16384" and e["OLLAMA_KEEP_ALIVE"] == "10m"
+    assert e["OLLAMA_CONTEXT_LENGTH"] == "32768" and e["OLLAMA_KEEP_ALIVE"] == "10m"
 
 
 def test_latest_version_from_redirect(tmp_home, monkeypatch):

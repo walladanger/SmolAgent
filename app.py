@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import threading
 from datetime import datetime, timezone
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -40,35 +40,145 @@ def data_dir() -> Path:
     return p
 
 
+CONFIG_VERSION = 2
+ROLES = ("thorough", "quick")
+CLOUD_IDS = ("anthropic", "openai", "gemini")
+_Q8, _Q4 = "qwen3.8:27b-q8_0", "qwen3.8:27b-q4_K_M"
+PRESETS: dict[str, tuple[str, str]] = {  # name -> (thorough model, quick model)
+    "A": (_Q8, DEFAULT_ENGINE_MODEL),
+    "B": (_Q8, _Q4),
+    "C": (_Q8, _Q8),
+}
+
+
 @dataclass
 class Settings:
+    config_version: int = CONFIG_VERSION
     pdf_folder: str = ""
-    provider: str = "engine"  # engine | ollama | cloud
+    provider: str = "engine"  # local backend: engine | ollama
     engine_port: int = 11435
     engine_models_dir: str = ""  # "" means data_dir()/models
-    engine_model: str = DEFAULT_ENGINE_MODEL
+    engine_model: str = DEFAULT_ENGINE_MODEL  # deprecated v1 field: removed in Task 6
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = DEFAULT_ENGINE_MODEL
-    num_ctx: int = 16384
-    cloud_model: str = ""
+    ollama_model: str = DEFAULT_ENGINE_MODEL  # deprecated v1 field: removed in Task 6
+    num_ctx: int = 32768
+    cloud_model: str = ""  # deprecated v1 field: removed in Task 6
+    thorough_provider: str = "local"  # local | anthropic | openai | gemini
+    thorough_model: str = DEFAULT_ENGINE_MODEL
+    thorough_think: bool = True
+    quick_provider: str = "local"
+    quick_model: str = DEFAULT_ENGINE_MODEL
+    quick_think: bool = False
+    roles_set: bool = False
+    swapping: bool = True
+    kv_cache: str = "f16"  # f16 | q8_0
+    gpus: list[str] | None = None  # None = all detected GPUs
+    gpus_known: list[str] = field(default_factory=list)
+    cpu_only: bool = False
     theme: str = "Soft"
     k: int = 8
+
+
+def role(s: Settings, name: str) -> tuple[str, str, bool]:
+    """(provider, model, think) for a role name in ROLES."""
+    return getattr(s, f"{name}_provider"), getattr(s, f"{name}_model"), getattr(s, f"{name}_think")
+
+
+def apply_preset(s: Settings, name: str) -> Settings:
+    thorough, quick = PRESETS[name]
+    return replace(s, thorough_provider="local", thorough_model=thorough, thorough_think=True,
+                   quick_provider="local", quick_model=quick, quick_think=False, roles_set=True)
+
+
+def default_roles(total_vram_gb: float) -> tuple[str, str]:
+    """First-run (thorough, quick) models by total VRAM of the GPUs the engine may use."""
+    if total_vram_gb >= 44:
+        return PRESETS["A"]
+    if total_vram_gb >= 22:
+        return (_Q4, _Q4)
+    return (DEFAULT_ENGINE_MODEL, DEFAULT_ENGINE_MODEL)
+
+
+def migrate_v1(raw: dict) -> tuple[dict, str | None]:
+    """v1 config dict -> (v2 dict, cloud provider id whose keyring key must move, or None)."""
+    out = {k: v for k, v in raw.items() if k not in ("engine_model", "ollama_model", "cloud_model")}
+    out["config_version"] = CONFIG_VERSION
+    if out.get("num_ctx", 16384) == 16384:
+        out["num_ctx"] = 32768
+    provider = out.get("provider", "engine")
+    move_key = None
+    roles_provider, model = "local", ""
+    if provider == "cloud":
+        out["provider"] = "engine"
+        cloud = str(raw.get("cloud_model") or "").strip()
+        prefix, sep, rest = cloud.partition("/")
+        if sep and prefix in CLOUD_IDS and rest:
+            roles_provider, model, move_key = prefix, rest, prefix
+        elif cloud and not sep:
+            roles_provider, model, move_key = "openai", cloud, "openai"
+    else:
+        model = str(raw.get("ollama_model" if provider == "ollama" else "engine_model") or "")
+        if model == DEFAULT_ENGINE_MODEL:
+            model = ""
+    if model:
+        out.update(thorough_provider=roles_provider, thorough_model=model,
+                   quick_provider=roles_provider, quick_model=model, roles_set=True)
+    else:
+        out.update(thorough_provider="local", quick_provider="local", roles_set=False)
+    return out, move_key
+
+
+THOROUGH_WORDS = ("why", "diagnos", "intermittent", "noise", "won't start", "wont start", "no start",
+                  "misfir", "stall", "leak", "smell", "vibrat", "warning light", "check engine",
+                  "fault", "symptom", "code")
+QUICK_WORDS = ("where is", "where's", "torque", "capacity", "spec", "part number", "fuse",
+               "how much", "what size", "location", "gap", "pressure", "interval")
+OBD_CODE = re.compile(r"\b[PBCU][0-9A-F]{4}\b", re.I)
+
+
+def route(question: str, mode: str) -> str:
+    """Pick a role: explicit mode wins; auto = Thorough for fault codes/symptoms, Quick for lookups."""
+    if mode in ROLES:
+        return mode
+    q = question.lower()
+    if OBD_CODE.search(question) or any(w in q for w in THOROUGH_WORDS):
+        return "thorough"
+    return "quick" if any(w in q for w in QUICK_WORDS) else "thorough"
 
 
 def _config_path() -> Path:
     return data_dir() / "config.json"
 
 
+def _move_cloud_key(provider: str) -> None:
+    """Best effort: copy the v1 keyring key to the provider's user, then delete the old one."""
+    try:
+        key = keyring.get_password("SmolAgent", "cloud_api_key")
+        if key:
+            keyring.set_password("SmolAgent", f"{provider}_api_key", key)
+            keyring.delete_password("SmolAgent", "cloud_api_key")
+    except Exception:  # noqa: BLE001 - keyring backends raise assorted errors; migration must not fail
+        pass
+
+
 def load_settings() -> Settings:
-    """Missing keys get defaults; a missing or corrupt file gives all defaults."""
+    """Missing keys get defaults; a missing or corrupt file gives all defaults. v1 files migrate once."""
     try:
         raw = json.loads(_config_path().read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("config is not an object")
     except (OSError, ValueError):
         return Settings()
+    migrated = raw.get("config_version", 1) < CONFIG_VERSION
+    if migrated:
+        raw, move_key = migrate_v1(raw)
+        if move_key:
+            _move_cloud_key(move_key)
     known = {f.name for f in fields(Settings)}
-    return Settings(**{k: v for k, v in raw.items() if k in known})
+    s = Settings(**{k: v for k, v in raw.items() if k in known})
+    if migrated:
+        save_settings(s)
+    return s
 
 
 def save_settings(s: Settings) -> None:
