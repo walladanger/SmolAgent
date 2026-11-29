@@ -109,3 +109,144 @@ def test_installed_survives_failing_show(fake_ollama_url, monkeypatch):
 
 def test_messages():
     assert "can't call tools" in NO_TOOLS_WARNING and "Type a model name" in SEARCH_FALLBACK
+
+
+# ---- load / unload / role slots (Task 4) ----
+from app import Ensure, Loaded, RoleSlots  # noqa: E402
+
+
+def _cfg(url, **body):
+    requests.post(url + "/_config", json=body, timeout=5).raise_for_status()
+
+
+def _reqs(url):
+    return requests.get(url + "/_requests", timeout=5).json()["requests"]
+
+
+def _last(url, path="/api/generate"):
+    return requests.get(url + "/_last", params={"path": path}, timeout=5).json()
+
+
+def _seed(url, vram=None, **extra):
+    models = {"big": {"size": 3000}, "small": {"size": 1000}}
+    for k, v in extra.items():
+        models[k] = {**models.get(k, {}), **v}
+    body = {"models": models}
+    if vram is not None:
+        body["vram"] = vram
+    _cfg(url, **body)
+
+
+def _gen_posts(url):
+    return [r for r in _reqs(url) if r == "POST /api/generate"]
+
+
+def test_preload_sends_num_ctx(fake_ollama_url):
+    _seed(fake_ollama_url, **{"a:1": {"size": 100}})
+    assert Models(fake_ollama_url).load("a:1", 32768) == 1.0
+    assert _last(fake_ollama_url) == {"model": "a:1", "keep_alive": -1, "options": {"num_ctx": 32768}}
+
+
+def test_unload_and_loaded(fake_ollama_url):
+    _seed(fake_ollama_url)
+    m = Models(fake_ollama_url)
+    m.load("big", 4096)
+    assert m.loaded() == [Loaded("big", 3000, 3000)]
+    m.unload("big")
+    assert m.loaded() == []
+    assert _last(fake_ollama_url) == {"model": "big", "keep_alive": 0}
+
+
+def test_load_error_raises(fake_ollama_url):
+    with pytest.raises(ModelError):
+        Models(fake_ollama_url).load("ghost", 4096)
+
+
+def test_preload_both_fit(fake_ollama_url):
+    _seed(fake_ollama_url)
+    rep = RoleSlots(Models(fake_ollama_url), 4096, True).preload("big", "small", swapping=True)
+    assert rep.both_fit is True and rep.resident == ["big", "small"]
+    assert set(rep.load_s) == {"big", "small"} and rep.notices == []
+
+
+def test_preload_same_model(fake_ollama_url):
+    _seed(fake_ollama_url)
+    rep = RoleSlots(Models(fake_ollama_url), 4096, True).preload("big", "big", swapping=True)
+    assert rep.both_fit is True and rep.resident == ["big"]
+    assert len(_gen_posts(fake_ollama_url)) == 1
+
+
+def _tight(url, swapping):
+    _seed(url, vram=3500)
+    m = Models(url)
+    return m, RoleSlots(m, 4096, True).preload("big", "small", swapping=swapping)
+
+
+def test_preload_swap_when_not_fit(fake_ollama_url):
+    m, rep = _tight(fake_ollama_url, True)
+    assert rep.both_fit is False and rep.resident == ["big"] and rep.notices == []
+    assert m.loaded() == [Loaded("big", 3000, 3000)]
+
+
+def test_preload_no_swap_notice(fake_ollama_url):
+    m, rep = _tight(fake_ollama_url, False)
+    assert rep.both_fit is False and rep.resident == ["big"]
+    assert len(rep.notices) == 1
+    assert "swapping is off" in rep.notices[0] and "preset A or C" in rep.notices[0]
+    assert m.loaded() == [Loaded("big", 3000, 3000)]
+
+
+def test_preload_slow_load_hint(fake_ollama_url):
+    _seed(fake_ollama_url, big={"load_ns": 25_000_000_000})
+    rep = RoleSlots(Models(fake_ollama_url), 4096, True).preload("big", "small", swapping=True)
+    assert len(rep.notices) == 1
+    assert "slow drive" in rep.notices[0] and "Model swapping" in rep.notices[0]
+    assert rep.load_s["big"] == 25.0
+    rep = RoleSlots(Models(fake_ollama_url), 4096, True).preload("big", "small", swapping=False)
+    assert rep.notices == []
+
+
+def test_preload_cloud_role(fake_ollama_url):
+    _seed(fake_ollama_url)
+    rep = RoleSlots(Models(fake_ollama_url), 4096, True).preload("big", None, True)
+    assert rep.both_fit is True and rep.resident == ["big"] and set(rep.load_s) == {"big"}
+    assert len(_gen_posts(fake_ollama_url)) == 1
+
+
+def test_ensure_swaps(fake_ollama_url):
+    _seed(fake_ollama_url, vram=3500)
+    m = Models(fake_ollama_url)
+    s = RoleSlots(m, 4096, True)
+    rep = s.preload("big", "small", True)
+    assert s.ensure("small", "big", True, rep.both_fit) == Ensure("small", 1.0, False)
+    assert [x.name for x in m.loaded()] == ["small"]
+
+
+def test_ensure_no_swap_falls_back(fake_ollama_url):
+    _seed(fake_ollama_url, vram=3500)
+    m = Models(fake_ollama_url)
+    m.load("big", 4096)
+    n = len(_reqs(fake_ollama_url))
+    assert RoleSlots(m, 4096, True).ensure("small", "big", False, False) == Ensure("big", None, True)
+    assert [r for r in _reqs(fake_ollama_url)[n:] if "generate" in r] == []
+
+
+def test_ensure_resident_or_empty(fake_ollama_url):
+    _seed(fake_ollama_url)
+    m = Models(fake_ollama_url)
+    s = RoleSlots(m, 4096, True)
+    assert s.ensure("big", None, False, True) == Ensure("big", None, False)  # nothing resident
+    m.load("big", 4096)
+    n = len(_gen_posts(fake_ollama_url))
+    assert s.ensure("big", "small", True, False) == Ensure("big", None, False)
+    assert len(_gen_posts(fake_ollama_url)) == n
+
+
+def test_ensure_cpu_mode(fake_ollama_url):
+    _seed(fake_ollama_url, vram=0)
+    m = Models(fake_ollama_url)
+    m.load("big", 4096)
+    assert m.loaded() == [Loaded("big", 3000, 0)]
+    n = len(_gen_posts(fake_ollama_url))
+    assert RoleSlots(m, 4096, False).ensure("big", None, False, True) == Ensure("big", None, False)
+    assert len(_gen_posts(fake_ollama_url)) == n

@@ -1593,6 +1593,108 @@ class Models:
             _mlog.debug("library search failed", exc_info=True)
             return []
 
+    def load(self, name: str, num_ctx: int) -> float:
+        """Load `name` and pin it (keep_alive -1). Returns the load time in seconds."""
+        r = requests.post(f"{self.base}/api/generate",
+                          json={"model": name, "keep_alive": -1, "options": {"num_ctx": num_ctx}},
+                          timeout=(10, 600))
+        d = self._generate_json(r)
+        return float(d.get("load_duration") or 0) / 1e9
+
+    def unload(self, name: str) -> None:
+        r = requests.post(f"{self.base}/api/generate", json={"model": name, "keep_alive": 0},
+                          timeout=(10, 600))
+        self._generate_json(r)
+
+    @staticmethod
+    def _generate_json(r) -> dict:
+        try:
+            d = r.json()
+        except ValueError:
+            d = {}
+        if isinstance(d, dict) and d.get("error"):
+            raise ModelError(str(d["error"]))
+        r.raise_for_status()
+        return d if isinstance(d, dict) else {}
+
+    def loaded(self) -> list[Loaded]:
+        r = requests.get(f"{self.base}/api/ps", timeout=10)
+        r.raise_for_status()
+        return [Loaded(m.get("name") or m.get("model") or "", int(m.get("size") or 0),
+                       int(m.get("size_vram") or 0)) for m in r.json().get("models", [])]
+
+
+NOTICE_NO_FIT = ("Thorough and Quick don't both fit in VRAM and swapping is off. "
+                 "Pick preset A or C in Settings, or turn swapping on.")
+SLOW_LOAD_S = 20
+
+
+@dataclass(frozen=True)
+class Loaded:
+    name: str
+    size: int
+    size_vram: int
+
+
+@dataclass
+class SlotReport:
+    load_s: dict[str, float]
+    both_fit: bool
+    resident: list[str]
+    notices: list[str]
+
+
+@dataclass
+class Ensure:
+    model: str
+    load_s: float | None
+    fallback: bool
+
+
+class RoleSlots:
+    """Keeps the Thorough and Quick models loaded, or swaps them when they don't fit together."""
+
+    def __init__(self, models: Models, num_ctx: int, gpu: bool):
+        self.models, self.num_ctx, self.gpu = models, num_ctx, gpu
+
+    def _fits(self, loaded: dict[str, Loaded], names: list[str]) -> bool:
+        return all(n in loaded and (not self.gpu or loaded[n].size_vram >= loaded[n].size)
+                   for n in names)
+
+    def preload(self, thorough: str | None, quick: str | None, swapping: bool) -> SlotReport:
+        names: list[str] = []
+        for n in (thorough, quick):
+            if n is not None and n not in names:
+                names.append(n)
+        load_s = {n: self.models.load(n, self.num_ctx) for n in names}
+        notices: list[str] = []
+        both_fit, resident = True, list(names)
+        if not self._fits({m.name: m for m in self.models.loaded()}, names):
+            both_fit = False
+            for n in names:
+                self.models.unload(n)
+            if thorough is not None:
+                load_s[thorough] = self.models.load(thorough, self.num_ctx)
+            resident = [thorough] if thorough is not None else []
+            if not swapping:
+                notices.append(NOTICE_NO_FIT)
+        if swapping and any(s > SLOW_LOAD_S for s in load_s.values()):
+            notices.append(f"Loading took {max(load_s.values()):.0f} s. If your models are on a slow "
+                           "drive, turn Model swapping off in Settings.")
+        return SlotReport(load_s, both_fit, resident, notices)
+
+    def ensure(self, want: str, other: str | None, swapping: bool, both_fit: bool) -> Ensure:
+        present = {m.name: m for m in self.models.loaded()}
+        if want in present:  # gpu=False: presence is enough
+            return Ensure(want, None, False)
+        if not swapping:
+            if other is not None and other in present:
+                return Ensure(other, None, True)  # never load mid-chat
+            return Ensure(want, None, False)  # Ollama loads it on the chat request
+        if not both_fit and other is not None and other != want and other in present:
+            self.models.unload(other)
+        return Ensure(want, self.models.load(want, self.num_ctx), False)
+
 
 # ===== CORE =====
 import contextlib  # noqa: E402
