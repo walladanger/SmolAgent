@@ -288,3 +288,31 @@ def test_env_sets_noprune_only_for_a_custom_models_dir(tmp_home, monkeypatch, tm
     assert "OLLAMA_NOPRUNE" not in Engine(data_dir(), Settings()).env(11435)
     e = Engine(data_dir(), Settings(engine_models_dir=str(tmp_path / "ollama-models"))).env(11435)
     assert e["OLLAMA_NOPRUNE"] == "1" and e["OLLAMA_MODELS"] == str(tmp_path / "ollama-models")
+
+
+# ---- I8: a verified zip left in _dl is reused; I7(c): install phases ----
+def test_verified_zip_in_dl_is_not_downloaded_again(tmp_home, release_server):
+    dl = data_dir() / "engine" / "_dl"
+    dl.mkdir(parents=True)
+    (dl / release_server.asset).write_bytes(release_server.zip_path.read_bytes())
+    seen = []
+    Engine(data_dir(), Settings(), base_url=release_server.url).install(
+        "v9.9.9", progress=lambda a, d, t: seen.append((a, d, t)))
+    assert release_server.asset_gets() == 0
+    assert (data_dir() / "engine" / "v9.9.9" / "smolagent-engine.exe").exists()
+    assert seen and seen[-1][1] == seen[-1][2] > 0  # still reported as complete
+
+
+def test_stale_zip_in_dl_is_replaced(tmp_home, release_server):
+    dl = data_dir() / "engine" / "_dl"
+    dl.mkdir(parents=True)
+    (dl / release_server.asset).write_bytes(b"a zip from some other version")
+    Engine(data_dir(), Settings(), base_url=release_server.url).install("v9.9.9")
+    assert release_server.asset_gets() == 1
+    assert Engine(data_dir(), Settings()).is_installed("v9.9.9")
+
+
+def test_install_reports_verify_and_unpack_phases(tmp_home, release_server):
+    phases = []
+    Engine(data_dir(), Settings(), base_url=release_server.url).install("v9.9.9", phase=phases.append)
+    assert phases == ["Verifying the engine…", "Unpacking the engine…"]

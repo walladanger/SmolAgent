@@ -98,7 +98,7 @@ def test_install_progress_shows_in_status(tmp_home, monkeypatch):
     core = Core(model=ScriptedModel())
     gate, resume = threading.Event(), threading.Event()
 
-    def fake_install(version=app.ENGINE_PINNED, progress=None):
+    def fake_install(version=app.ENGINE_PINNED, progress=None, phase=None):
         progress("engine", 25, 100)
         gate.set()
         resume.wait(5)
@@ -134,7 +134,7 @@ def test_update_engine_installs_and_restarts(tmp_home, monkeypatch):
     monkeypatch.setattr(core.engine, "latest_version", lambda: "v1.10.0")
     monkeypatch.setattr(core.engine, "installed_version", lambda: "v1.9.0")
     monkeypatch.setattr(core.engine, "stop", lambda: calls.append("stop"))
-    monkeypatch.setattr(core.engine, "install", lambda v, progress=None: calls.append(("install", v)) or v)
+    monkeypatch.setattr(core.engine, "install", lambda v, progress=None, phase=None: calls.append(("install", v)) or v)
     monkeypatch.setattr(core.engine, "start", lambda *a, **k: calls.append("start") or "http://x")
     assert core.update_engine() == "v1.10.0"
     assert calls == ["stop", ("install", "v1.10.0"), "start"]
@@ -311,3 +311,12 @@ def test_update_engine_restarts_old_engine_when_install_fails(tmp_home, monkeypa
     with pytest.raises(EngineError, match="offline"):
         core.update_engine()
     assert calls == ["stop", "install", "start"]
+
+
+def test_status_shows_install_phases(tmp_home, release_server, monkeypatch):
+    core = Core(model=ScriptedModel())
+    _pinned_release(core, release_server, monkeypatch)
+    banners = []
+    core.install_engine(phase=lambda text: banners.append(core.status().text))
+    assert banners == ["Verifying the engine…", "Unpacking the engine…"]
+    assert core.status().text == "Engine isn't running. Click Start engine in Settings."

@@ -705,6 +705,8 @@ ENGINE_EXE = "smolagent-engine.exe"
 ENGINE_ASSET = "ollama-windows-amd64.zip"
 ENGINE_ROCM_ASSET = "ollama-windows-amd64-rocm.zip"
 ENGINE_FALLBACK_PORTS = range(11436, 11461)
+ENGINE_VERIFY_TEXT = "Verifying the engine…"
+ENGINE_UNPACK_TEXT = "Unpacking the engine…"
 EXTERNAL_OLLAMA_PORT = 11434  # the user's own Ollama; never touched
 
 
@@ -898,12 +900,16 @@ class Engine:
         return h.hexdigest()
 
     def install(self, version: str = ENGINE_PINNED,
-                progress: Callable[[str, int, int], None] | None = None) -> str:
+                progress: Callable[[str, int, int], None] | None = None,
+                phase: Callable[[str], None] | None = None) -> str:
         """Download, verify and switch to `version`; a no-op when it is already installed. The new files
         are unpacked beside the live ones and swapped in, so a live version folder is never deleted
-        while the engine runs from it: a running engine is stopped only for the swap, then restarted."""
+        while the engine runs from it: a running engine is stopped only for the swap, then restarted.
+        progress(asset, done, total) reports the download; phase(text) reports ENGINE_VERIFY_TEXT and
+        ENGINE_UNPACK_TEXT. A zip already in _dl that matches its checksum is not downloaded again."""
         if self.is_installed(version):
             return version
+        say = phase or (lambda text: None)
         assets = [ENGINE_ASSET] + ([ENGINE_ROCM_ASSET] if has_amd_gpu() else [])
         dl = self.root / "_dl"
         try:
@@ -915,7 +921,16 @@ class Engine:
                 if asset not in sums:
                     raise EngineError(f"No checksum listed for {asset}")
                 dest = dl / asset
+                if dest.exists():  # left by an install that was interrupted after its download
+                    say(ENGINE_VERIFY_TEXT)
+                    if self._sha256(dest) == sums[asset]:
+                        if progress:
+                            size = dest.stat().st_size
+                            progress(asset, size, size)
+                        continue
+                    dest.unlink()  # e.g. another version's zip
                 self._download(f"{self.base_url}/{version}/{asset}", dest, asset, progress)
+                say(ENGINE_VERIFY_TEXT)
                 if self._sha256(dest) != sums[asset]:
                     dest.unlink(missing_ok=True)
                     dest.with_name(dest.name + ".part").unlink(missing_ok=True)
@@ -927,6 +942,7 @@ class Engine:
             raise
         except OSError as e:
             raise EngineError(f"Engine download failed: {e}") from e
+        say(ENGINE_UNPACK_TEXT)
         try:
             self._swap_in(version, self._unpack(version, [dl / a for a in assets]))
         except (OSError, zipfile.BadZipFile) as e:
@@ -1416,30 +1432,38 @@ class Core:
         """The engine job running now ("installing", "updating", "starting"), else None."""
         return self._engine_job
 
-    def _install(self, version: str, progress: Callable[[str, int, int], None] | None) -> None:
-        """engine.install() with its progress mirrored into the status banner. (_install_text is a plain
-        attribute, not under _lock: set_settings() holds _lock while it waits on the engine.)"""
+    def _install(self, version: str, progress: Callable[[str, int, int], None] | None,
+                 phase: Callable[[str], None] | None) -> None:
+        """engine.install() with its progress and phases mirrored into the status banner. (_install_text
+        is a plain attribute, not under _lock: set_settings() holds _lock while it waits on the engine.)"""
         def rec(name: str, done: int, total: int) -> None:
             pct = min(100, int(done * 100 / total)) if total else 0
             self._install_text = f"Downloading the engine… ({pct}%)"
             if progress:
                 progress(name, done, total)
 
+        def rec_phase(text: str) -> None:
+            self._install_text = text
+            if phase:
+                phase(text)
+
         self._install_text = "Downloading the engine… (0%)"
         try:
-            self.engine.install(version, rec)
+            self.engine.install(version, rec, phase=rec_phase)
         finally:
             self._install_text = None
 
-    def install_engine(self, progress: Callable[[str, int, int], None] | None = None) -> str:
+    def install_engine(self, progress: Callable[[str, int, int], None] | None = None,
+                       phase: Callable[[str], None] | None = None) -> str:
         """Install the tested engine unless an engine is already installed. Returns the installed version."""
         with self._engine_op("installing"):
             if self.engine.is_installed():
                 return self.engine.installed_version() or ENGINE_PINNED
-            self._install(ENGINE_PINNED, progress)
+            self._install(ENGINE_PINNED, progress, phase)
             return ENGINE_PINNED
 
-    def update_engine(self, progress: Callable[[str, int, int], None] | None = None) -> str:
+    def update_engine(self, progress: Callable[[str, int, int], None] | None = None,
+                      phase: Callable[[str], None] | None = None) -> str:
         with self._engine_op("updating"):
             latest = self.engine.latest_version()
             installed = self.engine.installed_version()
@@ -1448,7 +1472,7 @@ class Core:
             was_running = self.engine.running()
             self.engine.stop()
             try:
-                self._install(latest, progress)
+                self._install(latest, progress, phase)
             except BaseException:
                 if was_running:  # back to the old version; the install error is the one to report
                     with contextlib.suppress(EngineError):
@@ -2028,19 +2052,22 @@ def engine_action(core: Core, action: str) -> Iterator[str]:
         yield ENGINE_BUSY_TEXT.format(job=job)
         return
 
-    def work(progress):
+    def work(progress):  # progress(name, done, total) for the download; progress(text) for a phase
         if action == "install":
             already = core.engine.is_installed()
-            ver = core.install_engine(progress)
+            ver = core.install_engine(progress, phase=progress)
             return f"Engine {ver} is already installed." if already else "Engine installed."
         if action == "update":
-            return f"Engine is at {core.update_engine(progress)}."
+            return f"Engine is at {core.update_engine(progress, phase=progress)}."
         core.start_engine()
         return "Engine started."
 
     yield "Working…"
     for kind, payload in _run_bg(work):
         if kind == "progress":
+            if len(payload) == 1:  # a phase: "Verifying the engine…" / "Unpacking the engine…"
+                yield payload[0]
+                continue
             name, done, total = payload
             yield f"Downloading {name}… {int(done * 100 / total) if total else 0}%"
         elif kind == "error":

@@ -300,7 +300,7 @@ def test_engine_action_start_error_path(tmp_home):
 def test_engine_action_install_streams_progress(tmp_home, monkeypatch):
     core = app.Core(home=tmp_home)
 
-    def fake_install(version, progress=None):
+    def fake_install(version, progress=None, phase=None):
         progress("ollama.zip", 50, 100)
         time.sleep(0.3)
         progress("ollama.zip", 100, 100)
@@ -537,3 +537,19 @@ def test_models_folder_has_sharing_note(tmp_home):
     assert len(boxes) == 1 and boxes[0].info == app.MODELS_DIR_NOTE
     assert app.MODELS_DIR_NOTE == ("Pointing this at your normal Ollama folder shares models: "
                                    "deleting here deletes there too.")
+
+
+def test_engine_action_shows_install_phases(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home)
+
+    def fake_install(version, progress=None, phase=None):
+        progress("ollama.zip", 100, 100)
+        time.sleep(0.3)
+        phase("Verifying the engine…")
+        time.sleep(0.3)
+        phase("Unpacking the engine…")
+        time.sleep(0.3)
+
+    monkeypatch.setattr(core.engine, "install", fake_install)
+    out = list(engine_action(core, "install"))
+    assert "Verifying the engine…" in out and "Unpacking the engine…" in out and out[-1] == "Engine installed."
