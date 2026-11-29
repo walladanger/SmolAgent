@@ -914,3 +914,176 @@ class Engine:
         self._close_log()
         _close_job(self._job)
         self._job = None
+
+
+# ===== MODELS =====
+import logging  # noqa: E402
+from html.parser import HTMLParser  # noqa: E402
+
+_mlog = logging.getLogger("smolagent.models")
+
+NO_TOOLS_WARNING = "This model can't call tools, so SmolAgent can't search with it."
+SEARCH_FALLBACK = "Search isn't available right now. Type a model name below."
+LIBRARY_SEARCH_URL = "https://ollama.com/search"
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+_SIZE_RE = re.compile(r"^e?\d+(\.\d+)?[bm]$", re.I)
+
+
+class ModelError(Exception):
+    pass
+
+
+@dataclass
+class ModelInfo:
+    name: str
+    size_bytes: int
+    tools: bool | None
+
+
+@dataclass
+class LibraryModel:
+    name: str
+    description: str
+    capabilities: list[str]
+    sizes: list[str]
+
+
+@dataclass
+class PullProgress:
+    status: str
+    completed: int
+    total: int
+
+
+class _SearchParser(HTMLParser):
+    """Reads ollama.com/search cards: <li> holding <a href="/library/NAME">, a
+    <p> description, and badge <span class="... rounded-md ...">: size tags look
+    like "8b"; any other badge text is a capability (tools, vision, ...)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.models: list[LibraryModel] = []
+        self._cur: LibraryModel | None = None
+        self._in_p = False
+        self._in_badge = False
+        self._text = ""
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "a":
+            m = re.fullmatch(r"/library/([^/?#]+)", a.get("href") or "")
+            if m:
+                self._cur = LibraryModel(m.group(1), "", [], [])
+                self.models.append(self._cur)
+        elif self._cur is not None:
+            if tag == "p":
+                self._in_p, self._text = True, ""
+            elif tag == "span" and "rounded-md" in (a.get("class") or ""):
+                self._in_badge, self._text = True, ""
+
+    def handle_data(self, data):
+        if self._in_p or self._in_badge:
+            self._text += data
+
+    def handle_endtag(self, tag):
+        c = self._cur
+        if c is None:
+            return
+        if tag == "p" and self._in_p:
+            self._in_p = False
+            if not c.description:
+                c.description = " ".join(self._text.split())
+        elif tag == "span" and self._in_badge:
+            self._in_badge = False
+            t = self._text.strip().lower()
+            if t:
+                lst = c.sizes if _SIZE_RE.match(t) else c.capabilities
+                if t not in lst:
+                    lst.append(t)
+        elif tag == "a":
+            self._cur = None
+
+
+def parse_library_search(html: str) -> list[LibraryModel]:
+    """Parse an ollama.com search page; [] when the markup is not recognised."""
+    try:
+        p = _SearchParser()
+        p.feed(html)
+        p.close()
+    except Exception:
+        _mlog.debug("library search parse failed", exc_info=True)
+        return []
+    seen: set[str] = set()
+    out = []
+    for m in p.models:
+        if m.name not in seen:
+            seen.add(m.name)
+            out.append(m)
+    return out
+
+
+class Models:
+    """Model manager for any Ollama-compatible base URL."""
+
+    def __init__(self, base_url: str):
+        self.base = base_url.rstrip("/")
+
+    def capabilities(self, name: str) -> list[str]:
+        r = requests.post(f"{self.base}/api/show", json={"model": name}, timeout=10)
+        r.raise_for_status()
+        return list(r.json().get("capabilities") or [])
+
+    def installed(self) -> list[ModelInfo]:
+        r = requests.get(f"{self.base}/api/tags", timeout=10)
+        r.raise_for_status()
+        out = []
+        for m in r.json().get("models", []):
+            name = m.get("name") or m.get("model") or ""
+            try:
+                tools: bool | None = "tools" in self.capabilities(name)
+            except Exception:
+                _mlog.debug("show failed for %s", name, exc_info=True)
+                tools = None
+            out.append(ModelInfo(name, int(m.get("size") or 0), tools))
+        return out
+
+    def pull(self, name: str, cancel: threading.Event | None = None) -> Iterator[PullProgress]:
+        r = requests.post(f"{self.base}/api/pull", json={"model": name}, stream=True,
+                          timeout=(10, None))
+        try:
+            r.raise_for_status()
+            done = total = 0
+            if cancel is not None and cancel.is_set():
+                yield PullProgress("cancelled", done, total)
+                return
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("error"):
+                    raise ModelError(str(d["error"]))
+                done, total = int(d.get("completed") or 0), int(d.get("total") or 0)
+                yield PullProgress(str(d.get("status", "")), done, total)
+                if cancel is not None and cancel.is_set():
+                    yield PullProgress("cancelled", done, total)
+                    return
+        finally:
+            r.close()
+
+    def delete(self, name: str) -> None:
+        r = requests.delete(f"{self.base}/api/delete", json={"model": name}, timeout=10)
+        r.raise_for_status()
+
+    def search_library(self, query: str, timeout: float = 10) -> list[LibraryModel]:
+        try:
+            r = requests.get(LIBRARY_SEARCH_URL, params={"q": query, "c": "tools"},
+                             headers={"User-Agent": _BROWSER_UA}, timeout=timeout)
+            r.raise_for_status()
+            return parse_library_search(r.text)
+        except Exception:
+            _mlog.debug("library search failed", exc_info=True)
+            return []

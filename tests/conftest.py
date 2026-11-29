@@ -165,3 +165,33 @@ def release_server(tmp_path):
     srv = _ReleaseServer(tmp_path / "release")
     yield srv
     srv.close()
+
+
+# ---- model manager test support (Task 6) ----
+import socket as _socket  # noqa: E402
+import subprocess as _subprocess  # noqa: E402
+import time as _time  # noqa: E402
+import urllib.request as _urlreq  # noqa: E402
+
+
+@pytest.fixture
+def fake_ollama_url():
+    with _socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = _subprocess.Popen([sys.executable, str(FAKE_OLLAMA), str(port)])
+    url = f"http://127.0.0.1:{port}"
+    try:
+        deadline = _time.time() + 10
+        while True:
+            try:
+                _urlreq.urlopen(url + "/api/version", timeout=1).close()
+                break
+            except OSError:
+                if _time.time() > deadline:
+                    raise RuntimeError("fake ollama did not start")
+                _time.sleep(0.05)
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(5)
