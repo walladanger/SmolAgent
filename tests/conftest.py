@@ -89,3 +89,79 @@ class RaisingModel(Model):
 
     def generate(self, messages, **kwargs):
         raise self.exc
+
+
+# ---- engine test support (Task 5) ----
+import hashlib  # noqa: E402
+import http.server  # noqa: E402
+import re as _re  # noqa: E402
+import threading  # noqa: E402
+import zipfile  # noqa: E402
+
+FAKE_OLLAMA = Path(__file__).resolve().parent / "fake_ollama.py"
+
+
+class _ReleaseServer:
+    def __init__(self, root: Path):
+        self.root = root
+        self.last_range_header = None
+        self.asset = "ollama-windows-amd64.zip"
+        d = root / "v9.9.9"
+        d.mkdir(parents=True)
+        self.zip_path = d / self.asset
+        with zipfile.ZipFile(self.zip_path, "w") as z:
+            z.writestr("ollama.exe", b"MZ" + b"\x00" * 200_000)
+            z.writestr("lib/x.txt", "x")
+        digest = hashlib.sha256(self.zip_path.read_bytes()).hexdigest()
+        self.sums = d / "sha256sum.txt"
+        self.sums.write_text(f"{digest}  ./{self.asset}\n")
+        outer = self
+
+        class H(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, directory=str(root), **kw)
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                m = _re.match(r"bytes=(\d+)-", rng or "")
+                path = Path(self.translate_path(self.path))
+                if not m or not path.is_file():
+                    return super().do_GET()
+                outer.last_range_header = rng
+                data = path.read_bytes()
+                start = int(m.group(1))
+                if start >= len(data):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{len(data)}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = data[start:]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def corrupt_checksum(self):
+        self.sums.write_text(f"{'0' * 64}  ./{self.asset}\n")
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(5)
+
+
+@pytest.fixture
+def release_server(tmp_path):
+    srv = _ReleaseServer(tmp_path / "release")
+    yield srv
+    srv.close()

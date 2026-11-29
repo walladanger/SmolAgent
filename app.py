@@ -554,3 +554,331 @@ def find_citations(answer: str, page_counts: dict[str, int]) -> list[tuple[str, 
         if (key, page) not in out:
             out.append((key, page))
     return out
+
+
+# ===== ENGINE =====
+import shutil  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+import zipfile  # noqa: E402
+
+import requests  # noqa: E402
+
+ENGINE_PINNED = "v0.40.9"  # tested Ollama tag
+ENGINE_EXE = "smolagent-engine.exe"
+ENGINE_ASSET = "ollama-windows-amd64.zip"
+ENGINE_ROCM_ASSET = "ollama-windows-amd64-rocm.zip"
+ENGINE_FALLBACK_PORTS = range(11436, 11461)
+EXTERNAL_OLLAMA_PORT = 11434  # the user's own Ollama; never touched
+
+
+class EngineError(Exception):
+    pass
+
+
+def has_amd_gpu() -> bool:
+    """True if Windows reports an AMD/Radeon video controller. False elsewhere or on error."""
+    if sys.platform != "win32":
+        return False
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name"],
+            capture_output=True, text=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    low = out.lower()
+    return "amd" in low or "radeon" in low
+
+
+def _kill_on_close_job():
+    """Windows Job Object that kills its processes when our handle closes. None elsewhere/on error."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IO(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class EXT(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BASIC), ("IoInfo", IO), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = EXT()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # 9 = JobObjectExtendedLimitInformation
+        if not k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(wintypes.HANDLE(job))
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _assign_to_job(job, proc: "subprocess.Popen") -> None:
+    if job is None or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        ctypes.windll.kernel32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(proc._handle))
+    except Exception:
+        pass
+
+
+class Engine:
+    """Our own headless, renamed copy of Ollama on its own port and models folder."""
+
+    def __init__(self, home: Path, settings: Settings,
+                 base_url: str = "https://github.com/ollama/ollama/releases/download"):
+        self.home = Path(home)
+        self.settings = settings
+        self.base_url = base_url.rstrip("/")
+        self.root = self.home / "engine"
+        self._proc: subprocess.Popen | None = None
+        self._log = None
+        self._job = None
+        self.url: str | None = None
+
+    # ---- install ----
+    def _current_path(self) -> Path:
+        return self.root / "current.json"
+
+    def _current(self) -> dict | None:
+        try:
+            d = json.loads(self._current_path().read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) and d.get("version") and d.get("exe") else None
+        except (OSError, ValueError):
+            return None
+
+    def installed_version(self) -> str | None:
+        cur = self._current()
+        return cur["version"] if cur else None
+
+    def latest_version(self) -> str:
+        try:
+            r = requests.head("https://github.com/ollama/ollama/releases/latest",
+                              allow_redirects=True, timeout=15)
+            r.raise_for_status()
+        except requests.RequestException as e:
+            raise EngineError(f"Could not check the latest engine version: {e}") from e
+        return r.url.rstrip("/").rsplit("/", 1)[-1]
+
+    def _download(self, url: str, dest: Path, name: str,
+                  progress: Callable[[str, int, int], None] | None) -> None:
+        part = dest.with_name(dest.name + ".part")
+        have = part.stat().st_size if part.exists() else 0
+        headers = {"Range": f"bytes={have}-"} if have else {}
+        with requests.get(url, headers=headers, stream=True, timeout=30) as r:
+            if r.status_code == 416 and have:  # .part is already complete
+                total = have
+            else:
+                r.raise_for_status()
+                if r.status_code == 206:
+                    total = have + int(r.headers.get("Content-Length") or 0)
+                else:  # server ignored Range: start over
+                    have = 0
+                    total = int(r.headers.get("Content-Length") or 0)
+                with open(part, "ab" if have else "wb") as f:
+                    done = have
+                    for chunk in r.iter_content(1024 * 1024):
+                        f.write(chunk)
+                        done += len(chunk)
+                        if progress:
+                            progress(name, done, total or done)
+                total = done
+        if progress:
+            progress(name, total, total)
+        os.replace(part, dest)
+
+    @staticmethod
+    def _parse_sums(text: str) -> dict[str, str]:
+        out = {}
+        for line in text.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                out[parts[1].strip().lstrip("*").removeprefix("./")] = parts[0].lower()
+        return out
+
+    @staticmethod
+    def _sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def install(self, version: str = ENGINE_PINNED,
+                progress: Callable[[str, int, int], None] | None = None) -> str:
+        assets = [ENGINE_ASSET] + ([ENGINE_ROCM_ASSET] if has_amd_gpu() else [])
+        dl = self.root / "_dl"
+        dl.mkdir(parents=True, exist_ok=True)
+        try:
+            r = requests.get(f"{self.base_url}/{version}/sha256sum.txt", timeout=30)
+            r.raise_for_status()
+            sums = self._parse_sums(r.text)
+            for asset in assets:
+                if asset not in sums:
+                    raise EngineError(f"No checksum listed for {asset}")
+                dest = dl / asset
+                self._download(f"{self.base_url}/{version}/{asset}", dest, asset, progress)
+                if self._sha256(dest) != sums[asset]:
+                    dest.unlink(missing_ok=True)
+                    dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+                    raise EngineError(f"Checksum mismatch for {asset}")
+        except requests.RequestException as e:
+            raise EngineError(f"Engine download failed: {e}") from e
+        except EngineError:
+            shutil.rmtree(dl, ignore_errors=True)
+            raise
+        vdir = self.root / version
+        shutil.rmtree(vdir, ignore_errors=True)
+        vdir.mkdir(parents=True)
+        base = vdir.resolve()
+        for asset in assets:
+            with zipfile.ZipFile(dl / asset) as z:
+                for member in z.namelist():
+                    if not (vdir / member).resolve().is_relative_to(base):
+                        raise EngineError(f"Unsafe path in {asset}: {member}")
+                z.extractall(vdir)
+        exe = vdir / ENGINE_EXE
+        if not (vdir / "ollama.exe").exists():
+            raise EngineError("ollama.exe missing from engine archive")
+        os.replace(vdir / "ollama.exe", exe)
+        tmp = self._current_path().with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": version, "exe": str(exe.relative_to(self.root))}), encoding="utf-8")
+        os.replace(tmp, self._current_path())
+        for p in self.root.iterdir():
+            if p.is_dir() and p.name != version:
+                shutil.rmtree(p, ignore_errors=True)
+        return version
+
+    # ---- run ----
+    def command(self) -> list[str]:
+        cur = self._current()
+        if not cur:
+            raise EngineError("Engine is not installed")
+        return [str(self.root / cur["exe"]), "serve"]
+
+    def models_dir(self) -> Path:
+        return Path(self.settings.engine_models_dir) if self.settings.engine_models_dir else self.home / "models"
+
+    def env(self, port: int) -> dict[str, str]:
+        e = dict(os.environ)
+        e.update({
+            "OLLAMA_HOST": f"127.0.0.1:{port}",
+            "OLLAMA_MODELS": str(self.models_dir()),
+            "OLLAMA_CONTEXT_LENGTH": str(self.settings.num_ctx),
+            "OLLAMA_KEEP_ALIVE": "10m",
+        })
+        return e
+
+    @staticmethod
+    def _bindable(port: int) -> bool:
+        with socket.socket() as s:
+            if sys.platform != "win32":  # ignore TIME_WAIT leftovers; a live listener still conflicts
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+                return True
+            except OSError:
+                return False
+
+    def pick_port(self) -> int:
+        want = self.settings.engine_port
+        if want != EXTERNAL_OLLAMA_PORT and self._bindable(want):
+            return want
+        for p in ENGINE_FALLBACK_PORTS:
+            if p != EXTERNAL_OLLAMA_PORT and self._bindable(p):
+                return p
+        raise EngineError("No free port for the engine (tried 11436-11460)")
+
+    def _log_tail(self, n: int = 20) -> str:
+        try:
+            lines = (self.home / "logs" / "engine.log").read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        return "\n".join(lines[-n:])
+
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self, timeout: float = 60) -> str:
+        if self.running() and self.url:
+            return self.url
+        port = self.pick_port()
+        models = self.models_dir()
+        models.mkdir(parents=True, exist_ok=True)
+        (self.home / "logs").mkdir(parents=True, exist_ok=True)
+        cmd = [a.replace("{port}", str(port)) for a in self.command()]
+        self._log = open(self.home / "logs" / "engine.log", "ab")
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            self._proc = subprocess.Popen(cmd, env=self.env(port), stdout=self._log, stderr=subprocess.STDOUT,
+                                          stdin=subprocess.DEVNULL, creationflags=flags)
+        except OSError as e:
+            self._close_log()
+            raise EngineError(f"Could not start the engine: {e}") from e
+        self._job = _kill_on_close_job()
+        _assign_to_job(self._job, self._proc)
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._proc.poll() is not None:
+                code = self._proc.returncode
+                self.stop()
+                raise EngineError(f"Engine exited early (code {code}).\n{self._log_tail()}")
+            try:
+                if requests.get(base + "/api/version", timeout=2).ok:
+                    self.url = base
+                    return base
+            except requests.RequestException:
+                pass
+            if time.monotonic() > deadline:
+                self.stop()
+                raise EngineError(f"Engine did not become ready in {timeout:g}s.\n{self._log_tail()}")
+            time.sleep(0.2)
+
+    def _close_log(self) -> None:
+        if self._log:
+            self._log.close()
+            self._log = None
+
+    def stop(self) -> None:
+        p = self._proc
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        self._proc = None
+        self.url = None
+        self._close_log()
+        if self._job is not None and sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(self._job))
+            except Exception:
+                pass
+        self._job = None
