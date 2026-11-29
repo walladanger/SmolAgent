@@ -118,3 +118,41 @@ def test_embedder_shapes(embedder):
     assert d.shape == (2, 384) and d.dtype == np.float32
     assert abs(float(np.linalg.norm(d[0])) - 1.0) < 1e-4
     assert embedder.embed_query("hi").shape == (384,)
+
+
+class _ShortEmbedder:
+    """Returns no vectors, so the chunk insert raises IndexError after pages were already inserted."""
+
+    def embed_docs(self, texts):
+        import numpy as np
+
+        return np.zeros((0, 384), dtype=np.float32)
+
+    def embed_query(self, text):
+        raise AssertionError("not used")
+
+
+def test_failed_write_leaves_no_orphan_rows(tmp_path, _sample_pdf):
+    folder = _folder(tmp_path, (_sample_pdf, "sample.pdf"))
+    lib = app.Library(tmp_path / "home", _ShortEmbedder())
+    r = lib.index_folder(folder)
+    assert r.added == [] and r.skipped and r.skipped[0][0] == "sample.pdf"
+    assert r.skipped[0][1].startswith("IndexError")
+    s = lib.stats()
+    assert s["files"] == 0 and s["pages"] == 0 and s["chunks"] == 0
+
+
+def test_failed_rewrite_keeps_old_rows(tmp_path, embedder, _sample_pdf):
+    folder = _folder(tmp_path, (_sample_pdf, "sample.pdf"))
+    home = tmp_path / "home"
+    lib = app.Library(home, embedder)
+    lib.index_folder(folder)
+    before = lib.stats()
+    (folder / "sample.pdf").write_bytes((folder / "sample.pdf").read_bytes() + b"\n%changed\n")
+    lib.embedder = _ShortEmbedder()
+    r = lib.index_folder(folder)
+    assert r.updated == [] and r.skipped[0][0] == "sample.pdf"
+    after = lib.stats()
+    assert {k: after[k] for k in ("files", "pages", "chunks")} == {k: before[k] for k in ("files", "pages", "chunks")}
+    lib.embedder = embedder
+    assert lib.search("caliper guide bolts")[0].page == 1
