@@ -1411,18 +1411,25 @@ def _run_bg(work: Callable[[Callable[[str, int, int], None]], object]) -> Iterat
             q.put(("error", e))
 
     threading.Thread(target=target, daemon=True).start()
+    pending = None
     while True:
-        kind, payload = q.get()
-        while kind == "progress":  # keep only the newest progress item
+        kind, payload = pending or q.get()
+        pending = None
+        while kind == "progress":  # keep only the newest progress item, but never swallow the final one
             try:
                 nxt = q.get_nowait()
             except queue.Empty:
                 break
-            kind, payload = nxt
+            if nxt[0] == "progress":
+                kind, payload = nxt
+            else:
+                pending = nxt
+                break
         yield kind, payload
         if kind != "progress":
             return
-        time.sleep(0.2)
+        if pending is None:
+            time.sleep(0.2)
 
 
 # ---- chat ----
@@ -1552,6 +1559,13 @@ class PullManager:
                 f"<progress value='{pct}' max='100' style='width:100%'></progress></div>")
 
 
+def pull_view(core: Core, pulls: PullManager):
+    """(progress html, message, installed rows, keep polling). Rows refresh once, when a pull ends."""
+    rows, note = installed_view(core) if pulls.take_finished() else (gr.skip(), "")
+    msg = pulls.message if not pulls.active() else ""
+    return pulls.progress_html(), msg or note or gr.skip(), rows, pulls.active()
+
+
 def status_view(core: Core, pulls: PullManager) -> tuple[str, bool, float]:
     """(status line, show the Pull recommended button, seconds until the next check)."""
     st = core.status()
@@ -1583,6 +1597,59 @@ def _report_text(r: IndexReport) -> str:
     return "\n".join(out)
 
 
+def _progress_text(name: str, done: int, total: int) -> str:
+    return f"Indexing {name} ({done}/{total})"
+
+
+class IndexJob:
+    """A background index run (first-run indexing). The UI polls text/log; progress text and the
+    summary use the same formatters as the Index now button."""
+
+    def __init__(self, core: Core):
+        self.core = core
+        self.text = ""
+        self.log = ""
+        self._thread: threading.Thread | None = None
+        self._finished_unseen = False
+
+    def active(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def take_finished(self) -> bool:
+        was, self._finished_unseen = self._finished_unseen, False
+        return was
+
+    def start(self, folder: str) -> None:
+        if self.active():
+            return
+        self.text, self.log = "Indexing…", ""
+        self._thread = threading.Thread(target=self._run, args=(folder,), name="first-index", daemon=True)
+        self._thread.start()
+
+    def _run(self, folder: str) -> None:
+        try:
+            report = self.core.index_folder(folder, lambda n, d, t: setattr(self, "text", _progress_text(n, d, t)))
+            self.text, self.log = "Done.", _report_text(report)
+        except Exception as e:
+            self.text = f"Indexing failed: {_one_line(e)}"
+        finally:
+            self._finished_unseen = True
+
+
+def index_view(core: Core, job: IndexJob):
+    """(progress line, stats, log) for the timer, or None while there is nothing new to show."""
+    if job.active():
+        return job.text, _stats_text(core), ""
+    if job.take_finished():
+        return job.text, _stats_text(core), job.log
+    return None
+
+
+def selected_tab(job: IndexJob) -> str:
+    """The tab to open on: Library while a first-run index is running, else Chat."""
+    return "library" if job.active() else "chat"
+
+
 def index_run(core: Core, folder: str) -> Iterator[tuple[str, str, str]]:
     """Stream (progress line, stats, log) while the folder is indexed."""
     folder = (folder or "").strip()
@@ -1597,7 +1664,7 @@ def index_run(core: Core, folder: str) -> Iterator[tuple[str, str, str]]:
     for kind, payload in _run_bg(lambda progress: core.index_folder(folder, progress)):
         if kind == "progress":
             name, done, total = payload
-            yield f"Indexing {name} ({done}/{total})", _stats_text(core), ""
+            yield _progress_text(name, done, total), _stats_text(core), ""
         elif kind == "error":
             yield f"Indexing failed: {_one_line(payload)}", _stats_text(core), ""
         else:
@@ -1708,84 +1775,87 @@ def engine_action(core: Core, action: str) -> Iterator[str]:
             yield str(payload)
 
 
-def build_ui(core: Core) -> gr.Blocks:
+def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
     s0 = core.get_settings()
     pulls = PullManager(core)
+    job = index_job or IndexJob(core)
     provider_label = next(k for k, v in PROVIDER_LABELS.items() if v == s0.provider)
 
     with gr.Blocks(title="SmolAgent", analytics_enabled=False) as demo:
         chat_state = gr.State(None)
 
-        with gr.Tab("Chat"):
-            with gr.Row():
-                status_md = gr.Markdown(core.status().text)
-                pull_rec = gr.Button("Pull recommended model", visible=False, scale=0, min_width=240)
-            chatbot = gr.Chatbot(height=520)
-            with gr.Row():
-                box = gr.Textbox(placeholder="Ask about a fault or a job…", show_label=False, container=False, scale=8)
-                send = gr.Button("Send", variant="primary", scale=1, min_width=80)
-                new_chat = gr.Button("New chat", scale=1, min_width=100)
+        with gr.Tabs(selected=selected_tab(job)) as tabs:
+            with gr.Tab("Chat", id="chat"):
+                with gr.Row():
+                    status_md = gr.Markdown(core.status().text)
+                    pull_rec = gr.Button("Pull recommended model", visible=False, scale=0, min_width=240)
+                chatbot = gr.Chatbot(height=520)
+                with gr.Row():
+                    box = gr.Textbox(placeholder="Ask about a fault or a job…", show_label=False, container=False, scale=8)
+                    send = gr.Button("Send", variant="primary", scale=1, min_width=80)
+                    new_chat = gr.Button("New chat", scale=1, min_width=100)
 
-        with gr.Tab("Library"):
-            folder = gr.Textbox(label="PDF folder", value=s0.pdf_folder, placeholder=r"C:\Manuals")
-            index_btn = gr.Button("Index now", variant="primary")
-            index_status = gr.Markdown("")
-            stats_md = gr.Markdown(_stats_text(core))
-            index_log = gr.Textbox(label="Log", lines=8, interactive=False)
+            with gr.Tab("Library", id="library"):
+                folder = gr.Textbox(label="PDF folder", value=s0.pdf_folder, placeholder=r"C:\Manuals")
+                index_btn = gr.Button("Index now", variant="primary")
+                index_status = gr.Markdown("")
+                stats_md = gr.Markdown(_stats_text(core))
+                index_log = gr.Textbox(label="Log", lines=8, interactive=False)
 
-        with gr.Tab("Settings"):
-            provider = gr.Radio(list(PROVIDER_LABELS), value=provider_label, label="Provider")
-            with gr.Accordion("Engine", open=True):
-                eng_info = gr.Markdown(engine_info(core))
+            with gr.Tab("Settings", id="settings"):
+                provider = gr.Radio(list(PROVIDER_LABELS), value=provider_label, label="Provider")
+                with gr.Accordion("Engine", open=True):
+                    eng_info = gr.Markdown(engine_info(core))
+                    with gr.Row():
+                        port = gr.Number(label="Port", value=s0.engine_port, precision=0)
+                        models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
+                                                placeholder=str(data_dir() / "models"))
+                    with gr.Row():
+                        install_btn = gr.Button("Install engine")
+                        start_btn = gr.Button("Start engine")
+                        update_btn = gr.Button("Update engine")
+                    eng_status = gr.Markdown("")
+                with gr.Accordion("Models", open=True):
+                    gr.Markdown(GPU_NOTE)
+                    gr.Markdown("**Installed**")
+                    inst_df = gr.Dataframe(headers=["Name", "Size (GB)", "Tools"], value=[], interactive=False,
+                                           show_label=False)
+                    inst_pick = gr.Textbox(label="Selected installed model", interactive=False)
+                    with gr.Row():
+                        use_btn = gr.Button("Use")
+                        del_btn = gr.Button("Delete", variant="stop")
+                    gr.Markdown("**Find a model** (tool-capable models from ollama.com)")
+                    with gr.Row():
+                        search_box = gr.Textbox(label="Search", placeholder="qwen", scale=4)
+                        search_btn = gr.Button("Search", scale=1)
+                    search_df = gr.Dataframe(headers=["Name", "Sizes", "Description"], value=[], interactive=False,
+                                             show_label=False)
+                    with gr.Row():
+                        size_dd = gr.Dropdown(label="Size", choices=[], allow_custom_value=True)
+                        pull_pick_btn = gr.Button("Pull")
+                    search_pick = gr.Textbox(label="Selected search result", interactive=False)
+                    with gr.Row():
+                        name_box = gr.Textbox(label="Pull by name", placeholder="qwen3:8b", scale=4)
+                        pull_name_btn = gr.Button("Pull", scale=1)
+                    pull_html = gr.HTML("")
+                    cancel_btn = gr.Button("Cancel")
+                    models_msg = gr.Markdown("")
+                with gr.Accordion("External Ollama", open=False):
+                    ollama_url = gr.Textbox(label="URL", value=s0.ollama_url)
+                    ollama_model = gr.Textbox(label="Model", value=s0.ollama_model)
+                with gr.Accordion("Cloud", open=False):
+                    cloud_model = gr.Textbox(label="Model id", value=s0.cloud_model)
+                    api_key = gr.Textbox(label="API key", type="password", value="",
+                                         info="Stored in the system keyring. Never saved to the config file.")
+                theme = gr.Dropdown(list(THEMES), value=s0.theme if s0.theme in THEMES else "Soft",
+                                    label="Theme (applies on restart)")
                 with gr.Row():
-                    port = gr.Number(label="Port", value=s0.engine_port, precision=0)
-                    models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
-                                            placeholder=str(data_dir() / "models"))
-                with gr.Row():
-                    install_btn = gr.Button("Install engine")
-                    start_btn = gr.Button("Start engine")
-                    update_btn = gr.Button("Update engine")
-                eng_status = gr.Markdown("")
-            with gr.Accordion("Models", open=True):
-                gr.Markdown(GPU_NOTE)
-                gr.Markdown("**Installed**")
-                inst_df = gr.Dataframe(headers=["Name", "Size (GB)", "Tools"], value=[], interactive=False,
-                                       show_label=False)
-                inst_pick = gr.Textbox(label="Selected installed model", interactive=False)
-                with gr.Row():
-                    use_btn = gr.Button("Use")
-                    del_btn = gr.Button("Delete", variant="stop")
-                gr.Markdown("**Find a model** (tool-capable models from ollama.com)")
-                with gr.Row():
-                    search_box = gr.Textbox(label="Search", placeholder="qwen", scale=4)
-                    search_btn = gr.Button("Search", scale=1)
-                search_df = gr.Dataframe(headers=["Name", "Sizes", "Description"], value=[], interactive=False,
-                                         show_label=False)
-                with gr.Row():
-                    size_dd = gr.Dropdown(label="Size", choices=[], allow_custom_value=True)
-                    pull_pick_btn = gr.Button("Pull")
-                search_pick = gr.Textbox(label="Selected search result", interactive=False)
-                with gr.Row():
-                    name_box = gr.Textbox(label="Pull by name", placeholder="qwen3:8b", scale=4)
-                    pull_name_btn = gr.Button("Pull", scale=1)
-                pull_html = gr.HTML("")
-                cancel_btn = gr.Button("Cancel")
-                models_msg = gr.Markdown("")
-            with gr.Accordion("External Ollama", open=False):
-                ollama_url = gr.Textbox(label="URL", value=s0.ollama_url)
-                ollama_model = gr.Textbox(label="Model", value=s0.ollama_model)
-            with gr.Accordion("Cloud", open=False):
-                cloud_model = gr.Textbox(label="Model id", value=s0.cloud_model)
-                api_key = gr.Textbox(label="API key", type="password", value="",
-                                     info="Stored in the system keyring. Never saved to the config file.")
-            theme = gr.Dropdown(list(THEMES), value=s0.theme if s0.theme in THEMES else "Soft",
-                                label="Theme (applies on restart)")
-            with gr.Row():
-                save_btn = gr.Button("Save", variant="primary")
-                test_btn = gr.Button("Test connection")
-            settings_msg = gr.Markdown("")
+                    save_btn = gr.Button("Save", variant="primary")
+                    test_btn = gr.Button("Test connection")
+                settings_msg = gr.Markdown("")
 
         status_timer = gr.Timer(STATUS_FAST)
+        index_timer = gr.Timer(1)
         pull_timer = gr.Timer(1, active=False)
 
         # -- chat
@@ -1805,9 +1875,8 @@ def build_ui(core: Core) -> gr.Blocks:
         status_timer.tick(tick, outputs=[status_md, pull_rec, status_timer])
 
         def pull_tick():
-            rows, note = installed_view(core) if pulls.take_finished() else (gr.skip(), "")
-            msg = pulls.message if not pulls.active() else ""
-            return pulls.progress_html(), msg or note or gr.skip(), rows, gr.Timer(1, active=pulls.active())
+            html, msg, rows, active = pull_view(core, pulls)
+            return html, msg, rows, gr.Timer(1, active=active)
 
         pull_timer.tick(pull_tick, outputs=[pull_html, models_msg, inst_df, pull_timer])
 
@@ -1826,6 +1895,12 @@ def build_ui(core: Core) -> gr.Blocks:
             yield from index_run(core, f)
 
         index_btn.click(index_handler, inputs=[folder], outputs=[index_status, stats_md, index_log])
+
+        def index_tick():
+            v = index_view(core, job)
+            return v if v is not None else (gr.skip(), gr.skip(), gr.skip())
+
+        index_timer.tick(index_tick, outputs=[index_status, stats_md, index_log])
 
         # -- models
         def refresh_installed():
@@ -1880,9 +1955,10 @@ def build_ui(core: Core) -> gr.Blocks:
         def on_load():
             rows, note = installed_view(core)
             text, show, every = status_view(core, pulls)
-            return text, gr.Button(visible=show), rows, note, _stats_text(core), engine_info(core)
+            return (text, gr.Button(visible=show), rows, note, _stats_text(core), engine_info(core),
+                    gr.Tabs(selected=selected_tab(job)))
 
-        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info])
+        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info, tabs])
     return demo
 
 
@@ -2017,7 +2093,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _background_startup(core: Core) -> None:
+def _background_startup(core: Core, job: IndexJob) -> None:
     """Thread A: install then start the engine. Thread B: first-run indexing. They run in parallel."""
     s = core.get_settings()
 
@@ -2029,16 +2105,10 @@ def _background_startup(core: Core) -> None:
         except Exception as e:
             print(f"engine startup failed: {_one_line(e)}", file=sys.stderr)
 
-    def index_job() -> None:
-        try:
-            core.index_folder(s.pdf_folder)
-        except Exception as e:
-            print(f"indexing failed: {_one_line(e)}", file=sys.stderr)
-
     if s.provider == "engine":
         threading.Thread(target=engine_job, name="engine-startup", daemon=True).start()
     if s.pdf_folder and Path(s.pdf_folder).is_dir() and not core.library.page_counts():
-        threading.Thread(target=index_job, name="first-index", daemon=True).start()
+        job.start(s.pdf_folder)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2050,12 +2120,13 @@ def main(argv: list[str] | None = None) -> int:
         return _run_selftest("engine-selftest", lambda: _engine_selftest_body(args.model))
 
     core = Core()
-    demo = build_ui(core)
+    job = IndexJob(core)
+    demo = build_ui(core, job)
     port = _free_port()
     _, url, _ = demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
                             ssr_mode=False, theme=_theme(core.get_settings().theme),
                             allowed_paths=[str(data_dir())], footer_links=[])
-    _background_startup(core)
+    _background_startup(core, job)
     try:
         if args.no_window:
             print(f"SmolAgent is running at {url} (Ctrl+C to quit)", flush=True)

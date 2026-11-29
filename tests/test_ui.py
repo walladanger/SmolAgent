@@ -7,8 +7,9 @@ import pytest
 import requests
 
 import app
-from app import (NO_TOOLS_WARNING, SEARCH_FALLBACK, THEMES, ChatState, PullManager, build_ui, chat_send,
-                 installed_rows, main, parse_args, save_ui_settings, search_models)
+from app import (NO_TOOLS_WARNING, SEARCH_FALLBACK, THEMES, ChatState, IndexJob, PullManager, build_ui, chat_send,
+                 delete_model, engine_action, index_run, index_view, installed_rows, main, parse_args, pull_view,
+                 save_ui_settings, search_models, selected_tab, status_view, use_model)
 
 
 def test_build_ui_has_three_tabs(core_with_sample):
@@ -202,3 +203,186 @@ def test_streaming_handlers_are_generator_functions(core_with_sample):
     names = {fn.fn.__name__: inspect.isgeneratorfunction(fn.fn) for fn in demo.fns.values()}
     for n in ("send_handler", "index_handler", "run"):
         assert names[n], n
+
+
+# ---- status line ----
+def test_status_view_no_model_shows_button_and_polls_fast(ext_core):
+    text, show, every = status_view(ext_core, PullManager(ext_core))
+    assert text == app.NO_MODEL_TEXT and show is True and every == app.STATUS_FAST == 3
+
+
+def test_status_view_ok_hides_button_and_polls_slow(ext_core):
+    pm = PullManager(ext_core)
+    pm.start("tiny:1b")
+    wait(pm)
+    text, show, every = status_view(ext_core, pm)
+    s = ext_core.get_settings()
+    s.ollama_model = "tiny:1b"
+    ext_core.set_settings(s)
+    text, show, every = status_view(ext_core, pm)
+    assert "tiny:1b" in text and show is False and every == app.STATUS_SLOW
+
+
+def test_status_view_hides_button_while_pulling(ext_core, monkeypatch):
+    pm = PullManager(ext_core)
+    monkeypatch.setattr(pm, "active", lambda: True)
+    pm.name = "x"
+    text, show, every = status_view(ext_core, pm)
+    assert show is False and "pulling x" in text and every == 3
+
+
+def test_pull_view_refreshes_rows_once_when_done(ext_core):
+    pm = PullManager(ext_core)
+    pm.start("tiny:1b")
+    wait(pm)
+    html, msg, rows, active = pull_view(ext_core, pm)
+    assert "Pulled tiny:1b" in msg and ["tiny:1b", "0.00", "✓"] in rows and active is False
+    _, _, rows2, _ = pull_view(ext_core, pm)
+    assert not isinstance(rows2, list)  # second poll: gr.skip(), not a re-read
+
+
+# ---- model actions ----
+def test_use_model_sets_engine_model(tmp_home):
+    core = app.Core(home=tmp_home)
+    assert use_model(core, "foo:1b") == "Using foo:1b."
+    assert core.get_settings().engine_model == "foo:1b"
+    assert "Click a row" in use_model(core, "")
+
+
+def test_use_model_sets_ollama_model(ext_core):
+    use_model(ext_core, "foo:1b")
+    assert ext_core.get_settings().ollama_model == "foo:1b"
+
+
+def test_delete_model_removes_it(ext_core):
+    pm = PullManager(ext_core)
+    pm.start("tiny:1b")
+    wait(pm)
+    assert delete_model(ext_core, "tiny:1b") == "Deleted tiny:1b."
+    assert installed_rows(ext_core) == []
+
+
+def test_delete_model_error_is_text(tmp_home):
+    msg = delete_model(app.Core(home=tmp_home), "x:1b")  # engine not running
+    assert "Couldn't delete" in msg and "Traceback" not in msg
+
+
+# ---- engine buttons ----
+def test_engine_action_error_path_shows_text(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home)
+
+    def boom(*a, **k):
+        raise app.EngineError("download failed: offline")
+
+    monkeypatch.setattr(core.engine, "install", boom)
+    out = list(engine_action(core, "install"))
+    assert out[-1] == "download failed: offline" and "Traceback" not in out[-1]
+
+
+def test_engine_action_start_error_path(tmp_home):
+    out = list(engine_action(app.Core(home=tmp_home), "start"))
+    assert out[0] == "Working…" and out[-1]  # not installed: a message, not an exception
+
+
+def test_engine_action_install_streams_progress(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home)
+
+    def fake_install(version, progress=None):
+        progress("ollama.zip", 50, 100)
+        time.sleep(0.3)
+        progress("ollama.zip", 100, 100)
+
+    monkeypatch.setattr(core.engine, "install", fake_install)
+    out = list(engine_action(core, "install"))
+    assert any("Downloading ollama.zip… " in o for o in out) and out[-1] == "Engine installed."
+
+
+# ---- library ----
+@pytest.fixture
+def sample_folder(tmp_path):
+    f = tmp_path / "pdfs"
+    f.mkdir()
+    app.make_sample_pdf(f / "sample.pdf")
+    return f
+
+
+def test_index_run_streams_then_summarises(tmp_home, sample_folder):
+    core = app.Core(home=tmp_home)
+    frames = list(index_run(core, str(sample_folder)))
+    assert any(f[0] == "Indexing sample.pdf (1/1)" for f in frames)
+    status, stats, log = frames[-1]
+    assert status == "Done." and "1 manual" in stats
+    assert "Added 1, updated 0, removed 0, skipped 0." in log and "+ sample.pdf" in log
+    assert core.get_settings().pdf_folder == str(sample_folder)
+
+
+def test_index_run_bad_folder_is_text(tmp_home):
+    frames = list(index_run(app.Core(home=tmp_home), "/no/such/folder"))
+    assert frames[-1][0] == "Pick an existing folder first."
+
+
+def test_index_run_failure_is_text(tmp_home, sample_folder, monkeypatch):
+    core = app.Core(home=tmp_home)
+
+    def boom(folder, progress=None):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(core.library, "index_folder", boom)
+    status = list(index_run(core, str(sample_folder)))[-1][0]
+    assert status == "Indexing failed: disk on fire"
+
+
+# ---- first-run indexing visible in the UI ----
+def test_first_run_index_progress_visible_and_library_tab_selected(tmp_home, sample_folder, monkeypatch):
+    import threading
+    core = app.Core(home=tmp_home)
+    gate = threading.Event()
+
+    def fake_index(folder, progress=None):
+        progress("a.pdf", 1, 2)
+        gate.wait(10)
+        progress("b.pdf", 2, 2)
+        return app.IndexReport(["a.pdf", "b.pdf"], [], [], [("c.pdf", "encrypted")], [("a.pdf", 3)])
+
+    monkeypatch.setattr(core, "index_folder", lambda folder, progress=None: fake_index(folder, progress))
+    job = IndexJob(core)
+    assert selected_tab(job) == "chat" and index_view(core, job) is None
+    job.start(str(sample_folder))
+    end = time.time() + 5
+    while "(1/2)" not in job.text and time.time() < end:
+        time.sleep(0.02)
+    assert index_view(core, job)[0] == "Indexing a.pdf (1/2)"
+    assert selected_tab(job) == "library"
+    gate.set()
+    end = time.time() + 5
+    while job.active() and time.time() < end:
+        time.sleep(0.02)
+    status, _, log = index_view(core, job)
+    assert status == "Done."
+    assert "Added 2, updated 0, removed 0, skipped 1." in log and "skipped c.pdf: encrypted" in log
+    assert "1 pages had no readable text" in log
+    assert selected_tab(job) == "chat" and index_view(core, job) is None  # shown once
+
+
+def test_first_run_index_failure_is_text(tmp_home, sample_folder, monkeypatch):
+    core = app.Core(home=tmp_home)
+    monkeypatch.setattr(core, "index_folder", lambda f, progress=None: (_ for _ in ()).throw(OSError("nope")))
+    job = IndexJob(core)
+    job.start(str(sample_folder))
+    end = time.time() + 5
+    while job.active() and time.time() < end:
+        time.sleep(0.02)
+    assert index_view(core, job)[0] == "Indexing failed: nope"
+
+
+def test_background_startup_runs_first_index(tmp_home, sample_folder):
+    core = app.Core(home=tmp_home)
+    s = core.get_settings()
+    s.provider, s.pdf_folder = "cloud", str(sample_folder)  # cloud: no engine thread
+    core.set_settings(s)
+    job = IndexJob(core)
+    app._background_startup(core, job)
+    end = time.time() + 60
+    while (job.active() or not job.log) and time.time() < end:
+        time.sleep(0.05)
+    assert "Added 1" in job.log and core.library.page_counts() == {"sample.pdf": 2}
