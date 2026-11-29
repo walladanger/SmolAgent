@@ -1979,6 +1979,8 @@ _std_log = None  # keeps the redirected log file open for the life of the proces
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="SmolAgent", description="Agentic search over your car-repair PDFs.")
     p.add_argument("--selftest", action="store_true", help="index the sample PDF and check two searches")
+    p.add_argument("--gui-selftest", action="store_true",
+                   help="Windows only: import the GUI stack (webview, clr, winforms) without opening a window")
     p.add_argument("--engine-selftest", action="store_true",
                    help="install the engine, pull a tiny model, ask a question (needs network)")
     p.add_argument("--model", default=ENGINE_SELFTEST_MODEL, help="model for --engine-selftest")
@@ -2073,6 +2075,30 @@ def _engine_selftest_body(model: str) -> None:
         step("engine stopped")
 
 
+def _gui_selftest_body() -> None:
+    """Import every GUI module the frozen Windows exe needs; no window is created."""
+    import importlib
+    import importlib.util
+
+    mods = ["webview", "clr", "webview.platforms.winforms"]
+    try:
+        if importlib.util.find_spec("webview.platforms.edgechromium"):
+            mods.append("webview.platforms.edgechromium")
+    except (ImportError, ValueError):
+        pass
+    for m in mods:
+        importlib.import_module(m)
+
+
+def _gui_selftest() -> int:
+    if sys.platform != "win32":
+        log = data_dir() / "logs" / "selftest.log"
+        print("gui-selftest skipped (not Windows)")
+        _log_result(log, "gui-selftest skipped (not Windows)")
+        return 0
+    return _run_selftest("gui-selftest", _gui_selftest_body)
+
+
 def _run_selftest(name: str, body: Callable[[], None]) -> int:
     log = data_dir() / "logs" / "selftest.log"  # the real data dir, resolved before any temp home
     try:
@@ -2118,6 +2144,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.selftest:
         return _run_selftest("selftest", _selftest_body)
+    if args.gui_selftest:
+        return _gui_selftest()
     if args.engine_selftest:
         return _run_selftest("engine-selftest", lambda: _engine_selftest_body(args.model))
 

@@ -63,6 +63,16 @@ jobs:
           }
           if ($p.ExitCode -ne 0) { Write-Host "selftest exit code $($p.ExitCode)"; exit 1 }
 
+      - name: GUI import selftest (webview, clr, winforms)
+        run: |
+          $env:SMOLAGENT_HOME = Join-Path $env:RUNNER_TEMP "gui-selftest-home"
+          Remove-Item -Recurse -Force $env:SMOLAGENT_HOME -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist/SmolAgent/SmolAgent.exe" -ArgumentList "--gui-selftest" -Wait -PassThru
+          $path = Join-Path $env:SMOLAGENT_HOME "logs/selftest.log"
+          Write-Host "----- selftest.log -----"
+          if (Test-Path $path) { Get-Content $path } else { Write-Host "(missing)" }
+          if ($p.ExitCode -ne 0) { Write-Host "gui-selftest exit code $($p.ExitCode)"; exit 1 }
+
       - name: Install Inno Setup
         run: |
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {

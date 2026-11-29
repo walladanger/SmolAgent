@@ -43,6 +43,19 @@ def test_selftest_survives_no_stdout(tmp_home, monkeypatch):
     assert (tmp_home / "logs" / "app.log").exists()
 
 
+def test_gui_selftest_skipped_off_windows(tmp_home, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert main(["--gui-selftest"]) == 0
+    assert "skipped (not Windows)" in (tmp_home / "logs" / "selftest.log").read_text()
+
+
+def test_gui_selftest_reports_import_failure(tmp_home, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(app, "_gui_selftest_body", lambda: (_ for _ in ()).throw(ImportError("no clr")))
+    assert main(["--gui-selftest"]) == 1
+    assert "gui-selftest FAILED" in (tmp_home / "logs" / "selftest.log").read_text()
+
+
 def test_selftest_reports_failure(tmp_home, monkeypatch):
     monkeypatch.setattr(app.Library, "search", lambda self, q, k=8: [])
     assert main(["--selftest"]) == 1

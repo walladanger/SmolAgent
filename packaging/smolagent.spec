@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).parent  # SPECPATH = packaging/
 WIN = sys.platform == "win32"
@@ -19,12 +19,19 @@ hiddenimports = []
 for pkg in ("gradio", "gradio_client", "uvicorn", "smolagents", "keyring.backends"):
     hiddenimports += collect_submodules(pkg)
 hiddenimports += ["webview"]
+binaries = []
 if WIN:
-    hiddenimports += ["webview.platforms.edgechromium", "webview.platforms.winforms"]
+    hiddenimports += ["webview.platforms.edgechromium", "webview.platforms.winforms", "clr"]
+    for pkg in ("webview", "clr_loader", "pythonnet"):  # WebView2 loader + .NET interop DLLs, Python.Runtime.dll
+        d, b, h = collect_all(pkg)
+        datas += d
+        binaries += b
+        hiddenimports += h
 
 a = Analysis(
     [str(ROOT / "app.py")],
     pathex=[str(ROOT)],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     excludes=["tkinter", "torch", "matplotlib.tests", "pytest"],
