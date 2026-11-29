@@ -17,6 +17,10 @@ from typing import Callable, Iterator
 
 import numpy as np
 
+# Before smolagents/LiteLLM are imported: use LiteLLM's bundled model cost map instead of fetching it
+# from the internet at import time.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 # ===== CONFIG =====
 
 # Tool-capable on the Ollama library; 8B at default quantisation fits 8-12 GB VRAM.
@@ -620,10 +624,19 @@ class ListManualsTool(Tool):
         return "\n".join(f"{f} ({n} pages)" for f, n in pc.items()) or "No manuals indexed."
 
 
+def _point_litellm_at(base: str | None) -> None:
+    """LiteLLM's Ollama model-info lookups (POST /api/show) ignore api_base and fall back to
+    $OLLAMA_API_BASE, else localhost:11434 (the user's own Ollama). Aim that fallback at our base too."""
+    if base:
+        os.environ["OLLAMA_API_BASE"] = base
+
+
 def build_model(s: Settings, engine_url: str | None = None) -> Model:
     if s.provider == "engine":
+        _point_litellm_at(engine_url)
         return LiteLLMModel(model_id=f"ollama_chat/{s.engine_model}", api_base=engine_url, num_ctx=s.num_ctx)
     if s.provider == "ollama":
+        _point_litellm_at(s.ollama_url)
         return LiteLLMModel(model_id=f"ollama_chat/{s.ollama_model}", api_base=s.ollama_url, num_ctx=s.num_ctx)
     return LiteLLMModel(model_id=s.cloud_model, api_key=keyring.get_password("SmolAgent", "cloud_api_key"))
 
@@ -997,6 +1010,10 @@ class Engine:
             "OLLAMA_CONTEXT_LENGTH": str(self.settings.num_ctx),
             "OLLAMA_KEEP_ALIVE": "10m",
         })
+        if self.settings.engine_models_dir:
+            # Possibly the user's own Ollama folder: `serve` would prune blobs it thinks are unused
+            # (e.g. one the user's Ollama is still pulling).
+            e["OLLAMA_NOPRUNE"] = "1"
         return e
 
     @staticmethod
@@ -1625,6 +1642,7 @@ THEMES = {
 }
 PROVIDER_LABELS = {"Built-in engine": "engine", "External Ollama": "ollama", "Cloud": "cloud"}
 GPU_NOTE = "Both engines share your GPU. Large models in both at once can slow each other down."
+MODELS_DIR_NOTE = "Pointing this at your normal Ollama folder shares models: deleting here deletes there too."
 STATUS_FAST, STATUS_SLOW = 3, 30  # seconds between status checks: while not ok / once ready
 
 
@@ -2065,7 +2083,7 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
                     with gr.Row():
                         port = gr.Number(label="Port", value=s0.engine_port, precision=0)
                         models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
-                                                placeholder=str(data_dir() / "models"))
+                                                placeholder=str(data_dir() / "models"), info=MODELS_DIR_NOTE)
                     with gr.Row():
                         install_btn = gr.Button("Install engine")
                         start_btn = gr.Button("Start engine")

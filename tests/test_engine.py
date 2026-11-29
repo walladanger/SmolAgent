@@ -280,3 +280,11 @@ def test_stop_cancels_a_start_in_progress(tmp_home, monkeypatch):
     t.join(10)
     assert time.time() - t0 < 8 and not t.is_alive()
     assert errors and "cancelled" in errors[0] and not eng.running()
+
+
+# ---- I6: a shared models folder must not let the engine prune the user's blobs ----
+def test_env_sets_noprune_only_for_a_custom_models_dir(tmp_home, monkeypatch, tmp_path):
+    monkeypatch.delenv("OLLAMA_NOPRUNE", raising=False)
+    assert "OLLAMA_NOPRUNE" not in Engine(data_dir(), Settings()).env(11435)
+    e = Engine(data_dir(), Settings(engine_models_dir=str(tmp_path / "ollama-models"))).env(11435)
+    assert e["OLLAMA_NOPRUNE"] == "1" and e["OLLAMA_MODELS"] == str(tmp_path / "ollama-models")

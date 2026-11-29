@@ -107,3 +107,68 @@ def test_read_page_output_capped(lib_with_sample, monkeypatch):
     out = ReadPageTool(lib_with_sample).forward(file="sample.pdf", page=1)
     assert len(out) <= 6_000 + len("\n[…truncated]") and out.endswith("\n[…truncated]")
     assert out.startswith("(sample.pdf, p.1)\n")
+
+
+# ---- I5: built-in engine mode never sends anything to 11434 ----
+import http.server  # noqa: E402
+import os  # noqa: E402
+import threading  # noqa: E402
+
+import requests  # noqa: E402
+
+
+class _Spy(http.server.BaseHTTPRequestHandler):
+    hits: list = []
+
+    def log_message(self, *a):
+        pass
+
+    def _record(self):
+        _Spy.hits.append(f"{self.command} {self.path}")
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST = _record
+
+
+def _spy_on_11434():
+    try:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 11434), _Spy)
+    except OSError:
+        return None  # a real Ollama is running here: rely on the fake engine's request log instead
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_engine_mode_model_lookups_go_to_the_engine(fake_ollama_url, lib_with_sample, monkeypatch):
+    monkeypatch.setenv("OLLAMA_API_BASE", "")
+    monkeypatch.delenv("OLLAMA_API_BASE")  # unset, and restored after the test
+    _Spy.hits = []
+    spy = _spy_on_11434()
+    try:
+        from app import Models
+        list(Models(fake_ollama_url).pull("tiny:1b"))
+        model = build_model(Settings(provider="engine", engine_model="tiny:1b"), engine_url=fake_ollama_url)
+        answer = build_agent(lib_with_sample, model).run("How do I remove the caliper?")
+        assert "sample.pdf" in str(answer)
+        reqs = requests.get(fake_ollama_url + "/_requests", timeout=5).json()["requests"]
+        assert "POST /api/chat" in reqs
+        assert reqs.count("POST /api/show") >= 1, reqs  # LiteLLM's model-info lookups reach the engine
+        assert _Spy.hits == []
+        assert os.environ["OLLAMA_API_BASE"] == fake_ollama_url
+    finally:
+        if spy is not None:
+            spy.shutdown()
+            spy.server_close()
+
+
+def test_build_model_ollama_sets_api_base_env(monkeypatch):
+    monkeypatch.setenv("OLLAMA_API_BASE", "")
+    build_model(Settings(provider="ollama", ollama_url="http://10.0.0.5:11434"))
+    assert os.environ["OLLAMA_API_BASE"] == "http://10.0.0.5:11434"
+
+
+# ---- M4: LiteLLM uses its bundled cost map (no network fetch at import) ----
+def test_litellm_local_cost_map_env():
+    assert os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") == "True"

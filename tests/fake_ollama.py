@@ -4,6 +4,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODELS: dict[str, dict] = {}  # name -> {"size", "modified_at", "capabilities"}
+REQUESTS: list[str] = []  # "METHOD /path" of every request except GET /_requests
+CHAT_ANSWER = "Loosen the guide bolts (sample.pdf, p.1)."
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -33,6 +35,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        if self.path == "/_requests":
+            return self._json({"requests": REQUESTS})
+        REQUESTS.append(f"GET {self.path}")
         if self.path == "/api/version":
             self._json({"version": "0.0.0-fake"})
         elif self.path == "/api/tags":
@@ -43,6 +48,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        REQUESTS.append(f"POST {self.path}")
+        if self.path == "/api/chat":
+            # Always answer with a final_answer tool call, the way Ollama reports tool calls.
+            self._body()
+            return self._json({
+                "model": "fake", "created_at": "2026-01-01T00:00:00Z", "done": True, "done_reason": "stop",
+                "message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "final_answer", "arguments": {"answer": CHAT_ANSWER}}}]},
+                "prompt_eval_count": 10, "eval_count": 5})
         if self.path == "/api/show":
             name = self._name()
             if name not in MODELS:
@@ -66,6 +80,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_DELETE(self):
+        REQUESTS.append(f"DELETE {self.path}")
         if self.path == "/api/delete":
             name = self._name()
             if MODELS.pop(name, None) is None:

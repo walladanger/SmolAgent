@@ -529,3 +529,11 @@ def test_background_startup_reindexes_non_empty_library(sample_home, monkeypatch
     while job.active() and time.time() < end:
         time.sleep(0.05)
     assert "Added 0, updated 0, removed 0, skipped 0." in job.log
+
+
+def test_models_folder_has_sharing_note(tmp_home):
+    demo = build_ui(app.Core(home=tmp_home))
+    boxes = [b for b in demo.blocks.values() if isinstance(b, gr.Textbox) and b.label == "Models folder"]
+    assert len(boxes) == 1 and boxes[0].info == app.MODELS_DIR_NOTE
+    assert app.MODELS_DIR_NOTE == ("Pointing this at your normal Ollama folder shares models: "
+                                   "deleting here deletes there too.")
