@@ -714,6 +714,14 @@ class EngineError(Exception):
     pass
 
 
+class EngineStartError(EngineError):
+    """The engine process failed to start or become ready; carries the engine.log tail for the UI."""
+
+    def __init__(self, headline: str, tail: str, log_path: Path):
+        super().__init__(f"{headline}\n{tail}" if tail else headline)
+        self.headline, self.tail, self.log_path = headline, tail, log_path
+
+
 def has_amd_gpu() -> bool:
     """True if Windows reports an AMD/Radeon video controller. False elsewhere or on error."""
     if sys.platform != "win32":
@@ -1052,12 +1060,18 @@ class Engine:
                 return p
         raise EngineError("No free port for the engine (tried 11436-11460)")
 
+    def log_path(self) -> Path:
+        return self.home / "logs" / "engine.log"
+
     def _log_tail(self, n: int = 20) -> str:
         try:
-            lines = (self.home / "logs" / "engine.log").read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = self.log_path().read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             return ""
         return "\n".join(lines[-n:])
+
+    def _start_error(self, headline: str) -> EngineStartError:
+        return EngineStartError(headline, self._log_tail(), self.log_path())
 
     def running(self) -> bool:
         p = self._proc  # read once: another thread may clear it
@@ -1075,14 +1089,14 @@ class Engine:
             models.mkdir(parents=True, exist_ok=True)
             (self.home / "logs").mkdir(parents=True, exist_ok=True)
             cmd = [a.replace("{port}", str(port)) for a in self.command()]
-            self._log = open(self.home / "logs" / "engine.log", "ab")
+            self._log = open(self.log_path(), "ab")
             flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             try:
                 proc = subprocess.Popen(cmd, env=self.env(port), stdout=self._log, stderr=subprocess.STDOUT,
                                         stdin=subprocess.DEVNULL, creationflags=flags)
             except OSError as e:
                 self._close_log()
-                raise EngineError(f"Could not start the engine: {e}") from e
+                raise self._start_error(f"Could not start the engine: {e}") from e
             self._proc = proc
             self._job = _kill_on_close_job(self._log_line)
             _assign_to_job(self._job, proc, self._log_line)
@@ -1092,7 +1106,7 @@ class Engine:
                 if proc.poll() is not None:
                     code = proc.returncode
                     self._stop_locked()
-                    raise EngineError(f"Engine exited early (code {code}).\n{self._log_tail()}")
+                    raise self._start_error(f"Engine exited early (code {code}).")
                 if self._abort.is_set():
                     self._stop_locked()
                     raise EngineError("Engine start was cancelled.")
@@ -1104,7 +1118,7 @@ class Engine:
                     pass
                 if time.monotonic() > deadline:
                     self._stop_locked()
-                    raise EngineError(f"Engine did not become ready in {timeout:g}s.\n{self._log_tail()}")
+                    raise self._start_error(f"Engine did not become ready in {timeout:g}s.")
                 time.sleep(0.2)
 
     def _log_line(self, msg: str) -> None:
@@ -2045,6 +2059,17 @@ def engine_info(core: Core) -> str:
     return f"Installed: {ver or 'not installed'} (tested: {ENGINE_PINNED}) · {state}"
 
 
+def _engine_error_md(e: BaseException) -> str:
+    """Settings text for a failed engine action: a start failure shows the last log lines and the log
+    path; anything else stays one line."""
+    if isinstance(e, EngineStartError):
+        out = e.headline
+        if e.tail.strip():
+            out += f"\n\n```\n{e.tail}\n```"
+        return out + f"\n\nLog: `{e.log_path}`"
+    return _one_line(e)
+
+
 def engine_action(core: Core, action: str) -> Iterator[str]:
     """Stream a status line for install / start / update. While another engine job runs, say so."""
     job = core.engine_job()
@@ -2071,7 +2096,7 @@ def engine_action(core: Core, action: str) -> Iterator[str]:
             name, done, total = payload
             yield f"Downloading {name}… {int(done * 100 / total) if total else 0}%"
         elif kind == "error":
-            yield f"{_one_line(payload)}"
+            yield _engine_error_md(payload)
         else:
             yield str(payload)
 

@@ -605,3 +605,15 @@ def test_engine_selftest_fails_when_no_tool_runs(tmp_home, fake_engine_selftest,
     monkeypatch.setattr(fake_engine_selftest.core_cls, "_step_text", staticmethod(lambda call: None))  # no steps
     assert main(["--engine-selftest", "--model", "tiny:1b"]) == 1
     assert "no tool was executed" in (tmp_home / "logs" / "selftest.log").read_text()
+
+
+# ---- M1: an engine start failure shows the log tail and path in Settings ----
+def test_engine_start_failure_shows_log_tail_and_path(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home)
+    lines = "; ".join(f"print('line {i}')" for i in range(30))
+    monkeypatch.setattr(core.engine, "command", lambda: [sys.executable, "-c", f"{lines}; raise SystemExit(3)"])
+    out = list(engine_action(core, "start"))[-1]
+    log = tmp_home / "logs" / "engine.log"
+    assert out.startswith("Engine exited early (code 3).\n\n```\n")
+    assert "line 29" in out and "line 9\n" not in out  # the last 20 lines, not the first
+    assert out.endswith(f"\n```\n\nLog: `{log}`")
