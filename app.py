@@ -296,6 +296,13 @@ class Library:
         self._db.executescript(_SCHEMA)
         self._cache = None  # (rows, matrix, bm25) built lazily, dropped on any index change
 
+    def close(self) -> None:
+        """Close index.db (and its WAL files). Idempotent; later use raises sqlite3.ProgrammingError.
+        Windows can't delete a folder while these files are open."""
+        with self._lock:
+            self._cache = None
+            self._db.close()
+
     # -- indexing ---------------------------------------------------------
 
     def index_folder(self, folder: Path, progress: Callable[[str, int, int], None] | None = None) -> IndexReport:
@@ -1220,6 +1227,7 @@ class Core:
 
     def shutdown(self) -> None:
         self.engine.stop()
+        self.library.close()
 
     # ---- status / models ----
     def _base_url(self) -> str | None:
@@ -2004,9 +2012,11 @@ def _ensure_std_streams() -> None:
 
 @contextlib.contextmanager
 def _temp_home() -> Iterator[Path]:
-    """A throwaway SMOLAGENT_HOME; the environment is restored afterwards."""
+    """A throwaway SMOLAGENT_HOME; the environment is restored afterwards. Callers close what they
+    opened in it first; cleanup errors are still ignored because engine runner files can stay
+    locked briefly after the engine's Job Object closes (Windows)."""
     old = os.environ.get("SMOLAGENT_HOME")
-    with tempfile.TemporaryDirectory(prefix="smolagent-selftest-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="smolagent-selftest-", ignore_cleanup_errors=True) as tmp:
         os.environ["SMOLAGENT_HOME"] = tmp
         try:
             yield Path(tmp)
@@ -2029,11 +2039,14 @@ def _selftest_body() -> None:
         folder.mkdir()
         make_sample_pdf(folder / "sample.pdf")
         lib = Library(tmp / "home", Embedder())
-        lib.index_folder(folder)
-        got = lib.search("relay 167")
-        assert got and got[0].page == 2, f"'relay 167' should hit page 2, got {got[:1]}"
-        got = lib.search("remove brake caliper")
-        assert got and got[0].page == 1, f"'remove brake caliper' should hit page 1, got {got[:1]}"
+        try:
+            lib.index_folder(folder)
+            got = lib.search("relay 167")
+            assert got and got[0].page == 2, f"'relay 167' should hit page 2, got {got[:1]}"
+            got = lib.search("remove brake caliper")
+            assert got and got[0].page == 1, f"'remove brake caliper' should hit page 1, got {got[:1]}"
+        finally:
+            lib.close()  # before the temp dir is deleted (Windows can't delete open files)
 
 
 def _engine_selftest_body(model: str) -> None:

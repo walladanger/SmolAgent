@@ -156,3 +156,22 @@ def test_failed_rewrite_keeps_old_rows(tmp_path, embedder, _sample_pdf):
     assert {k: after[k] for k in ("files", "pages", "chunks")} == {k: before[k] for k in ("files", "pages", "chunks")}
     lib.embedder = embedder
     assert lib.search("caliper guide bolts")[0].page == 1
+
+
+# ---- final fix wave ----
+import sqlite3  # noqa: E402
+
+from conftest import HAS_PROC_FD, open_files_under  # noqa: E402
+
+
+@pytest.mark.skipif(not HAS_PROC_FD, reason="needs /proc/self/fd")
+def test_library_close_releases_db_files(lib_with_sample):
+    home = lib_with_sample.home
+    assert open_files_under(home)  # index.db (and its WAL files) are open while the library is in use
+    lib_with_sample.close()
+    lib_with_sample.close()  # idempotent
+    assert open_files_under(home) == []
+    shutil.rmtree(home)  # what TemporaryDirectory cleanup does
+    assert not home.exists()
+    with pytest.raises(sqlite3.ProgrammingError):
+        lib_with_sample.page_counts()

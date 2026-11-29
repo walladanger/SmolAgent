@@ -218,3 +218,43 @@ def sample_home(tmp_path, monkeypatch, embedder, _sample_pdf):
 @pytest.fixture
 def core_with_sample(sample_home):
     return app.Core(home=sample_home, model=ScriptedModel(answer=CITES_P1_P2))
+
+
+# ---- Windows file-locking emulation (final fix wave, C1) ----
+import os as _os  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+
+HAS_PROC_FD = _os.path.isdir("/proc/self/fd")
+
+
+def open_files_under(root) -> list[str]:
+    """Paths under `root` that this process still holds open (Linux /proc; [] elsewhere)."""
+    if not HAS_PROC_FD:
+        return []
+    root = _os.path.realpath(str(root))
+    out = []
+    for fd in _os.listdir("/proc/self/fd"):
+        try:
+            target = _os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith(root + _os.sep):
+            out.append(target)
+    return out
+
+
+class _StrictTempDir(_tempfile.TemporaryDirectory):
+    """Fails cleanup the way Windows does (WinError 32) when a file inside is still open."""
+
+    def cleanup(self):
+        leaked = open_files_under(self.name)
+        if leaked:
+            raise PermissionError(f"[emulated WinError 32] still open: {leaked}")
+        super().cleanup()
+
+
+@pytest.fixture
+def strict_tempdir(monkeypatch):
+    if not HAS_PROC_FD:
+        pytest.skip("needs /proc/self/fd to see open files")
+    monkeypatch.setattr(_tempfile, "TemporaryDirectory", _StrictTempDir)

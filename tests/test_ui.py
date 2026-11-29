@@ -399,3 +399,20 @@ def test_background_startup_runs_first_index(tmp_home, sample_folder):
     while (job.active() or not job.log) and time.time() < end:
         time.sleep(0.05)
     assert "Added 1" in job.log and core.library.page_counts() == {"sample.pdf": 2}
+
+
+# ---- final fix wave ----
+def test_selftest_closes_index_before_temp_cleanup(tmp_home, strict_tempdir):
+    assert main(["--selftest"]) == 0
+    assert "selftest OK" in (tmp_home / "logs" / "selftest.log").read_text()
+
+
+def test_core_shutdown_closes_library(tmp_home):
+    from conftest import HAS_PROC_FD, open_files_under
+    core = app.Core(home=tmp_home)
+    core.library.stats()
+    core.shutdown()
+    if HAS_PROC_FD:
+        assert open_files_under(tmp_home) == []
+    with pytest.raises(Exception):
+        core.library.stats()
