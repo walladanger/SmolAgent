@@ -8,7 +8,9 @@ ROOT = Path(SPECPATH).parent  # SPECPATH = packaging/
 WIN = sys.platform == "win32"
 
 datas = []
-for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "rapidocr_onnxruntime", "fastembed"):
+# smolagents: its prompt templates (smolagents/prompts/*.yaml, a data-only folder with no __init__.py) are
+# loaded at agent creation via importlib.resources; static analysis can't see them.
+for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "rapidocr_onnxruntime", "fastembed", "smolagents"):
     datas += collect_data_files(pkg)
 datas += [
     (str(ROOT / "packaging" / "models"), "models"),

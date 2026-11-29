@@ -2347,10 +2347,17 @@ def _log_result(log_path: Path, line: str) -> None:
         f.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {line}\n")
 
 
-def _litellm_roundtrip() -> None:
-    """Selftest step: a LiteLLM chat round-trip through build_model against a fake Ollama on 127.0.0.1
-    (no network). It catches a frozen build that lacks litellm or its lazily imported pieces."""
+SELFTEST_FAKE_ANSWER = "Unbolt the two caliper guide bolts (sample.pdf, p.1)."
+
+
+def _agent_roundtrip(library: "Library") -> None:
+    """Selftest step: one full agent turn the way Core.ask runs it (build_model → build_agent →
+    agent.run(stream=True)) against a fake Ollama on 127.0.0.1 (no network). The fake asks for a
+    search_manuals call, then a final_answer. It catches a frozen build that lacks litellm,
+    smolagents' prompt templates, or any other lazily loaded piece of the chat path."""
     import http.server
+
+    chats: list[str] = []  # the tool each /api/chat reply asked for, in order
 
     class FakeOllama(http.server.BaseHTTPRequestHandler):
         def _send(self, obj: dict) -> None:
@@ -2366,10 +2373,15 @@ def _litellm_roundtrip() -> None:
             if n:
                 self.rfile.read(n)
             path = self.path.split("?")[0]
-            if path == "/api/chat":
+            if path == "/api/chat":  # tool calls in Ollama's own shape: first search, then answer
+                if not chats:
+                    call = {"name": "search_manuals", "arguments": {"query": "remove brake caliper"}}
+                else:
+                    call = {"name": "final_answer", "arguments": {"answer": SELFTEST_FAKE_ANSWER}}
+                chats.append(call["name"])
                 self._send({"model": "selftest", "created_at": "2026-01-01T00:00:00Z",
-                            "message": {"role": "assistant", "content": "pong"}, "done": True,
-                            "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
+                            "message": {"role": "assistant", "content": "", "tool_calls": [{"function": call}]},
+                            "done": True, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
             elif path == "/api/show":
                 self._send({"capabilities": ["completion", "tools"], "model_info": {}})
             else:
@@ -2388,8 +2400,19 @@ def _litellm_roundtrip() -> None:
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
         url = f"http://127.0.0.1:{server.server_address[1]}"
         model = build_model(Settings(provider="ollama", ollama_url=url, ollama_model="selftest"))
-        reply = model.generate([{"role": "user", "content": [{"type": "text", "text": "ping"}]}])
-        assert "pong" in (reply.content or ""), f"LiteLLM round-trip: expected 'pong', got {reply.content!r}"
+        agent = build_agent(library, model)
+        searched, answer = False, None
+        for item in agent.run(ENGINE_SELFTEST_QUESTION, stream=True):
+            if isinstance(item, ToolCall) and item.name == "search_manuals":
+                searched = True
+            elif isinstance(item, FinalAnswerStep):
+                answer = item.output
+        observed = " ".join(  # only the search step's output: the final answer also cites the page
+            getattr(s, "observations", None) or "" for s in agent.memory.steps
+            if any(tc.name == "search_manuals" for tc in (getattr(s, "tool_calls", None) or [])))
+        assert searched and "(sample.pdf, p.1)" in observed, \
+            f"agent round-trip: search_manuals didn't run or found nothing (chat replies: {chats})"
+        assert answer == SELFTEST_FAKE_ANSWER, f"agent round-trip: expected the fake answer, got {answer!r}"
     finally:
         server.shutdown()
         server.server_close()
@@ -2413,10 +2436,10 @@ def _selftest_body() -> None:
             assert got and got[0].page == 2, f"'relay 167' should hit page 2, got {got[:1]}"
             got = lib.search("remove brake caliper")
             assert got and got[0].page == 1, f"'remove brake caliper' should hit page 1, got {got[:1]}"
+            _agent_roundtrip(lib)
         finally:
             lib.close()  # before the temp dir is deleted (Windows can't delete open files)
-    _litellm_roundtrip()
-    _log_result(log, "selftest step litellm-roundtrip OK")
+    _log_result(log, "selftest step agent-roundtrip OK")
 
 
 def check_engine_selftest(events: list[Event], page_counts: dict[str, int]) -> tuple[list[str], list[str]]:

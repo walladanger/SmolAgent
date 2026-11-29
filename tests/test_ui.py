@@ -619,22 +619,41 @@ def test_engine_start_failure_shows_log_tail_and_path(tmp_home, monkeypatch):
     assert out.endswith(f"\n```\n\nLog: `{log}`")
 
 
-def test_selftest_logs_litellm_roundtrip_step(tmp_home):
+def test_selftest_logs_agent_roundtrip_step(tmp_home):
     assert main(["--selftest"]) == 0
-    assert "selftest step litellm-roundtrip OK" in (tmp_home / "logs" / "selftest.log").read_text()
+    assert "selftest step agent-roundtrip OK" in (tmp_home / "logs" / "selftest.log").read_text()
 
 
-def test_litellm_roundtrip_restores_env_and_fails_loudly(tmp_home, monkeypatch):
+def test_agent_roundtrip_restores_env(lib_with_sample, monkeypatch):
     import os
     monkeypatch.setenv("OLLAMA_API_BASE", "http://before:1")
-    app._litellm_roundtrip()
+    app._agent_roundtrip(lib_with_sample)
     assert os.environ["OLLAMA_API_BASE"] == "http://before:1"
     monkeypatch.delenv("OLLAMA_API_BASE")
-    app._litellm_roundtrip()
+    app._agent_roundtrip(lib_with_sample)
     assert "OLLAMA_API_BASE" not in os.environ
 
+
+def test_selftest_fails_loudly_when_litellm_is_missing(tmp_home, monkeypatch):
     def boom(*a, **k):
         raise ImportError("Please install 'litellm' extra to use LiteLLMModel")
     monkeypatch.setattr(app, "build_model", boom)
     assert main(["--selftest"]) == 1
     assert "litellm" in (tmp_home / "logs" / "selftest.log").read_text()
+
+
+def test_selftest_fails_loudly_when_agent_prompts_are_missing(tmp_home, monkeypatch):
+    def no_prompts(*a, **k):  # what the frozen exe hit on Windows CI
+        raise ModuleNotFoundError("No module named 'smolagents.prompts'")
+    monkeypatch.setattr(app, "build_agent", no_prompts)
+    assert main(["--selftest"]) == 1
+    assert "smolagents.prompts" in (tmp_home / "logs" / "selftest.log").read_text()
+
+
+def test_agent_roundtrip_fails_when_no_tool_runs(lib_with_sample, monkeypatch):
+    class NoSearch(app.SearchManualsTool):
+        def forward(self, query, k=None):
+            return 'No matches for "x".'
+    monkeypatch.setattr(app, "SearchManualsTool", NoSearch)
+    with pytest.raises(AssertionError, match="search_manuals"):
+        app._agent_roundtrip(lib_with_sample)
