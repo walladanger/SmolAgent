@@ -438,3 +438,119 @@ class Library:
                 "ocr_pages": q("SELECT COUNT(*) FROM pages WHERE diagram_text<>''"),
                 "last_indexed": q("SELECT MAX(indexed_at) FROM files"),
             }
+
+
+# ===== AGENT =====
+import keyring  # noqa: E402
+from smolagents import LiteLLMModel, Model, Tool, ToolCallingAgent  # noqa: E402
+
+SYSTEM_PROMPT = """You are a repair-manual assistant. Answer only from the user's PDF manuals using your tools.
+1. Decide if the question is a DIAGNOSIS (symptom/fault code) or a HOW-TO (a job to do).
+2. Search with 2-3 different phrasings: include part names, component codes, fault codes and synonyms.
+3. Before writing steps, open the most relevant pages with read_page.
+4. DIAGNOSIS answer: "Likely causes", most likely first, each with the checks to do.
+   HOW-TO answer: numbered steps, then tools/parts if the manual lists them.
+5. Cite every point as (File.pdf, p.N) using the exact file names from the tools.
+6. If the manuals don't cover it, say so and list what you searched for.
+7. If you add anything from general knowledge, label it "(general knowledge)"."""
+
+
+class SearchManualsTool(Tool):
+    name = "search_manuals"
+    description = "Search the user's repair manuals. Returns numbered hits as: [n] File.pdf — p.N (text|diagram) — snippet."
+    inputs = {
+        "query": {"type": "string", "description": "What to look for: part names, component codes, fault codes, synonyms."},
+        "k": {"type": "integer", "description": "Max number of hits (default 8).", "nullable": True},
+    }
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, query: str, k: int | None = None) -> str:
+        hits = self.library.search(query, k=k or 8)
+        if not hits:
+            return f'No matches for "{query}".'
+        return "\n".join(f"[{h.rank}] {h.file} — p.{h.page} ({h.kind}) — {h.snippet}" for h in hits)
+
+
+def _resolve_file(pc: dict[str, int], name: str) -> str | None:
+    if name in pc:
+        return name
+    want = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for key in sorted(pc):
+        if key.rsplit("/", 1)[-1].lower() == want:
+            return key
+    return None
+
+
+class ReadPageTool(Tool):
+    name = "read_page"
+    description = "Read the full text of one manual page (including text recognised from diagrams)."
+    inputs = {
+        "file": {"type": "string", "description": "Exact file name as returned by search_manuals or list_manuals."},
+        "page": {"type": "integer", "description": "1-based page number."},
+    }
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, file: str, page: int) -> str:
+        pc = self.library.page_counts()
+        key = _resolve_file(pc, file)
+        try:
+            if key is None:
+                raise KeyError(file)
+            text, diagram = self.library.page_text(key, int(page))
+        except KeyError:
+            known = ", ".join(sorted(pc)) or "(none)"
+            return f'No page {page} in "{file}". Known manuals: {known}'
+        out = f"{key} — p.{page}\n{text}"
+        if diagram.strip():
+            out += f"\n[Diagram text]\n{diagram}"
+        return out
+
+
+class ListManualsTool(Tool):
+    name = "list_manuals"
+    description = "List the available manuals and their page counts."
+    inputs: dict = {}
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self) -> str:
+        pc = self.library.page_counts()
+        return "\n".join(f"{f} ({n} pages)" for f, n in pc.items()) or "No manuals indexed."
+
+
+def build_model(s: Settings, engine_url: str | None = None) -> Model:
+    if s.provider == "engine":
+        return LiteLLMModel(model_id=f"ollama_chat/{s.engine_model}", api_base=engine_url, num_ctx=s.num_ctx)
+    if s.provider == "ollama":
+        return LiteLLMModel(model_id=f"ollama_chat/{s.ollama_model}", api_base=s.ollama_url, num_ctx=s.num_ctx)
+    return LiteLLMModel(model_id=s.cloud_model, api_key=keyring.get_password("SmolAgent", "cloud_api_key"))
+
+
+def build_agent(library: "Library", model: Model) -> ToolCallingAgent:
+    tools = [SearchManualsTool(library), ReadPageTool(library), ListManualsTool(library)]
+    return ToolCallingAgent(tools=tools, model=model, max_steps=6, instructions=SYSTEM_PROMPT)
+
+
+def find_citations(answer: str, page_counts: dict[str, int]) -> list[tuple[str, int]]:
+    hits: list[tuple[int, str, int]] = []
+    for key, count in page_counts.items():
+        base = key.rsplit("/", 1)[-1]
+        for m in re.finditer(re.escape(base) + r"\s*,\s*(?:p\.?|page)\s*(\d+)", answer, re.IGNORECASE):
+            if 1 <= int(m.group(1)) <= count:
+                hits.append((m.start(), key, int(m.group(1))))
+    out: list[tuple[str, int]] = []
+    for _, key, page in sorted(hits):
+        if (key, page) not in out:
+            out.append((key, page))
+    return out

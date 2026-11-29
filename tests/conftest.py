@@ -54,3 +54,38 @@ def lib_with_sample(tmp_path, embedder, _sample_pdf):
     lib = app.Library(tmp_path / "home", embedder)
     lib.index_folder(folder)
     return lib
+
+
+from smolagents import ChatMessage, ChatMessageToolCall, Model  # noqa: E402
+from smolagents.models import ChatMessageToolCallFunction  # noqa: E402
+
+
+def _call(name, args, i):
+    return ChatMessage(role="assistant", content="", tool_calls=[
+        ChatMessageToolCall(id=f"call_{i}", type="function",
+                            function=ChatMessageToolCallFunction(name=name, arguments=args))])
+
+
+class ScriptedModel(Model):
+    """Fake model: step 1 searches, step 2 returns `answer` via final_answer."""
+
+    def __init__(self, answer="Loosen guide bolts (sample.pdf, p.1)"):
+        super().__init__(model_id="scripted")
+        self.script = [("search_manuals", {"query": "remove caliper"}), ("final_answer", {"answer": answer})]
+        self.calls = 0
+
+    def generate(self, messages, stop_sequences=None, response_format=None, tools_to_call_from=None, **kwargs):
+        name, args = self.script[min(self.calls, len(self.script) - 1)]
+        self.calls += 1
+        return _call(name, args, self.calls)
+
+
+class RaisingModel(Model):
+    """Fake model whose generate() raises `exc`."""
+
+    def __init__(self, exc):
+        super().__init__(model_id="raising")
+        self.exc = exc
+
+    def generate(self, messages, **kwargs):
+        raise self.exc
