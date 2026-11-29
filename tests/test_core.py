@@ -229,3 +229,85 @@ def test_build_model_exception_is_standard_error(sample_home, monkeypatch):
     assert len(evs) == 1 and evs[0].kind == "error"
     assert evs[0].text == ("Couldn't get an answer from the model: no litellm. "
                            "Check Settings → Test connection.")
+
+
+# ---- final fix wave: C2 (single-flight engine jobs) ----
+def _pinned_release(core, release_server, monkeypatch):
+    monkeypatch.setattr(app, "ENGINE_PINNED", "v9.9.9")
+    monkeypatch.setattr(app, "has_amd_gpu", lambda: False)
+    core.engine.base_url = release_server.url
+
+
+def test_concurrent_install_engine_downloads_once(tmp_home, release_server, monkeypatch):
+    core = Core(model=ScriptedModel())
+    _pinned_release(core, release_server, monkeypatch)
+    release_server.delay = 0.3
+    results = []
+
+    def go():
+        try:
+            results.append(core.install_engine())
+        except EngineError as e:
+            results.append(e)
+
+    ts = [threading.Thread(target=go) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(30)
+    assert release_server.asset_gets() == 1
+    assert "v9.9.9" in results
+    busy = [r for r in results if isinstance(r, EngineError)]
+    assert [str(b) for b in busy] == ["Engine is already installing."]
+    assert core.engine.installed_version() == "v9.9.9"
+
+
+def test_install_engine_noop_when_installed(tmp_home, release_server, monkeypatch):
+    core = Core(model=ScriptedModel())
+    _pinned_release(core, release_server, monkeypatch)
+    core.install_engine()
+    n = len(release_server.requests)
+    monkeypatch.setattr(core.engine, "install", lambda *a, **k: pytest.fail("must not reinstall"))
+    assert core.install_engine() == "v9.9.9" and len(release_server.requests) == n
+
+
+def test_engine_jobs_are_single_flight(tmp_home, monkeypatch):
+    core = Core(model=ScriptedModel())
+    gate, release = threading.Event(), threading.Event()
+
+    def slow_install(version, progress=None, phase=None):
+        gate.set()
+        release.wait(10)
+        return version
+    monkeypatch.setattr(core.engine, "install", slow_install)
+    t = threading.Thread(target=core.install_engine)
+    t.start()
+    try:
+        assert gate.wait(5)
+        assert core.engine_job() == "installing"
+        for op in (core.start_engine, core.update_engine, core.install_engine):
+            with pytest.raises(EngineError, match=r"^Engine is already installing\.$"):
+                op()
+    finally:
+        release.set()
+        t.join(10)
+    assert core.engine_job() is None
+
+
+def test_update_engine_restarts_old_engine_when_install_fails(tmp_home, monkeypatch):
+    core = Core(model=ScriptedModel())
+    calls = []
+    state = {"on": True}
+    monkeypatch.setattr(core.engine, "latest_version", lambda: "v1.10.0")
+    monkeypatch.setattr(core.engine, "installed_version", lambda: "v1.9.0")
+    monkeypatch.setattr(core.engine, "running", lambda: state["on"])
+    monkeypatch.setattr(core.engine, "stop", lambda: calls.append("stop") or state.update(on=False))
+
+    def bad_install(v, progress=None, phase=None):
+        calls.append("install")
+        raise EngineError("offline")
+    monkeypatch.setattr(core.engine, "install", bad_install)
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: calls.append("start") or "http://x")
+    with pytest.raises(EngineError, match="offline"):
+        core.update_engine()
+    assert calls == ["stop", "install", "start"]

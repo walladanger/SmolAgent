@@ -161,3 +161,122 @@ def test_job_object_kills_engine_on_close(tmp_home, monkeypatch):
         proc.wait(timeout=10)
     finally:
         eng.stop()
+
+
+# ---- final fix wave: C2 (engine install/start safety) ----
+import threading  # noqa: E402
+
+
+def _tree(root):
+    return sorted((str(p.relative_to(root)), p.stat().st_mtime_ns) for p in root.rglob("*"))
+
+
+def test_install_when_installed_is_noop(tmp_home, release_server):
+    eng = Engine(data_dir(), Settings(), base_url=release_server.url)
+    eng.install("v9.9.9")
+    before, n = _tree(eng.root), len(release_server.requests)
+    assert eng.install("v9.9.9") == "v9.9.9"
+    assert len(release_server.requests) == n and _tree(eng.root) == before
+
+
+def _running_fake(monkeypatch, eng):
+    monkeypatch.setattr(eng, "command", lambda: [sys.executable, str(FAKE_OLLAMA), "{port}"])
+    eng.start(timeout=15)
+    return eng._proc.pid
+
+
+def test_install_new_version_while_running_keeps_engine_usable(tmp_home, release_server, monkeypatch):
+    eng = Engine(data_dir(), Settings(), base_url=release_server.url)
+    eng.install("v9.9.9")
+    release_server.add_version("v9.9.10")
+    gutted = []
+    real_rmtree = app.shutil.rmtree
+
+    def spy(path, *a, **k):  # Windows guts a live engine dir when it is rmtree'd
+        if eng.running():
+            gutted.append(str(path))
+        return real_rmtree(path, *a, **k)
+
+    monkeypatch.setattr(app.shutil, "rmtree", spy)
+    try:
+        pid = _running_fake(monkeypatch, eng)
+        assert eng.install("v9.9.10") == "v9.9.10"
+        assert gutted == []
+        assert eng.running() and eng._proc.pid != pid  # stopped for the swap, then restarted
+        assert requests.get(eng.url + "/api/version", timeout=5).ok
+        assert eng.installed_version() == "v9.9.10" and not (eng.root / "v9.9.9").exists()
+        assert (eng.root / "v9.9.10" / "smolagent-engine.exe").exists()
+    finally:
+        eng.stop()
+
+
+def test_reinstall_over_damaged_version_dir(tmp_home, release_server):
+    eng = Engine(data_dir(), Settings(), base_url=release_server.url)
+    eng.install("v9.9.9")
+    (eng.root / "v9.9.9" / "smolagent-engine.exe").unlink()  # exe gone: not a no-op
+    assert eng.install("v9.9.9") == "v9.9.9"
+    assert (eng.root / "v9.9.9" / "smolagent-engine.exe").exists()
+    assert [p.name for p in eng.root.iterdir() if p.is_dir()] == ["v9.9.9"]
+
+
+def test_bad_zip_is_engine_error(tmp_home, release_server):
+    release_server.add_version("v9.9.8", data=b"not a zip at all")
+    with pytest.raises(EngineError):
+        Engine(data_dir(), Settings(), base_url=release_server.url).install("v9.9.8")
+
+
+def test_concurrent_start_one_process_same_url(tmp_home, monkeypatch):
+    eng = Engine(data_dir(), Settings())
+    monkeypatch.setattr(eng, "command", lambda: [sys.executable, str(FAKE_OLLAMA), "{port}"])
+    spawned = []
+    real_popen = app.subprocess.Popen
+
+    def counting_popen(*a, **k):
+        spawned.append(a[0])
+        return real_popen(*a, **k)
+
+    monkeypatch.setattr(app.subprocess, "Popen", counting_popen)
+    urls, errors = [], []
+
+    def go():
+        try:
+            urls.append(eng.start(timeout=15))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    ts = [threading.Thread(target=go) for _ in range(2)]
+    try:
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(30)
+        assert errors == [] and len(spawned) == 1
+        assert len(urls) == 2 and urls[0] == urls[1] == eng.url
+        assert requests.get(eng.url + "/api/version", timeout=5).ok
+    finally:
+        eng.stop()
+
+
+def test_stop_cancels_a_start_in_progress(tmp_home, monkeypatch):
+    eng = Engine(data_dir(), Settings())
+    # a process that never answers /api/version
+    monkeypatch.setattr(eng, "command", lambda: [sys.executable, "-c", "import time; time.sleep(60)"])
+    errors = []
+
+    def go():
+        try:
+            eng.start(timeout=30)
+        except EngineError as e:
+            errors.append(str(e))
+
+    t = threading.Thread(target=go)
+    t.start()
+    import time
+    end = time.time() + 10
+    while not eng.running() and time.time() < end:
+        time.sleep(0.02)
+    t0 = time.time()
+    eng.stop()
+    t.join(10)
+    assert time.time() - t0 < 8 and not t.is_alive()
+    assert errors and "cancelled" in errors[0] and not eng.running()

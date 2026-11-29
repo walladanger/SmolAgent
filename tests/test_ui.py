@@ -416,3 +416,45 @@ def test_core_shutdown_closes_library(tmp_home):
         assert open_files_under(tmp_home) == []
     with pytest.raises(Exception):
         core.library.stats()
+
+
+def test_engine_buttons_show_busy_text_and_info_is_live(tmp_home, monkeypatch):
+    import threading
+    core = app.Core(home=tmp_home)
+    gate, release = threading.Event(), threading.Event()
+
+    def slow_install(version, progress=None, phase=None):
+        gate.set()
+        release.wait(10)
+        return version
+    monkeypatch.setattr(core.engine, "install", slow_install)
+    t = threading.Thread(target=core.install_engine)
+    t.start()
+    try:
+        assert gate.wait(5)
+        for action in ("install", "start", "update"):
+            assert list(engine_action(core, action)) == ["Engine is already installing."]
+        assert app.engine_info(core).endswith("· installing…")
+        assert core.status().text == "Downloading the engine… (0%)"
+    finally:
+        release.set()
+        t.join(10)
+    assert app.engine_info(core).endswith("· stopped")
+
+
+def test_status_timer_refreshes_engine_info(tmp_home):
+    core = app.Core(home=tmp_home)
+    demo = build_ui(core)
+    tick = next(f for f in demo.fns.values() if f.fn.__name__ == "tick")
+    out = tick.fn()
+    assert out[-1] == app.engine_info(core) and out[-1].startswith("Installed: not installed")
+    infos = [c for c in tick.outputs if isinstance(c, gr.Markdown) and str(c.value).startswith("Installed:")]
+    assert len(infos) == 1
+
+
+def test_engine_action_install_when_installed_says_so(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home)
+    monkeypatch.setattr(core.engine, "is_installed", lambda version=None: True)
+    monkeypatch.setattr(core.engine, "installed_version", lambda: "v0.40.9")
+    monkeypatch.setattr(core.engine, "install", lambda *a, **k: pytest.fail("no reinstall"))
+    assert list(engine_action(core, "install"))[-1] == "Engine v0.40.9 is already installed."

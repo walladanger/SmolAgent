@@ -571,6 +571,7 @@ def find_citations(answer: str, page_counts: dict[str, int]) -> list[tuple[str, 
 import shutil  # noqa: E402
 import socket  # noqa: E402
 import subprocess  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
 import zipfile  # noqa: E402
 
@@ -697,6 +698,8 @@ class Engine:
         self._log = None
         self._job = None
         self.url: str | None = None
+        self._lock = threading.RLock()  # start, stop and the install swap run one at a time
+        self._abort = threading.Event()  # set by stop(): a start() still waiting for readiness gives up
 
     # ---- install ----
     def _current_path(self) -> Path:
@@ -712,6 +715,11 @@ class Engine:
     def installed_version(self) -> str | None:
         cur = self._current()
         return cur["version"] if cur else None
+
+    def is_installed(self, version: str | None = None) -> bool:
+        """True when current.json names `version` (any version if None) and its exe exists."""
+        cur = self._current()
+        return bool(cur) and version in (None, cur["version"]) and (self.root / cur["exe"]).is_file()
 
     def latest_version(self) -> str:
         try:
@@ -768,10 +776,15 @@ class Engine:
 
     def install(self, version: str = ENGINE_PINNED,
                 progress: Callable[[str, int, int], None] | None = None) -> str:
+        """Download, verify and switch to `version`; a no-op when it is already installed. The new files
+        are unpacked beside the live ones and swapped in, so a live version folder is never deleted
+        while the engine runs from it: a running engine is stopped only for the swap, then restarted."""
+        if self.is_installed(version):
+            return version
         assets = [ENGINE_ASSET] + ([ENGINE_ROCM_ASSET] if has_amd_gpu() else [])
         dl = self.root / "_dl"
-        dl.mkdir(parents=True, exist_ok=True)
         try:
+            dl.mkdir(parents=True, exist_ok=True)
             r = requests.get(f"{self.base_url}/{version}/sha256sum.txt", timeout=30)
             r.raise_for_status()
             sums = self._parse_sums(r.text)
@@ -784,32 +797,77 @@ class Engine:
                     dest.unlink(missing_ok=True)
                     dest.with_name(dest.name + ".part").unlink(missing_ok=True)
                     raise EngineError(f"Checksum mismatch for {asset}")
-        except requests.RequestException as e:
+        except requests.RequestException as e:  # before OSError: RequestException subclasses it
             raise EngineError(f"Engine download failed: {e}") from e
         except EngineError:
             shutil.rmtree(dl, ignore_errors=True)
             raise
-        vdir = self.root / version
-        shutil.rmtree(vdir, ignore_errors=True)
-        vdir.mkdir(parents=True)
-        base = vdir.resolve()
-        for asset in assets:
-            with zipfile.ZipFile(dl / asset) as z:
-                for member in z.namelist():
-                    if not (vdir / member).resolve().is_relative_to(base):
-                        raise EngineError(f"Unsafe path in {asset}: {member}")
-                z.extractall(vdir)
-        exe = vdir / ENGINE_EXE
-        if not (vdir / "ollama.exe").exists():
-            raise EngineError("ollama.exe missing from engine archive")
-        os.replace(vdir / "ollama.exe", exe)
-        tmp = self._current_path().with_suffix(".tmp")
-        tmp.write_text(json.dumps({"version": version, "exe": str(exe.relative_to(self.root))}), encoding="utf-8")
-        os.replace(tmp, self._current_path())
-        for p in self.root.iterdir():
-            if p.is_dir() and p.name != version:
-                shutil.rmtree(p, ignore_errors=True)
+        except OSError as e:
+            raise EngineError(f"Engine download failed: {e}") from e
+        try:
+            self._swap_in(version, self._unpack(version, [dl / a for a in assets]))
+        except (OSError, zipfile.BadZipFile) as e:
+            raise EngineError(f"Engine install failed: {e}") from e
         return version
+
+    def _unpack(self, version: str, zips: list[Path]) -> Path:
+        """Extract into a new temp folder beside the version folders (never into a live one)."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f"_new_{version}_", dir=self.root))
+        try:
+            base = staging.resolve()
+            for zp in zips:
+                with zipfile.ZipFile(zp) as z:
+                    for member in z.namelist():
+                        if not (staging / member).resolve().is_relative_to(base):
+                            raise EngineError(f"Unsafe path in {zp.name}: {member}")
+                    z.extractall(staging)
+            if not (staging / "ollama.exe").exists():
+                raise EngineError("ollama.exe missing from engine archive")
+            os.replace(staging / "ollama.exe", staging / ENGINE_EXE)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return staging
+
+    def _swap_in(self, version: str, staging: Path) -> None:
+        """Make `staging` the folder for `version`, point current.json at it and prune the rest.
+        Windows can't replace or delete the files of a running engine, so it is stopped for this
+        (seconds) and restarted afterwards, on the new version, or on the old one if the swap failed."""
+        vdir = self.root / version
+        with self._lock:
+            was_running = self.running()
+            self._stop_locked()
+            failed = False
+            try:
+                aside = None
+                if vdir.exists():  # a damaged copy of this version: move it out of the way first
+                    aside = Path(tempfile.mkdtemp(prefix=f"_old_{version}_", dir=self.root)) / version
+                    os.replace(vdir, aside)
+                try:
+                    os.replace(staging, vdir)
+                except OSError:
+                    if aside is not None:
+                        os.replace(aside, vdir)
+                    raise
+                tmp = self._current_path().with_suffix(".tmp")
+                exe = str((vdir / ENGINE_EXE).relative_to(self.root))
+                tmp.write_text(json.dumps({"version": version, "exe": exe}), encoding="utf-8")
+                os.replace(tmp, self._current_path())
+                for p in self.root.iterdir():
+                    if p.is_dir() and p.name != version:
+                        shutil.rmtree(p, ignore_errors=True)
+            except BaseException:
+                failed = True
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
+            finally:
+                if was_running:
+                    try:
+                        self.start()
+                    except EngineError:
+                        if not failed:  # a failed swap is the error to report, not the restart
+                            raise
 
     # ---- run ----
     def command(self) -> list[str]:
@@ -859,44 +917,52 @@ class Engine:
         return "\n".join(lines[-n:])
 
     def running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        p = self._proc  # read once: another thread may clear it
+        return p is not None and p.poll() is None
 
     def start(self, timeout: float = 60) -> str:
-        if self.running() and self.url:
-            return self.url
-        self.stop()  # release handles left by a previous (possibly crashed) run
-        port = self.pick_port()
-        models = self.models_dir()
-        models.mkdir(parents=True, exist_ok=True)
-        (self.home / "logs").mkdir(parents=True, exist_ok=True)
-        cmd = [a.replace("{port}", str(port)) for a in self.command()]
-        self._log = open(self.home / "logs" / "engine.log", "ab")
-        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        try:
-            self._proc = subprocess.Popen(cmd, env=self.env(port), stdout=self._log, stderr=subprocess.STDOUT,
-                                          stdin=subprocess.DEVNULL, creationflags=flags)
-        except OSError as e:
-            self._close_log()
-            raise EngineError(f"Could not start the engine: {e}") from e
-        self._job = _kill_on_close_job(self._log_line)
-        _assign_to_job(self._job, self._proc, self._log_line)
-        base = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + timeout
-        while True:
-            if self._proc.poll() is not None:
-                code = self._proc.returncode
-                self.stop()
-                raise EngineError(f"Engine exited early (code {code}).\n{self._log_tail()}")
+        """Start the engine and wait until it answers. Thread-safe: concurrent callers share one process
+        and get the same URL. A stop() from another thread cancels a start that is still waiting."""
+        with self._lock:
+            if self.running() and self.url:
+                return self.url
+            self._stop_locked()  # release handles left by a previous (possibly crashed) run
+            port = self.pick_port()
+            models = self.models_dir()
+            models.mkdir(parents=True, exist_ok=True)
+            (self.home / "logs").mkdir(parents=True, exist_ok=True)
+            cmd = [a.replace("{port}", str(port)) for a in self.command()]
+            self._log = open(self.home / "logs" / "engine.log", "ab")
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             try:
-                if requests.get(base + "/api/version", timeout=2).ok:
-                    self.url = base
-                    return base
-            except requests.RequestException:
-                pass
-            if time.monotonic() > deadline:
-                self.stop()
-                raise EngineError(f"Engine did not become ready in {timeout:g}s.\n{self._log_tail()}")
-            time.sleep(0.2)
+                proc = subprocess.Popen(cmd, env=self.env(port), stdout=self._log, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, creationflags=flags)
+            except OSError as e:
+                self._close_log()
+                raise EngineError(f"Could not start the engine: {e}") from e
+            self._proc = proc
+            self._job = _kill_on_close_job(self._log_line)
+            _assign_to_job(self._job, proc, self._log_line)
+            base = f"http://127.0.0.1:{port}"
+            deadline = time.monotonic() + timeout
+            while True:
+                if proc.poll() is not None:
+                    code = proc.returncode
+                    self._stop_locked()
+                    raise EngineError(f"Engine exited early (code {code}).\n{self._log_tail()}")
+                if self._abort.is_set():
+                    self._stop_locked()
+                    raise EngineError("Engine start was cancelled.")
+                try:
+                    if requests.get(base + "/api/version", timeout=2).ok:
+                        self.url = base
+                        return base
+                except requests.RequestException:
+                    pass
+                if time.monotonic() > deadline:
+                    self._stop_locked()
+                    raise EngineError(f"Engine did not become ready in {timeout:g}s.\n{self._log_tail()}")
+                time.sleep(0.2)
 
     def _log_line(self, msg: str) -> None:
         if self._log:
@@ -912,6 +978,14 @@ class Engine:
             self._log = None
 
     def stop(self) -> None:
+        self._abort.set()  # a start() waiting for readiness gives up and releases the lock
+        try:
+            with self._lock:
+                self._stop_locked()
+        finally:
+            self._abort.clear()
+
+    def _stop_locked(self) -> None:
         p = self._proc
         if p is not None and p.poll() is None:
             p.terminate()
@@ -1101,6 +1175,7 @@ class Models:
 
 
 # ===== CORE =====
+import contextlib  # noqa: E402
 from dataclasses import field, replace  # noqa: E402
 
 from smolagents.memory import FinalAnswerStep, ToolCall  # noqa: E402
@@ -1111,6 +1186,8 @@ EMPTY_LIBRARY_TEXT = "No manuals indexed yet. Add your PDF folder in the Library
 NO_ENGINE_TEXT = "Engine isn't installed. Click Install engine in Settings."
 ENGINE_STOPPED_TEXT = "Engine isn't running. Click Start engine in Settings."
 NO_MODEL_TEXT = "No model installed yet. Click Pull recommended model."
+ENGINE_STARTING_TEXT = "Starting the engine…"
+ENGINE_BUSY_TEXT = "Engine is already {job}."  # job: installing | updating | starting
 STATUS_TIMEOUT = 2  # seconds; every network call in status() is bounded by this
 
 
@@ -1173,7 +1250,9 @@ class Core:
         self._model: Model | None = None
         self._model_key: tuple | None = None
         self._lock = threading.RLock()
-        self._install_pct: int | None = None
+        self._job_lock = threading.Lock()
+        self._engine_job: str | None = None  # "installing" | "updating" | "starting" while one runs
+        self._install_text: str | None = None  # banner text while an engine download/install runs
 
     # ---- settings ----
     def get_settings(self) -> Settings:
@@ -1193,37 +1272,72 @@ class Core:
                 self.engine.start()
 
     # ---- engine lifecycle ----
-    def install_engine(self, progress: Callable[[str, int, int], None] | None = None) -> None:
+    @contextlib.contextmanager
+    def _engine_op(self, job: str) -> Iterator[None]:
+        """Single-flight guard for install / update / start: a second job raises ENGINE_BUSY_TEXT."""
+        with self._job_lock:
+            if self._engine_job is not None:
+                raise EngineError(ENGINE_BUSY_TEXT.format(job=self._engine_job))
+            self._engine_job = job
+        try:
+            yield
+        finally:
+            with self._job_lock:
+                self._engine_job = None
+
+    def engine_job(self) -> str | None:
+        """The engine job running now ("installing", "updating", "starting"), else None."""
+        return self._engine_job
+
+    def _install(self, version: str, progress: Callable[[str, int, int], None] | None) -> None:
+        """engine.install() with its progress mirrored into the status banner. (_install_text is a plain
+        attribute, not under _lock: set_settings() holds _lock while it waits on the engine.)"""
         def rec(name: str, done: int, total: int) -> None:
-            with self._lock:
-                self._install_pct = min(100, int(done * 100 / total)) if total else 0
+            pct = min(100, int(done * 100 / total)) if total else 0
+            self._install_text = f"Downloading the engine… ({pct}%)"
             if progress:
                 progress(name, done, total)
 
-        with self._lock:
-            self._install_pct = 0
+        self._install_text = "Downloading the engine… (0%)"
         try:
-            self.engine.install(ENGINE_PINNED, rec)
+            self.engine.install(version, rec)
         finally:
-            with self._lock:
-                self._install_pct = None
+            self._install_text = None
+
+    def install_engine(self, progress: Callable[[str, int, int], None] | None = None) -> str:
+        """Install the tested engine unless an engine is already installed. Returns the installed version."""
+        with self._engine_op("installing"):
+            if self.engine.is_installed():
+                return self.engine.installed_version() or ENGINE_PINNED
+            self._install(ENGINE_PINNED, progress)
+            return ENGINE_PINNED
 
     def update_engine(self, progress: Callable[[str, int, int], None] | None = None) -> str:
-        latest = self.engine.latest_version()
-        installed = self.engine.installed_version()
-        if installed and _version_key(latest) <= _version_key(installed):
-            return installed
-        self.engine.stop()
-        self.engine.install(latest, progress)
-        self.engine.start()
+        with self._engine_op("updating"):
+            latest = self.engine.latest_version()
+            installed = self.engine.installed_version()
+            if installed and _version_key(latest) <= _version_key(installed):
+                return installed
+            was_running = self.engine.running()
+            self.engine.stop()
+            try:
+                self._install(latest, progress)
+            except BaseException:
+                if was_running:  # back to the old version; the install error is the one to report
+                    with contextlib.suppress(EngineError):
+                        self.engine.start()
+                raise
+            self.engine.start()
         with self._lock:
             self._model = None
         return latest
 
-    def start_engine(self) -> None:
-        self.engine.start()
+    def start_engine(self) -> str:
+        with self._engine_op("starting"):
+            url = self.engine.start()
         with self._lock:
             self._model = None
+        return url
 
     def shutdown(self) -> None:
         self.engine.stop()
@@ -1263,15 +1377,14 @@ class Core:
                 return Status(False, "Add your API key in Settings.")
             return Status(True, f"Cloud · {s.cloud_model}")
         if s.provider == "engine":
+            busy = self._install_text
+            if busy is not None and not self.engine.running():
+                return Status(False, busy)
             if self.engine.installed_version() is None:
-                with self._lock:
-                    pct = self._install_pct
-                if pct is not None:
-                    return Status(False, f"Downloading the engine… ({pct}%)")
                 return Status(False, NO_ENGINE_TEXT)
             base = self._base_url()
             if base is None:
-                return Status(False, ENGINE_STOPPED_TEXT)
+                return Status(False, ENGINE_STARTING_TEXT if self._engine_job == "starting" else ENGINE_STOPPED_TEXT)
             model, label = s.engine_model, "Engine ready"
         else:
             base, model, label = s.ollama_url.rstrip("/"), s.ollama_model, "Ollama"
@@ -1757,18 +1870,30 @@ def save_ui_settings(core: Core, provider: str, port, models_dir: str, ollama_ur
 
 
 def engine_info(core: Core) -> str:
+    """Live engine line for Settings (the status timer refreshes it)."""
     ver = core.engine.installed_version()
-    running = core.engine.running()
-    return (f"Installed: {ver or 'not installed'} (tested: {ENGINE_PINNED}) · "
-            f"{'running at ' + str(core.engine.url) if running else 'stopped'}")
+    job = core.engine_job()
+    if job:
+        state = f"{job}…"
+    elif core.engine.running():
+        state = f"running at {core.engine.url}" if core.engine.url else "starting…"
+    else:
+        state = "stopped"
+    return f"Installed: {ver or 'not installed'} (tested: {ENGINE_PINNED}) · {state}"
 
 
 def engine_action(core: Core, action: str) -> Iterator[str]:
-    """Stream a status line for install / start / update."""
+    """Stream a status line for install / start / update. While another engine job runs, say so."""
+    job = core.engine_job()
+    if job:
+        yield ENGINE_BUSY_TEXT.format(job=job)
+        return
+
     def work(progress):
         if action == "install":
-            core.install_engine(progress)
-            return "Engine installed."
+            already = core.engine.is_installed()
+            ver = core.install_engine(progress)
+            return f"Engine {ver} is already installed." if already else "Engine installed."
         if action == "update":
             return f"Engine is at {core.update_engine(progress)}."
         core.start_engine()
@@ -1880,9 +2005,9 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
         # -- status
         def tick():
             text, show, every = status_view(core, pulls)
-            return text, gr.Button(visible=show), gr.Timer(every, active=True)
+            return text, gr.Button(visible=show), gr.Timer(every, active=True), engine_info(core)
 
-        status_timer.tick(tick, outputs=[status_md, pull_rec, status_timer])
+        status_timer.tick(tick, outputs=[status_md, pull_rec, status_timer, eng_info])
 
         def pull_tick():
             html, msg, rows, active = pull_view(core, pulls)
@@ -1974,8 +2099,6 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
 
 # ===== ENTRY =====
 import argparse  # noqa: E402
-import contextlib  # noqa: E402
-import tempfile  # noqa: E402
 import webbrowser  # noqa: E402
 
 # Tiny, tool-capable Ollama library model (about 0.5 GB) so the CI engine selftest downloads little.

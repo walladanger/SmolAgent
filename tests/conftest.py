@@ -96,6 +96,7 @@ import hashlib  # noqa: E402
 import http.server  # noqa: E402
 import re as _re  # noqa: E402
 import threading  # noqa: E402
+import time  # noqa: E402
 import zipfile  # noqa: E402
 
 FAKE_OLLAMA = Path(__file__).resolve().parent / "fake_ollama.py"
@@ -105,16 +106,11 @@ class _ReleaseServer:
     def __init__(self, root: Path):
         self.root = root
         self.last_range_header = None
+        self.requests: list[str] = []  # path of every GET, in order
+        self.delay = 0.0  # seconds to stall each GET (to make installs overlap)
         self.asset = "ollama-windows-amd64.zip"
-        d = root / "v9.9.9"
-        d.mkdir(parents=True)
-        self.zip_path = d / self.asset
-        with zipfile.ZipFile(self.zip_path, "w") as z:
-            z.writestr("ollama.exe", b"MZ" + b"\x00" * 200_000)
-            z.writestr("lib/x.txt", "x")
-        digest = hashlib.sha256(self.zip_path.read_bytes()).hexdigest()
-        self.sums = d / "sha256sum.txt"
-        self.sums.write_text(f"{digest}  ./{self.asset}\n")
+        self.zip_path = self.add_version("v9.9.9")
+        self.sums = root / "v9.9.9" / "sha256sum.txt"
         outer = self
 
         class H(http.server.SimpleHTTPRequestHandler):
@@ -125,6 +121,9 @@ class _ReleaseServer:
                 pass
 
             def do_GET(self):
+                outer.requests.append(self.path)
+                if outer.delay:
+                    time.sleep(outer.delay)
                 rng = self.headers.get("Range")
                 m = _re.match(r"bytes=(\d+)-", rng or "")
                 path = Path(self.translate_path(self.path))
@@ -150,6 +149,23 @@ class _ReleaseServer:
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+
+    def add_version(self, ver: str, data: bytes | None = None) -> Path:
+        """Publish `ver` with a fake engine zip (or raw `data`) and a matching sha256sum.txt."""
+        d = self.root / ver
+        d.mkdir(parents=True, exist_ok=True)
+        zp = d / self.asset
+        if data is None:
+            with zipfile.ZipFile(zp, "w") as z:
+                z.writestr("ollama.exe", b"MZ" + b"\x00" * 200_000)
+                z.writestr("lib/x.txt", "x")
+        else:
+            zp.write_bytes(data)
+        (d / "sha256sum.txt").write_text(f"{hashlib.sha256(zp.read_bytes()).hexdigest()}  ./{self.asset}\n")
+        return zp
+
+    def asset_gets(self) -> int:
+        return sum(1 for p in self.requests if p.endswith("/" + self.asset))
 
     def corrupt_checksum(self):
         self.sums.write_text(f"{'0' * 64}  ./{self.asset}\n")
