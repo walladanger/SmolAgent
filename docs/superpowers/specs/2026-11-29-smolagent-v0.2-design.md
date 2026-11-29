@@ -1,6 +1,6 @@
-# SmolAgent v0.2 — Design (draft for Warwick's approval)
+# SmolAgent v0.2 — Design
 
-**Date:** 2026-11-29 · **Builds on:** v0.1 design (`2026-11-27-smolagent-design.md`) · **Status:** draft
+**Date:** 2026-11-29 · **Builds on:** v0.1 design (`2026-11-27-smolagent-design.md`) · **Status:** approved by Warwick 2026-11-29
 
 ## 1. Intent
 
