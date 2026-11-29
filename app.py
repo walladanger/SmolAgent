@@ -203,7 +203,9 @@ def model_dir() -> Path | None:
     if env:
         return Path(env)
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent / "models"
+        # PyInstaller >= 6 puts bundled data in <exe dir>/_internal (sys._MEIPASS)
+        bundled = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "models"
+        return bundled if bundled.is_dir() else Path(sys.executable).parent / "models"
     return None
 
 

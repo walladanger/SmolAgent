@@ -1,0 +1,141 @@
+name: build-windows
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      engine_smoke:
+        description: "Also run the engine smoke test (downloads the engine and a small model)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  GRADIO_ANALYTICS_ENABLED: "False"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt pyinstaller
+
+      - name: Fetch embedding model
+        run: python packaging/fetch_model.py packaging/models
+
+      - name: Tests
+        env:
+          SMOLAGENT_MODEL_DIR: ${{ github.workspace }}\packaging\models
+        run: python -m pytest -q
+
+      - name: Build app (PyInstaller)
+        run: pyinstaller packaging/smolagent.spec --noconfirm
+
+      - name: Selftest the built exe
+        run: |
+          $env:SMOLAGENT_HOME = Join-Path $env:RUNNER_TEMP "selftest-home"
+          Remove-Item -Recurse -Force $env:SMOLAGENT_HOME -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist/SmolAgent/SmolAgent.exe" -ArgumentList "--selftest" -Wait -PassThru
+          foreach ($f in "selftest.log", "app.log") {
+            $path = Join-Path $env:SMOLAGENT_HOME "logs/$f"
+            Write-Host "----- $f -----"
+            if (Test-Path $path) { Get-Content $path } else { Write-Host "(missing)" }
+          }
+          if ($p.ExitCode -ne 0) { Write-Host "selftest exit code $($p.ExitCode)"; exit 1 }
+
+      - name: Install Inno Setup
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+      - name: Compute version
+        id: ver
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") { $v = $env:GITHUB_REF_NAME.Substring(1) } else { $v = "0.0.0-dev" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build installer (Inno Setup)
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" packaging/installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem packaging/Output | ForEach-Object { "{0}  {1:N0} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-dist
+          path: dist/SmolAgent
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: packaging/Output/SmolAgent-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: packaging/Output/SmolAgent-Setup-${{ steps.ver.outputs.version }}.exe
+
+  engine-smoke:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.engine_smoke
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-dist
+          path: app
+
+      - name: Engine selftest
+        run: |
+          $env:SMOLAGENT_HOME = Join-Path $env:RUNNER_TEMP "engine-home"
+          Remove-Item -Recurse -Force $env:SMOLAGENT_HOME -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "app/SmolAgent.exe" -ArgumentList "--engine-selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Host "engine-selftest exit code $($p.ExitCode)"; exit 1 }
+
+      - name: Show logs
+        if: always()
+        run: |
+          foreach ($f in "engine.log", "selftest.log", "app.log") {
+            $path = Join-Path $env:RUNNER_TEMP "engine-home/logs/$f"
+            Write-Host "----- $f -----"
+            if (Test-Path $path) { Get-Content $path -Tail 200 } else { Write-Host "(missing)" }
+          }
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-logs
+          path: ${{ runner.temp }}/engine-home/logs/*.log
+          if-no-files-found: warn

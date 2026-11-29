@@ -1,0 +1,43 @@
+# PyInstaller spec: onedir, windowed. Build from the repo root:  pyinstaller packaging/smolagent.spec --noconfirm
+import sys
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+ROOT = Path(SPECPATH).parent  # SPECPATH = packaging/
+WIN = sys.platform == "win32"
+
+datas = []
+for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "litellm", "rapidocr_onnxruntime", "fastembed"):
+    datas += collect_data_files(pkg)
+datas += [
+    (str(ROOT / "packaging" / "models"), "models"),
+    (str(ROOT / "THIRD_PARTY_NOTICES.txt"), "."),
+]
+
+hiddenimports = []
+for pkg in ("gradio", "gradio_client", "uvicorn", "smolagents", "keyring.backends"):
+    hiddenimports += collect_submodules(pkg)
+hiddenimports += ["webview"]
+if WIN:
+    hiddenimports += ["webview.platforms.edgechromium", "webview.platforms.winforms"]
+
+a = Analysis(
+    [str(ROOT / "app.py")],
+    pathex=[str(ROOT)],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    excludes=["tkinter", "torch", "matplotlib.tests", "pytest"],
+    module_collection_mode={"gradio": "py"},  # gradio inspects its own source files
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="SmolAgent",
+    console=False,
+    icon=str(ROOT / "packaging" / "icon.ico") if WIN else None,
+)
+coll = COLLECT(exe, a.binaries, a.datas, name="SmolAgent")
