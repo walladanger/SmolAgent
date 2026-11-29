@@ -8,6 +8,7 @@ MODELS: dict[str, dict] = {}  # name -> {"size", "modified_at", "capabilities"}
 REQUESTS: list[str] = []  # "METHOD /path" of every request except GET /_requests
 LOADED: dict[str, int] = {}  # name -> size_vram, in load order
 STATE: dict = {"vram": None}  # VRAM budget in bytes; None = unlimited
+GENERATES: list[list] = []  # [model, keep_alive] of every /api/generate, in order
 LAST: dict[str, dict] = {}  # request path -> last JSON body received
 CHAT_ANSWER = "Loosen the guide bolts (sample.pdf, p.1)."
 
@@ -47,6 +48,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/_requests":
             return self._json({"requests": REQUESTS})
+        if self.path == "/_generates":
+            return self._json({"generates": GENERATES})
         if self.path.startswith("/_last"):
             q = parse_qs(urlparse(self.path).query)
             return self._json(LAST.get((q.get("path") or [""])[0], {}))
@@ -79,6 +82,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/generate":
             b = self._body()
             name = b.get("model", "")
+            GENERATES.append([name, b.get("keep_alive")])
             if name not in MODELS:
                 return self._json({"error": f"model '{name}' not found"}, 404)
             if b.get("keep_alive") == 0:
@@ -88,8 +92,10 @@ class Handler(BaseHTTPRequestHandler):
                 used = sum(LOADED.values())
                 left = float("inf") if STATE["vram"] is None else max(STATE["vram"] - used, 0)
                 LOADED[name] = int(min(MODELS[name]["size"], left))
-            return self._json({"model": name, "done": True, "done_reason": "load",
-                               "load_duration": MODELS[name].get("load_ns", 1_000_000_000)})
+            out = {"model": name, "done": True, "done_reason": "load"}
+            if not MODELS[name].get("no_load_duration"):  # real Ollama may omit it
+                out["load_duration"] = MODELS[name].get("load_ns", 1_000_000_000)
+            return self._json(out)
         if self.path == "/api/chat":
             # Always answer with a final_answer tool call, the way Ollama reports tool calls.
             self._body()

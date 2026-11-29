@@ -1595,11 +1595,15 @@ class Models:
 
     def load(self, name: str, num_ctx: int) -> float:
         """Load `name` and pin it (keep_alive -1). Returns the load time in seconds."""
+        t0 = time.monotonic()
         r = requests.post(f"{self.base}/api/generate",
                           json={"model": name, "keep_alive": -1, "options": {"num_ctx": num_ctx}},
                           timeout=(10, 600))
         d = self._generate_json(r)
-        return float(d.get("load_duration") or 0) / 1e9
+        ns = d.get("load_duration")
+        if isinstance(ns, (int, float)) and ns > 0:
+            return float(ns) / 1e9
+        return time.monotonic() - t0  # Ollama may omit load_duration for an empty-prompt load
 
     def unload(self, name: str) -> None:
         r = requests.post(f"{self.base}/api/generate", json={"model": name, "keep_alive": 0},
@@ -1669,13 +1673,13 @@ class RoleSlots:
         load_s = {n: self.models.load(n, self.num_ctx) for n in names}
         notices: list[str] = []
         both_fit, resident = True, list(names)
-        if not self._fits({m.name: m for m in self.models.loaded()}, names):
+        # One distinct local model: nothing to fit against (ruling R11).
+        if len(names) > 1 and not self._fits({m.name: m for m in self.models.loaded()}, names):
             both_fit = False
             for n in names:
                 self.models.unload(n)
-            if thorough is not None:
-                load_s[thorough] = self.models.load(thorough, self.num_ctx)
-            resident = [thorough] if thorough is not None else []
+            load_s[thorough] = self.models.load(thorough, self.num_ctx)
+            resident = [thorough]
             if not swapping:
                 notices.append(NOTICE_NO_FIT)
         if swapping and any(s > SLOW_LOAD_S for s in load_s.values()):

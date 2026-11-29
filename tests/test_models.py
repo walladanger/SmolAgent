@@ -137,6 +137,10 @@ def _seed(url, vram=None, **extra):
     _cfg(url, **body)
 
 
+def _gens(url):
+    return [tuple(g) for g in requests.get(url + "/_generates", timeout=5).json()["generates"]]
+
+
 def _gen_posts(url):
     return [r for r in _reqs(url) if r == "POST /api/generate"]
 
@@ -186,6 +190,7 @@ def test_preload_swap_when_not_fit(fake_ollama_url):
     m, rep = _tight(fake_ollama_url, True)
     assert rep.both_fit is False and rep.resident == ["big"] and rep.notices == []
     assert m.loaded() == [Loaded("big", 3000, 3000)]
+    assert _gens(fake_ollama_url) == [("big", -1), ("small", -1), ("big", 0), ("small", 0), ("big", -1)]
 
 
 def test_preload_no_swap_notice(fake_ollama_url):
@@ -219,7 +224,8 @@ def test_ensure_swaps(fake_ollama_url):
     s = RoleSlots(m, 4096, True)
     rep = s.preload("big", "small", True)
     assert s.ensure("small", "big", True, rep.both_fit) == Ensure("small", 1.0, False)
-    assert [x.name for x in m.loaded()] == ["small"]
+    assert m.loaded() == [Loaded("small", 1000, 1000)]
+    assert _gens(fake_ollama_url)[-2:] == [("big", 0), ("small", -1)]  # unload before load
 
 
 def test_ensure_no_swap_falls_back(fake_ollama_url):
@@ -250,3 +256,25 @@ def test_ensure_cpu_mode(fake_ollama_url):
     n = len(_gen_posts(fake_ollama_url))
     assert RoleSlots(m, 4096, False).ensure("big", None, False, True) == Ensure("big", None, False)
     assert len(_gen_posts(fake_ollama_url)) == n
+
+
+def test_preload_single_model_not_fitting(fake_ollama_url):
+    _seed(fake_ollama_url, vram=2000)  # big (3000) can't be fully on the GPU
+    rep = RoleSlots(Models(fake_ollama_url), 4096, True).preload("big", "big", swapping=False)
+    assert rep.both_fit is True and rep.resident == ["big"] and rep.notices == []
+    assert _gens(fake_ollama_url) == [("big", -1)]
+
+
+def test_preload_cloud_thorough_quick_not_fitting(fake_ollama_url):
+    _seed(fake_ollama_url, vram=500)
+    rep = RoleSlots(Models(fake_ollama_url), 4096, True).preload(None, "small", False)
+    assert rep.both_fit is True and rep.resident == ["small"] and rep.notices == []
+    assert _gens(fake_ollama_url) == [("small", -1)]
+
+
+def test_load_without_load_duration_uses_wall_clock(fake_ollama_url):
+    _seed(fake_ollama_url, big={"no_load_duration": True})
+    m = Models(fake_ollama_url)
+    s = m.load("big", 4096)
+    assert 0 < s < 10
+    assert m.load("small", 4096) == 1.0
