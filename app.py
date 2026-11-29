@@ -443,6 +443,7 @@ class Library:
 # ===== AGENT =====
 import keyring  # noqa: E402
 from smolagents import LiteLLMModel, Model, Tool, ToolCallingAgent  # noqa: E402
+from smolagents.monitoring import LogLevel  # noqa: E402
 
 SYSTEM_PROMPT = """You are a repair-manual assistant. Answer only from the user's PDF manuals using your tools.
 1. Decide if the question is a DIAGNOSIS (symptom/fault code) or a HOW-TO (a job to do).
@@ -539,7 +540,8 @@ def build_model(s: Settings, engine_url: str | None = None) -> Model:
 
 def build_agent(library: "Library", model: Model) -> ToolCallingAgent:
     tools = [SearchManualsTool(library), ReadPageTool(library), ListManualsTool(library)]
-    return ToolCallingAgent(tools=tools, model=model, max_steps=6, instructions=SYSTEM_PROMPT)
+    return ToolCallingAgent(tools=tools, model=model, max_steps=6, instructions=SYSTEM_PROMPT,
+                             verbosity_level=LogLevel.OFF)  # a desktop app: no console output
 
 
 def find_citations(answer: str, page_counts: dict[str, int]) -> list[tuple[str, int]]:
@@ -1087,3 +1089,275 @@ class Models:
         except Exception:
             _mlog.debug("library search failed", exc_info=True)
             return []
+
+
+# ===== CORE =====
+from dataclasses import field, replace  # noqa: E402
+
+from smolagents.memory import FinalAnswerStep, ToolCall  # noqa: E402
+
+MAX_THUMBNAILS = 6
+PAGE_ZOOM = 1.5
+EMPTY_LIBRARY_TEXT = "No manuals indexed yet. Add your PDF folder in the Library tab."
+NO_ENGINE_TEXT = "Engine isn't installed. Click Install engine in Settings."
+ENGINE_STOPPED_TEXT = "Engine isn't running. Click Start engine in Settings."
+NO_MODEL_TEXT = "No model installed yet. Click Pull recommended model."
+STATUS_TIMEOUT = 2  # seconds; every network call in status() is bounded by this
+
+
+@dataclass
+class Event:
+    kind: str  # "step" | "answer" | "error"
+    text: str
+    pages: list[tuple[str, int, Path]] = field(default_factory=list)
+
+
+@dataclass
+class Status:
+    ok: bool
+    text: str
+
+
+def render_page(library: "Library", file: str, page: int) -> Path:
+    """PNG of one manual page (zoom 1.5), cached under data_dir()/page_cache."""
+    cache = data_dir() / "page_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    out = cache / f"{hashlib.sha256(file.encode('utf-8')).hexdigest()[:12]}_{page}.png"
+    if out.exists():
+        return out
+    import pymupdf as fitz
+
+    with fitz.open(library.pdf_path(file)) as doc:
+        png = doc[page - 1].get_pixmap(matrix=fitz.Matrix(PAGE_ZOOM, PAGE_ZOOM)).tobytes("png")
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(png)
+    os.replace(tmp, out)
+    return out
+
+
+def _version_key(v: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", v))
+
+
+def _one_line(e: BaseException) -> str:
+    msg = " ".join(str(e).split())
+    return (msg or type(e).__name__)[:300]
+
+
+class ChatSession:
+    """One conversation: holds one agent (and so its memory) for the model it was built with."""
+
+    def __init__(self) -> None:
+        self.agent: ToolCallingAgent | None = None
+        self.model: Model | None = None
+
+
+class Core:
+    """The only thing the UI talks to. Construction never starts the engine or touches the network."""
+
+    def __init__(self, home: Path | None = None, model: Model | None = None, engine: "Engine | None" = None):
+        self.home = Path(home) if home is not None else data_dir()
+        self.settings = load_settings()
+        self.library = Library(self.home, Embedder())  # Embedder loads its model on first use
+        self.engine = engine or Engine(self.home, self.settings)
+        self._injected = model  # test seam: kept across set_settings()
+        self._model: Model | None = None
+        self._lock = threading.RLock()
+        self._install_pct: int | None = None
+
+    # ---- settings ----
+    def get_settings(self) -> Settings:
+        return replace(self.settings)  # a copy: callers edit it, then hand it back to set_settings()
+
+    def set_settings(self, s: Settings) -> None:
+        with self._lock:
+            old = self.settings
+            s = replace(s)
+            save_settings(s)
+            self.settings = s
+            self.engine.settings = s
+            self._model = None
+            if (s.engine_port, s.engine_models_dir) != (old.engine_port, old.engine_models_dir) \
+                    and self.engine.running():
+                self.engine.stop()
+                self.engine.start()
+
+    # ---- engine lifecycle ----
+    def install_engine(self, progress: Callable[[str, int, int], None] | None = None) -> None:
+        def rec(name: str, done: int, total: int) -> None:
+            with self._lock:
+                self._install_pct = min(100, int(done * 100 / total)) if total else 0
+            if progress:
+                progress(name, done, total)
+
+        with self._lock:
+            self._install_pct = 0
+        try:
+            self.engine.install(ENGINE_PINNED, rec)
+        finally:
+            with self._lock:
+                self._install_pct = None
+
+    def update_engine(self, progress: Callable[[str, int, int], None] | None = None) -> str:
+        latest = self.engine.latest_version()
+        installed = self.engine.installed_version()
+        if installed and _version_key(latest) <= _version_key(installed):
+            return installed
+        self.engine.stop()
+        self.engine.install(latest, progress)
+        self.engine.start()
+        with self._lock:
+            self._model = None
+        return latest
+
+    def start_engine(self) -> None:
+        self.engine.start()
+        with self._lock:
+            self._model = None
+
+    def shutdown(self) -> None:
+        self.engine.stop()
+
+    # ---- status / models ----
+    def _base_url(self) -> str | None:
+        s = self.settings
+        if s.provider == "engine":
+            return self.engine.url if self.engine.running() else None
+        if s.provider == "ollama":
+            return s.ollama_url
+        return None
+
+    def models(self) -> "Models":
+        if self.settings.provider == "cloud":
+            raise EngineError("Models are managed by your cloud provider.")
+        base = self._base_url()
+        if base is None:
+            raise EngineError(self.status().text)
+        return Models(base)
+
+    def status(self) -> Status:
+        try:
+            return self._status()
+        except Exception as e:  # status must never raise
+            return Status(False, f"Status check failed: {_one_line(e)}")
+
+    def _status(self) -> Status:
+        s = self.settings
+        if s.provider == "cloud":
+            try:
+                key = keyring.get_password("SmolAgent", "cloud_api_key")
+            except Exception:
+                key = None
+            if not key or not s.cloud_model:
+                return Status(False, "Add your API key in Settings.")
+            return Status(True, f"Cloud · {s.cloud_model}")
+        if s.provider == "engine":
+            if self.engine.installed_version() is None:
+                with self._lock:
+                    pct = self._install_pct
+                if pct is not None:
+                    return Status(False, f"Downloading the engine… ({pct}%)")
+                return Status(False, NO_ENGINE_TEXT)
+            base = self._base_url()
+            if base is None:
+                return Status(False, ENGINE_STOPPED_TEXT)
+            model, label = s.engine_model, "Engine ready"
+        else:
+            base, model, label = s.ollama_url.rstrip("/"), s.ollama_model, "Ollama"
+            try:
+                requests.get(base + "/api/version", timeout=STATUS_TIMEOUT).raise_for_status()
+            except requests.RequestException:
+                return Status(False, f"Can't reach Ollama at {s.ollama_url}. Start it, or switch to Built-in engine.")
+        try:
+            r = requests.get(base + "/api/tags", timeout=STATUS_TIMEOUT)
+            r.raise_for_status()
+            names = {m.get("name") or m.get("model") or "" for m in r.json().get("models", [])}
+        except (requests.RequestException, ValueError):
+            if s.provider == "engine":
+                return Status(False, ENGINE_STOPPED_TEXT)
+            return Status(False, f"Can't reach Ollama at {s.ollama_url}. Start it, or switch to Built-in engine.")
+        if not model or not ({model, f"{model}:latest"} & names):
+            return Status(False, NO_MODEL_TEXT)
+        try:
+            r = requests.post(base + "/api/show", json={"model": model}, timeout=STATUS_TIMEOUT)
+            r.raise_for_status()
+            if "tools" not in (r.json().get("capabilities") or []):
+                return Status(False, NO_TOOLS_WARNING)
+        except (requests.RequestException, ValueError):
+            pass  # unknown capabilities: don't block the user
+        return Status(True, f"{label} · {model} · {base}")
+
+    # ---- library ----
+    def index_folder(self, folder: str, progress: Callable[[str, int, int], None] | None = None) -> IndexReport:
+        return self.library.index_folder(Path(folder), progress)
+
+    def library_stats(self) -> dict:
+        return self.library.stats()
+
+    # ---- chat ----
+    def new_session(self) -> ChatSession:
+        return ChatSession()
+
+    def _get_model(self) -> Model:
+        """The injected model, else one built for the current provider. Never builds an engine model
+        without a running engine (that would silently fall back to the user's own Ollama)."""
+        if self._injected is not None:
+            return self._injected
+        with self._lock:
+            if self._model is None:
+                st = self.status()
+                if not st.ok:
+                    raise EngineError(st.text)
+                s = self.settings
+                self._model = build_model(s, self.engine.url if s.provider == "engine" else None)
+            return self._model
+
+    def ask(self, question: str, session: ChatSession) -> Iterator[Event]:
+        if not self.library.page_counts():
+            yield Event("error", EMPTY_LIBRARY_TEXT)
+            return
+        try:
+            model = self._get_model()
+        except EngineError as e:
+            yield Event("error", str(e))
+            return
+        try:
+            if session.agent is None or session.model is not model:
+                session.agent, session.model = build_agent(self.library, model), model
+            answer: str | None = None
+            for item in session.agent.run(question, stream=True, reset=False):
+                if isinstance(item, ToolCall):
+                    text = self._step_text(item)
+                    if text:
+                        yield Event("step", text)
+                elif isinstance(item, FinalAnswerStep):
+                    answer = str(item.output)
+            if answer is None:
+                raise RuntimeError("the model gave no answer")
+            yield Event("answer", answer, self._pages_for(answer))
+        except Exception as e:
+            yield Event("error", f"Couldn't get an answer from the model: {_one_line(e)}. "
+                                 "Check Settings → Test connection.")
+
+    @staticmethod
+    def _step_text(call: "ToolCall") -> str | None:
+        args = call.arguments if isinstance(call.arguments, dict) else {}
+        if call.name == "search_manuals":
+            return f'searched "{args.get("query", "")}"'
+        if call.name == "read_page":
+            return f'read {args.get("file", "")} p.{args.get("page", "")}'
+        return None
+
+    def _pages_for(self, answer: str) -> list[tuple[str, int, Path]]:
+        cites = find_citations(answer, self.library.page_counts())
+        diagrams: dict[str, set[int]] = {}
+        for f, _ in cites:
+            diagrams.setdefault(f, self.library.diagram_pages(f))
+        ordered = [c for c in cites if c[1] in diagrams[c[0]]] + [c for c in cites if c[1] not in diagrams[c[0]]]
+        out = []
+        for f, p in ordered[:MAX_THUMBNAILS]:
+            try:
+                out.append((f, p, render_page(self.library, f, p)))
+            except Exception:
+                continue  # a page that won't render shouldn't lose the answer
+        return out

@@ -195,3 +195,26 @@ def fake_ollama_url():
     finally:
         proc.terminate()
         proc.wait(5)
+
+
+# ---- core API test support (Task 7) ----
+CITES_P1_P2 = "Loosen the guide bolts (sample.pdf, p.1). Relay 167 is shown on (sample.pdf, p.2)."
+
+
+@pytest.fixture
+def sample_home(tmp_path, monkeypatch, embedder, _sample_pdf):
+    """A data dir with sample.pdf already indexed; SMOLAGENT_HOME points at it."""
+    import shutil
+
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(_sample_pdf, folder / "sample.pdf")
+    home = tmp_path / "sample_home"
+    monkeypatch.setenv("SMOLAGENT_HOME", str(home))
+    app.Library(home, embedder).index_folder(folder)
+    return home
+
+
+@pytest.fixture
+def core_with_sample(sample_home):
+    return app.Core(home=sample_home, model=ScriptedModel(answer=CITES_P1_P2))
