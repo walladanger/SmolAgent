@@ -176,3 +176,56 @@ def test_shutdown_twice_is_safe(tmp_home):
     core = Core(model=ScriptedModel())
     core.shutdown()
     core.shutdown()
+
+
+def _engine_core(sample_home, monkeypatch, urls):
+    """Core on provider engine with a fake engine whose url comes from `urls[0]`; build_model captured."""
+    core = Core(home=sample_home)
+    built = []
+    state = {"on": True}
+    monkeypatch.setattr(core.engine, "installed_version", lambda: "v1")
+    monkeypatch.setattr(core.engine, "running", lambda: state["on"])
+    monkeypatch.setattr(core, "status", lambda: Status(True, "ok") if state["on"] else Status(False, ENGINE_DOWN))
+
+    def fake_build(s, engine_url=None):
+        built.append(engine_url)
+        return ScriptedModel(answer=CITES)
+    monkeypatch.setattr(app, "build_model", fake_build)
+    core.engine.url = urls[0]
+    return core, built, state
+
+
+ENGINE_DOWN = "Engine isn't running. Click Start engine in Settings."
+CITES = "Loosen (sample.pdf, p.1)."
+
+
+def test_engine_stops_between_asks_gives_status_error(sample_home, monkeypatch):
+    core, built, state = _engine_core(sample_home, monkeypatch, ["http://127.0.0.1:11435"])
+    sess = core.new_session()
+    assert list(core.ask("a", sess))[-1].kind == "answer"
+    state["on"] = False
+    assert list(core.ask("b", sess)) == [Event("error", ENGINE_DOWN)]
+    assert built == ["http://127.0.0.1:11435"]
+
+
+def test_engine_restart_on_new_port_rebuilds_model_and_keeps_memory(sample_home, monkeypatch):
+    core, built, state = _engine_core(sample_home, monkeypatch, ["http://127.0.0.1:11435"])
+    sess = core.new_session()
+    list(core.ask("a", sess))
+    agent, steps = sess.agent, len(sess.agent.memory.steps)
+    core.engine.url = "http://127.0.0.1:11437"
+    assert list(core.ask("b", sess))[-1].kind == "answer"
+    assert built == ["http://127.0.0.1:11435", "http://127.0.0.1:11437"]
+    assert sess.agent is agent and agent.model is core._model and len(agent.memory.steps) > steps
+
+
+def test_build_model_exception_is_standard_error(sample_home, monkeypatch):
+    core, _, _ = _engine_core(sample_home, monkeypatch, ["http://127.0.0.1:11435"])
+
+    def boom(*a, **k):
+        raise ImportError("no litellm")
+    monkeypatch.setattr(app, "build_model", boom)
+    evs = list(core.ask("x", core.new_session()))
+    assert len(evs) == 1 and evs[0].kind == "error"
+    assert evs[0].text == ("Couldn't get an answer from the model: no litellm. "
+                           "Check Settings → Test connection.")

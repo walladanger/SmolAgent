@@ -1162,6 +1162,7 @@ class Core:
         self.engine = engine or Engine(self.home, self.settings)
         self._injected = model  # test seam: kept across set_settings()
         self._model: Model | None = None
+        self._model_key: tuple | None = None
         self._lock = threading.RLock()
         self._install_pct: int | None = None
 
@@ -1300,16 +1301,24 @@ class Core:
 
     def _get_model(self) -> Model:
         """The injected model, else one built for the current provider. Never builds an engine model
-        without a running engine (that would silently fall back to the user's own Ollama)."""
+        without a running engine (that would silently fall back to the user's own Ollama). The cached
+        model is reused only while the base URL it was built against is still the live one."""
         if self._injected is not None:
             return self._injected
         with self._lock:
-            if self._model is None:
-                st = self.status()
-                if not st.ok:
-                    raise EngineError(st.text)
-                s = self.settings
-                self._model = build_model(s, self.engine.url if s.provider == "engine" else None)
+            s = self.settings
+            url = None
+            if s.provider == "engine":
+                url = self._base_url()  # read once; used for both the check and the build
+                if url is None:
+                    raise EngineError(self.status().text)
+            if self._model is not None and self._model_key == (s.provider, url):
+                return self._model
+            st = self.status()
+            if not st.ok:
+                raise EngineError(st.text)
+            self._model = build_model(s, url)
+            self._model_key = (s.provider, url)
             return self._model
 
     def ask(self, question: str, session: ChatSession) -> Iterator[Event]:
@@ -1321,9 +1330,16 @@ class Core:
         except EngineError as e:
             yield Event("error", str(e))
             return
+        except Exception as e:
+            yield Event("error", f"Couldn't get an answer from the model: {_one_line(e)}. "
+                                 "Check Settings → Test connection.")
+            return
         try:
-            if session.agent is None or session.model is not model:
-                session.agent, session.model = build_agent(self.library, model), model
+            if session.agent is None:
+                session.agent = build_agent(self.library, model)
+            elif session.model is not model:
+                session.agent.model = model  # keeps the conversation memory
+            session.model = model
             answer: str | None = None
             for item in session.agent.run(question, stream=True, reset=False):
                 if isinstance(item, ToolCall):
