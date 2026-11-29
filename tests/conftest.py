@@ -37,3 +37,20 @@ def corrupt_pdf(tmp_path):
     p = tmp_path / "bad.pdf"
     p.write_bytes(b"this is not a pdf at all")
     return p
+
+
+@pytest.fixture(scope="session")
+def embedder():
+    return app.Embedder()
+
+
+@pytest.fixture
+def lib_with_sample(tmp_path, embedder, _sample_pdf):
+    import shutil
+
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(_sample_pdf, folder / "sample.pdf")
+    lib = app.Library(tmp_path / "home", embedder)
+    lib.index_folder(folder)
+    return lib

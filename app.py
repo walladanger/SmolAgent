@@ -1,13 +1,20 @@
 """SmolAgent: agentic search over car-repair PDFs (single-file app)."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import re
+import sqlite3
 import sys
+import threading
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Callable, Iterator
+
+import numpy as np
 
 # ===== CONFIG =====
 
@@ -179,3 +186,255 @@ def make_sample_pdf(path: Path) -> None:
     p2.insert_image(fitz.Rect(72, 72, 522, 239), stream=buf.getvalue())
     doc.save(path)
     doc.close()
+
+
+# ===== INDEX =====
+
+EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+EMBED_DIM = 384
+RRF_K = 60
+CANDIDATES = 30
+SNIPPET_CHARS = 400
+
+
+def model_dir() -> Path | None:
+    """Where bundled embedding model files live: $SMOLAGENT_MODEL_DIR, else <exe dir>/models when frozen."""
+    env = os.environ.get("SMOLAGENT_MODEL_DIR")
+    if env:
+        return Path(env)
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent / "models"
+    return None
+
+
+def _unit(a: np.ndarray) -> np.ndarray:
+    a = np.asarray(a, dtype=np.float32)
+    n = np.linalg.norm(a, axis=-1, keepdims=True)
+    return a / np.maximum(n, 1e-12)
+
+
+class Embedder:
+    """bge-small-en-v1.5 via fastembed (ONNX). The model loads on first use."""
+
+    def __init__(self) -> None:
+        self._model = None
+        self._lock = threading.Lock()
+
+    def _get(self):
+        with self._lock:
+            if self._model is None:
+                from fastembed import TextEmbedding
+
+                d = model_dir()
+                self._model = TextEmbedding(EMBED_MODEL, cache_dir=str(d) if d else None)
+            return self._model
+
+    def embed_docs(self, texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, EMBED_DIM), dtype=np.float32)
+        return _unit(np.array(list(self._get().embed(texts)), dtype=np.float32))
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return _unit(np.array(list(self._get().query_embed(text))[0], dtype=np.float32))
+
+
+@dataclass
+class Hit:
+    rank: int
+    file: str
+    page: int
+    kind: str
+    snippet: str
+    score: float
+
+
+@dataclass
+class IndexReport:
+    added: list[str]
+    updated: list[str]
+    removed: list[str]
+    skipped: list[tuple[str, str]]
+    no_text_pages: list[tuple[str, int]]
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS files(
+    file TEXT PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+    mtime REAL NOT NULL, pages INTEGER NOT NULL, indexed_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pages(
+    file TEXT NOT NULL, page INTEGER NOT NULL, text TEXT NOT NULL,
+    diagram_text TEXT NOT NULL, has_images INTEGER NOT NULL, PRIMARY KEY(file, page));
+CREATE TABLE IF NOT EXISTS chunks(
+    id INTEGER PRIMARY KEY, file TEXT NOT NULL, page INTEGER NOT NULL,
+    chunk_idx INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, emb BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS chunks_file ON chunks(file);
+"""
+
+
+def _tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+class Library:
+    def __init__(self, home: Path, embedder: Embedder) -> None:
+        self.home = Path(home)
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.embedder = embedder
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(self.home / "index.db", check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.executescript(_SCHEMA)
+        self._cache = None  # (rows, matrix, bm25) built lazily, dropped on any index change
+
+    # -- indexing ---------------------------------------------------------
+
+    def index_folder(self, folder: Path, progress: Callable[[str, int, int], None] | None = None) -> IndexReport:
+        folder = Path(folder)
+        report = IndexReport([], [], [], [], [])
+        on_disk = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*")
+                   if p.is_file() and p.suffix.lower() == ".pdf"}
+        with self._lock:
+            known = {r[0]: r[1:] for r in self._db.execute("SELECT file, sha256, mtime FROM files")}
+            for gone in sorted(set(known) - set(on_disk)):
+                self._delete_file(gone)
+                report.removed.append(gone)
+            todo: list[tuple[str, Path, str, float, bool]] = []
+            for rel in sorted(on_disk):
+                path = on_disk[rel]
+                mtime = path.stat().st_mtime
+                old = known.get(rel)
+                if old and old[1] == mtime:
+                    continue
+                digest = _sha256(path)
+                if old and old[0] == digest:
+                    self._db.execute("UPDATE files SET mtime=?, path=? WHERE file=?", (mtime, str(path), rel))
+                    continue
+                todo.append((rel, path, digest, mtime, old is not None))
+            self._cache = None
+        for i, (rel, path, digest, mtime, existed) in enumerate(todo, 1):
+            try:
+                pages = list(extract_pages(path, rel))
+                chunks = [c for p in pages for c in chunk_page(p)]
+                embs = self.embedder.embed_docs([c.text for c in chunks])
+                self._write_file(rel, path, digest, mtime, pages, chunks, embs)
+            except Exception as e:  # one bad file must not stop the run (KeyboardInterrupt still propagates)
+                msg = str(e) if isinstance(e, IngestError) else f"{type(e).__name__}: {e}"
+                report.skipped.append((rel, msg))
+            else:
+                (report.updated if existed else report.added).append(rel)
+                report.no_text_pages += [(rel, p.page) for p in pages
+                                         if not p.text.strip() and not p.diagram_text.strip()]
+            if progress:
+                progress(rel, i, len(todo))
+        return report
+
+    def _delete_file(self, rel: str) -> None:
+        for t in ("chunks", "pages", "files"):
+            self._db.execute(f"DELETE FROM {t} WHERE file=?", (rel,))
+        self._cache = None
+
+    def _write_file(self, rel, path, digest, mtime, pages, chunks, embs) -> None:
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                for t in ("chunks", "pages", "files"):
+                    self._db.execute(f"DELETE FROM {t} WHERE file=?", (rel,))
+                self._db.executemany(
+                    "INSERT INTO pages VALUES(?,?,?,?,?)",
+                    [(p.file, p.page, p.text, p.diagram_text, int(p.has_images)) for p in pages])
+                self._db.executemany(
+                    "INSERT INTO chunks(file,page,chunk_idx,kind,text,emb) VALUES(?,?,?,?,?,?)",
+                    [(c.file, c.page, c.chunk_idx, c.kind, c.text, embs[j].astype(np.float32).tobytes())
+                     for j, c in enumerate(chunks)])
+                self._db.execute(
+                    "INSERT INTO files VALUES(?,?,?,?,?,?)",
+                    (rel, str(path), digest, mtime, len(pages), datetime.now(timezone.utc).isoformat()))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            finally:
+                self._cache = None
+
+    # -- search -----------------------------------------------------------
+
+    def _load(self):
+        if self._cache is None:
+            from rank_bm25 import BM25Okapi
+
+            rows = self._db.execute("SELECT file, page, kind, text, emb FROM chunks ORDER BY id").fetchall()
+            if not rows:
+                self._cache = ([], None, None)
+            else:
+                matrix = np.vstack([np.frombuffer(r[4], dtype=np.float32) for r in rows])
+                bm25 = BM25Okapi([_tokens(r[3]) or ["\0"] for r in rows])
+                self._cache = (rows, matrix, bm25)
+        return self._cache
+
+    def search(self, query: str, k: int = 8) -> list[Hit]:
+        with self._lock:
+            rows, matrix, bm25 = self._load()
+        if not rows or not query.strip():
+            return []
+        q = _tokens(query)
+        fused: dict[int, float] = {}
+        if q:
+            scores = bm25.get_scores(q)
+            order = [int(i) for i in np.argsort(-scores)[:CANDIDATES] if scores[i] > 0]
+            for rank, i in enumerate(order, 1):
+                fused[i] = fused.get(i, 0.0) + 1.0 / (RRF_K + rank)
+        sims = matrix @ self.embedder.embed_query(query)
+        for rank, i in enumerate(np.argsort(-sims)[:CANDIDATES], 1):
+            fused[int(i)] = fused.get(int(i), 0.0) + 1.0 / (RRF_K + rank)
+        best: dict[tuple[str, int], tuple[int, float]] = {}
+        for i, sc in sorted(fused.items(), key=lambda kv: -kv[1]):
+            best.setdefault((rows[i][0], rows[i][1]), (i, sc))
+        hits = []
+        for rank, (i, sc) in enumerate(list(best.values())[:k], 1):
+            f, page, kind, text, _ = rows[i]
+            hits.append(Hit(rank, f, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc))
+        return hits
+
+    # -- lookups ----------------------------------------------------------
+
+    def page_text(self, file: str, page: int) -> tuple[str, str]:
+        with self._lock:
+            r = self._db.execute("SELECT text, diagram_text FROM pages WHERE file=? AND page=?", (file, page)).fetchone()
+        if r is None:
+            raise KeyError((file, page))
+        return r[0], r[1]
+
+    def page_counts(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._db.execute("SELECT file, pages FROM files ORDER BY file").fetchall())
+
+    def diagram_pages(self, file: str) -> set[int]:
+        with self._lock:
+            rows = self._db.execute("SELECT page FROM pages WHERE file=? AND diagram_text<>''", (file,)).fetchall()
+        return {r[0] for r in rows}
+
+    def pdf_path(self, file: str) -> Path:
+        with self._lock:
+            r = self._db.execute("SELECT path FROM files WHERE file=?", (file,)).fetchone()
+        if r is None:
+            raise KeyError(file)
+        return Path(r[0])
+
+    def stats(self) -> dict:
+        with self._lock:
+            q = lambda sql: self._db.execute(sql).fetchone()[0]  # noqa: E731
+            return {
+                "files": q("SELECT COUNT(*) FROM files"),
+                "pages": q("SELECT COUNT(*) FROM pages"),
+                "chunks": q("SELECT COUNT(*) FROM chunks"),
+                "ocr_pages": q("SELECT COUNT(*) FROM pages WHERE diagram_text<>''"),
+                "last_indexed": q("SELECT MAX(indexed_at) FROM files"),
+            }
