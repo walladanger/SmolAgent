@@ -1,3 +1,5 @@
+import re
+
 from app import (ListManualsTool, ReadPageTool, SearchManualsTool, Settings, SYSTEM_PROMPT,
                  build_agent, build_model, find_citations)
 from conftest import ScriptedModel
@@ -24,12 +26,14 @@ def test_read_page_basename_case_insensitive(lib_with_sample):
 
 def test_read_page_includes_diagram_text(lib_with_sample):
     out = ReadPageTool(lib_with_sample).forward(file="sample.pdf", page=2)
-    assert out.startswith("sample.pdf — p.2\n") and "[Diagram text]" in out and "RELAY 167" in out
+    assert out.startswith("(sample.pdf, p.2)\n") and "[Diagram text]" in out and "RELAY 167" in out
 
 
 def test_search_and_list_tools(lib_with_sample):
     out = SearchManualsTool(lib_with_sample).forward(query="remove caliper")
-    assert out.startswith("[1] sample.pdf — p.") and "caliper" in out.lower()
+    assert out.startswith("[1] (sample.pdf, p.") and "caliper" in out.lower()
+    first = out.splitlines()[0]
+    assert re.match(r"^\[1\] \(sample\.pdf, p\.[12]\) \[(text|diagram)\] \S", first), first
     assert ListManualsTool(lib_with_sample).forward() == "sample.pdf (2 pages)"
 
 
@@ -62,3 +66,44 @@ def test_build_model_ollama_and_cloud(monkeypatch):
     monkeypatch.setattr(keyring, "get_password", lambda s, u: "sk-test" if (s, u) == ("SmolAgent", "cloud_api_key") else None)
     c = build_model(Settings(provider="cloud", cloud_model="gpt-4o"))
     assert c.model_id == "gpt-4o" and c.api_key == "sk-test"
+
+
+# ---- final fix wave: I4 (citation parsing) ----
+def test_citation_prefers_longest_file_name():
+    pc = {"Rear Brakes.pdf": 10, "Brakes.pdf": 10}
+    assert find_citations("Bleed it (Rear Brakes.pdf, p.2).", pc) == [("Rear Brakes.pdf", 2)]
+    assert find_citations("See (Brakes.pdf, p.3).", pc) == [("Brakes.pdf", 3)]
+
+
+def test_citation_needs_a_name_boundary():
+    pc = {"Brakes.pdf": 10}
+    assert find_citations("(FrontBrakes.pdf, p.2) (Front-Brakes.pdf, p.2) (old/Brakes.pdf, p.2)", pc) == []
+
+
+def test_citation_same_basename_in_two_folders():
+    pc = {"a/x.pdf": 5, "b/x.pdf": 5}
+    assert find_citations("(x.pdf, p.3)", pc) == []  # ambiguous: no guess
+    assert find_citations("(b/x.pdf, p.3) and (a\\x.pdf, p.4)", pc) == [("b/x.pdf", 3), ("a/x.pdf", 4)]
+
+
+def test_citation_separators_and_page_forms():
+    pc = {"Engine_Mgmt.pdf": 300}
+    for text in ("(Engine_Mgmt.pdf p.212)", "(Engine_Mgmt.pdf — p.212)", "(Engine_Mgmt.pdf – p 212)",
+                 "(Engine_Mgmt.pdf: page 212)", "(Engine_Mgmt.pdf, pp. 212-213)", "(Engine_Mgmt.pdf; pages 212–214)",
+                 "[1] (Engine_Mgmt.pdf, p.212) [diagram] relay"):
+        assert find_citations(text, pc) == [("Engine_Mgmt.pdf", 212)], text
+
+
+def test_citation_finds_every_page_in_a_list():
+    pc = {"Engine_Mgmt.pdf": 300}
+    assert find_citations("(Engine_Mgmt.pdf, p.212; p.215)", pc) == [("Engine_Mgmt.pdf", 212), ("Engine_Mgmt.pdf", 215)]
+    assert find_citations("(Engine_Mgmt.pdf, p.212, p.299, p.999)", pc) == [("Engine_Mgmt.pdf", 212),
+                                                                          ("Engine_Mgmt.pdf", 299)]
+
+
+# ---- M5: read_page output is capped ----
+def test_read_page_output_capped(lib_with_sample, monkeypatch):
+    monkeypatch.setattr(lib_with_sample, "page_text", lambda f, p: ("x" * 10_000, "y" * 100))
+    out = ReadPageTool(lib_with_sample).forward(file="sample.pdf", page=1)
+    assert len(out) <= 6_000 + len("\n[…truncated]") and out.endswith("\n[…truncated]")
+    assert out.startswith("(sample.pdf, p.1)\n")

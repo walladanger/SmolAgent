@@ -538,9 +538,14 @@ SYSTEM_PROMPT = """You are a repair-manual assistant. Answer only from the user'
 7. If you add anything from general knowledge, label it "(general knowledge)"."""
 
 
+READ_PAGE_MAX_CHARS = 6000
+TRUNCATED_MARK = "\n[…truncated]"
+
+
 class SearchManualsTool(Tool):
     name = "search_manuals"
-    description = "Search the user's repair manuals. Returns numbered hits as: [n] File.pdf — p.N (text|diagram) — snippet."
+    description = ("Search the user's repair manuals. Returns numbered hits as: [n] (File.pdf, p.N) [text|diagram] "
+                   "snippet. Cite pages exactly as written there: (File.pdf, p.N).")
     inputs = {
         "query": {"type": "string", "description": "What to look for: part names, component codes, fault codes, synonyms."},
         "k": {"type": "integer", "description": "Max number of hits (default 8).", "nullable": True},
@@ -555,7 +560,7 @@ class SearchManualsTool(Tool):
         hits = self.library.search(query, k=k or 8)
         if not hits:
             return f'No matches for "{query}".'
-        return "\n".join(f"[{h.rank}] {h.file} — p.{h.page} ({h.kind}) — {h.snippet}" for h in hits)
+        return "\n".join(f"[{h.rank}] ({h.file}, p.{h.page}) [{h.kind}] {h.snippet}" for h in hits)
 
 
 def _resolve_file(pc: dict[str, int], name: str) -> str | None:
@@ -570,7 +575,8 @@ def _resolve_file(pc: dict[str, int], name: str) -> str | None:
 
 class ReadPageTool(Tool):
     name = "read_page"
-    description = "Read the full text of one manual page (including text recognised from diagrams)."
+    description = ("Read the full text of one manual page (including text recognised from diagrams). "
+                   "The first line is the page's citation: (File.pdf, p.N).")
     inputs = {
         "file": {"type": "string", "description": "Exact file name as returned by search_manuals or list_manuals."},
         "page": {"type": "integer", "description": "1-based page number."},
@@ -591,9 +597,11 @@ class ReadPageTool(Tool):
         except KeyError:
             known = ", ".join(sorted(pc)) or "(none)"
             return f'No page {page} in "{file}". Known manuals: {known}'
-        out = f"{key} — p.{page}\n{text}"
+        out = f"({key}, p.{int(page)})\n{text}"
         if diagram.strip():
             out += f"\n[Diagram text]\n{diagram}"
+        if len(out) > READ_PAGE_MAX_CHARS:  # keep one huge page from flooding the model's context
+            out = out[:READ_PAGE_MAX_CHARS] + TRUNCATED_MARK
         return out
 
 
@@ -626,17 +634,46 @@ def build_agent(library: "Library", model: Model) -> ToolCallingAgent:
                              verbosity_level=LogLevel.OFF)  # a desktop app: no console output
 
 
+_PAGE_REF = r"(?:pages?|pp?)\.?\s*(\d+)(?:\s*[-–—]\s*\d+)?"  # p.12 / p 12 / pp. 12-13 / page 12 (first page)
+_MORE_PAGES = re.compile(r"\s*[,;]\s*" + _PAGE_REF, re.IGNORECASE)  # "; p.15" after a page reference
+
+
+def _name_regex(name: str) -> str:
+    """A manual name as a regex: "/" in a relative key also matches "\\"; no letter, digit, ".", "/",
+    "\\" or "-" may come right before it (so "Brakes.pdf" isn't found inside "sub/Brakes.pdf")."""
+    return r"(?<![\w./\\-])" + r"[/\\]".join(re.escape(part) for part in name.split("/"))
+
+
 def find_citations(answer: str, page_counts: dict[str, int]) -> list[tuple[str, int]]:
-    hits: list[tuple[int, str, int]] = []
-    for key, count in page_counts.items():
-        base = key.rsplit("/", 1)[-1]
-        for m in re.finditer(re.escape(base) + r"\s*,\s*(?:p\.?|page)\s*(\d+)", answer, re.IGNORECASE):
-            if 1 <= int(m.group(1)) <= count:
-                hits.append((m.start(), key, int(m.group(1))))
+    """(file key, page) pairs cited in `answer`, in order, without repeats; pages outside the manual are
+    dropped. A manual is recognised by its full relative key, or by its bare file name when no other
+    manual has that name. Accepts "(File.pdf, p.12)", "(File.pdf p.12)", "(File.pdf — p.12)",
+    "pp. 12-13" (first page) and lists like "p.12; p.15". Where names overlap ("Rear Brakes.pdf" and
+    "Brakes.pdf") the longer match wins."""
+    by_base: dict[str, list[str]] = {}
+    for key in page_counts:
+        by_base.setdefault(key.rsplit("/", 1)[-1].lower(), []).append(key)
+    names = [(key, key) for key in page_counts]
+    names += [(key.rsplit("/", 1)[-1], key) for key in page_counts
+              if "/" in key and len(by_base[key.rsplit("/", 1)[-1].lower()]) == 1]
+    found: list[tuple[int, int, str, list[int]]] = []  # (start, end, key, pages)
+    for name, key in names:
+        pat = re.compile(_name_regex(name) + r"[\s,;:—–-]*" + _PAGE_REF, re.IGNORECASE)
+        for m in pat.finditer(answer):
+            pages, end = [int(m.group(1))], m.end()
+            while more := _MORE_PAGES.match(answer, end):
+                pages.append(int(more.group(1)))
+                end = more.end()
+            found.append((m.start(), end, key, pages))
     out: list[tuple[str, int]] = []
-    for _, key, page in sorted(hits):
-        if (key, page) not in out:
-            out.append((key, page))
+    last_end = -1
+    for start, end, key, pages in sorted(found, key=lambda f: (f[0], f[0] - f[1])):  # leftmost, then longest
+        if start < last_end:
+            continue  # inside a longer match
+        last_end = end
+        for page in pages:
+            if 1 <= page <= page_counts[key] and (key, page) not in out:
+                out.append((key, page))
     return out
 
 
