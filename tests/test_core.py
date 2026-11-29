@@ -320,3 +320,52 @@ def test_status_shows_install_phases(tmp_home, release_server, monkeypatch):
     core.install_engine(phase=lambda text: banners.append(core.status().text))
     assert banners == ["Verifying the engine…", "Unpacking the engine…"]
     assert core.status().text == "Engine isn't running. Click Start engine in Settings."
+
+
+def _fake_gpus(*names):
+    return [app.GpuInfo(f"GPU-{n}", f"Card {n}", 24576, "4", "8", False) for n in names]
+
+
+def test_core_applies_gpus_and_default_roles(tmp_home, monkeypatch):
+    found = {"gpus": _fake_gpus("aaa", "bbb")}
+    core = Core(model=ScriptedModel(), detect=lambda: found["gpus"])
+    seen = []
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: seen.append(core.engine.gpu_visible) or "http://x")
+    core.start_engine()
+    assert seen == ["GPU-aaa,GPU-bbb"] and core.gpus() == found["gpus"]
+    s = core.get_settings()
+    assert app.role(s, "thorough")[1] == "qwen3.8:27b-q8_0" and app.role(s, "quick")[1] == "qwen3:8b"
+    assert s.roles_set is True
+    saved = json.loads((app.data_dir() / "config.json").read_text())
+    assert saved["roles_set"] is True and saved["thorough_model"] == "qwen3.8:27b-q8_0"
+    assert saved["gpus"] == ["GPU-aaa", "GPU-bbb"]
+    assert len(core.notices) == 1
+    found["gpus"] = _fake_gpus("aaa", "bbb", "ccc")
+    core.start_engine()
+    assert seen[-1] == "GPU-aaa,GPU-bbb,GPU-ccc" and len(core.notices) == 2
+    assert core.notices[-1].startswith("New GPU found: Card ccc.")
+
+
+def test_core_default_roles_cpu_only_and_no_nvidia(tmp_home, monkeypatch):
+    core = Core(model=ScriptedModel(), detect=lambda: [])
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: "http://x")
+    core.start_engine()
+    s = core.get_settings()
+    assert s.thorough_model == s.quick_model == "qwen3:8b" and s.roles_set and core.engine.gpu_visible is None
+
+
+def test_set_settings_restarts_on_gpu_change(tmp_home, monkeypatch):
+    core = Core(model=ScriptedModel())
+    calls = []
+    monkeypatch.setattr(core.engine, "running", lambda: True)
+    monkeypatch.setattr(core.engine, "stop", lambda: calls.append("stop"))
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: calls.append("start") or "http://x")
+    s = core.get_settings()
+    s.theme = "Dark"
+    core.set_settings(s)
+    assert calls == []
+    for field_, value in (("gpus", ["GPU-aaa"]), ("cpu_only", True), ("kv_cache", "q8_0")):
+        calls.clear()
+        setattr(s, field_, value)
+        core.set_settings(s)
+        assert calls == ["stop", "start"], field_

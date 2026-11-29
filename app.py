@@ -847,6 +847,76 @@ def has_amd_gpu() -> bool:
     return "amd" in low or "radeon" in low
 
 
+@dataclass(frozen=True)
+class GpuInfo:
+    uuid: str
+    name: str
+    vram_mb: int
+    pcie_gen: str
+    pcie_width: str
+    display: bool
+
+
+GPU_QUERY = ["nvidia-smi", "--query-gpu=uuid,name,memory.total,pcie.link.gen.max,pcie.link.width.current,display_active",
+             "--format=csv,noheader,nounits"]
+
+
+def detect_gpus(run: Callable = subprocess.run) -> list[GpuInfo]:
+    """NVIDIA GPUs in nvidia-smi order. Missing binary, failure or timeout means no GPUs."""
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        r = run(GPU_QUERY, capture_output=True, text=True, timeout=10, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    out: list[GpuInfo] = []
+    for line in (r.stdout or "").splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 6 or not parts[0]:
+            continue
+        try:
+            vram = int(float(parts[2]))
+        except ValueError:
+            vram = 0
+        def _val(v: str) -> str:
+            return "?" if v.startswith("[") or not v else v
+        out.append(GpuInfo(parts[0], parts[1], vram, _val(parts[3]), _val(parts[4]),
+                           parts[5].lower() == "enabled"))
+    return out
+
+
+@dataclass
+class GpuChoice:
+    visible: str | None  # CUDA_VISIBLE_DEVICES value; None = leave to the engine
+    settings: Settings
+    notices: list[str]
+
+
+def resolve_gpus(s: Settings, detected: list[GpuInfo]) -> GpuChoice:
+    """Which GPUs the engine may use. Pure: returns a new Settings, never edits `s` or shares its lists."""
+    out = replace(s, gpus=None if s.gpus is None else list(s.gpus), gpus_known=list(s.gpus_known))
+    notices: list[str] = []
+    if not detected:
+        return GpuChoice(None, out, notices)
+    if s.cpu_only or s.gpus == []:
+        return GpuChoice("-1", out, notices)
+    uuids = [g.uuid for g in detected]
+    if s.gpus is None:
+        out.gpus, out.gpus_known = list(uuids), list(uuids)
+        notices.append(f"Using all {len(detected)} GPUs: {', '.join(g.name for g in detected)}.")
+    elif not any(u in uuids for u in out.gpus):
+        out.gpus, out.gpus_known = list(uuids), list(uuids)
+        notices.append(f"Your saved GPUs aren't in this PC. Using all {len(detected)} GPUs.")
+    else:
+        for g in detected:
+            if g.uuid not in out.gpus_known:
+                out.gpus_known.append(g.uuid)
+                out.gpus.append(g.uuid)
+                notices.append(f"New GPU found: {g.name}. In use. Change in Settings → GPUs.")
+    return GpuChoice(",".join(u for u in uuids if u in out.gpus), out, notices)
+
+
 def _kernel32():
     """Private kernel32 handle with typed signatures (never touches the shared windll.kernel32)."""
     import ctypes
@@ -941,6 +1011,7 @@ class Engine:
         self._log = None
         self._job = None
         self.url: str | None = None
+        self.gpu_visible: str | None = None  # CUDA_VISIBLE_DEVICES value, set by Core before start
         self._lock = threading.RLock()  # start, stop and the install swap run one at a time
         self._abort = threading.Event()  # set by stop(): a start() still waiting for readiness gives up
 
@@ -1148,6 +1219,13 @@ class Engine:
             # Possibly the user's own Ollama folder: `serve` would prune blobs it thinks are unused
             # (e.g. one the user's Ollama is still pulling).
             e["OLLAMA_NOPRUNE"] = "1"
+        if self.gpu_visible is not None:
+            e["CUDA_VISIBLE_DEVICES"] = self.gpu_visible
+            if self.gpu_visible == "-1":
+                e["HIP_VISIBLE_DEVICES"] = "-1"
+        if self.settings.kv_cache == "q8_0":
+            e["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
+            e["OLLAMA_FLASH_ATTENTION"] = "1"
         return e
 
     @staticmethod
@@ -1508,11 +1586,15 @@ class ChatSession:
 class Core:
     """The only thing the UI talks to. Construction never starts the engine or touches the network."""
 
-    def __init__(self, home: Path | None = None, model: Model | None = None, engine: "Engine | None" = None):
+    def __init__(self, home: Path | None = None, model: Model | None = None, engine: "Engine | None" = None,
+                 detect: Callable[[], list[GpuInfo]] = detect_gpus):
         self.home = Path(home) if home is not None else data_dir()
         self.settings = load_settings()
         self.library = Library(self.home, Embedder())  # Embedder loads its model on first use
         self.engine = engine or Engine(self.home, self.settings)
+        self._detect = detect  # test seam; only called from start_engine
+        self._gpus: list[GpuInfo] = []
+        self.notices: list[str] = []
         self._injected = model  # test seam: kept across set_settings()
         self._model: Model | None = None
         self._model_key: tuple | None = None
@@ -1533,8 +1615,8 @@ class Core:
             self.settings = s
             self.engine.settings = s
             self._model = None
-            if (s.engine_port, s.engine_models_dir) != (old.engine_port, old.engine_models_dir) \
-                    and self.engine.running():
+            keys = ("engine_port", "engine_models_dir", "gpus", "cpu_only", "kv_cache")
+            if any(getattr(s, k) != getattr(old, k) for k in keys) and self.engine.running():
                 self.engine.stop()
                 self.engine.start()
 
@@ -1607,8 +1689,33 @@ class Core:
             self._model = None
         return latest
 
+    def gpus(self) -> list[GpuInfo]:
+        """The GPUs found by the last detection (empty before the engine first starts)."""
+        return list(self._gpus)
+
+    def _apply_gpus(self) -> None:
+        """Detect GPUs, resolve which the engine may use, apply first-run role defaults, tell the engine."""
+        detected = self._detect()
+        with self._lock:
+            self._gpus = detected
+            choice = resolve_gpus(self.settings, detected)
+            s = choice.settings
+            if not s.roles_set:
+                vis = set((choice.visible or "").split(","))
+                gb = sum(g.vram_mb for g in detected if g.uuid in vis) / 1024
+                s.thorough_model, s.quick_model = default_roles(gb)
+                s.roles_set = True
+            if s != self.settings:
+                save_settings(s)
+                self.settings = s
+                self.engine.settings = s
+                self._model = None
+            self.engine.gpu_visible = choice.visible
+            self.notices.extend(choice.notices)
+
     def start_engine(self) -> str:
         with self._engine_op("starting"):
+            self._apply_gpus()
             url = self.engine.start()
         with self._lock:
             self._model = None

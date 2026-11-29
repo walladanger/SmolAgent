@@ -316,3 +316,99 @@ def test_install_reports_verify_and_unpack_phases(tmp_home, release_server):
     phases = []
     Engine(data_dir(), Settings(), base_url=release_server.url).install("v9.9.9", phase=phases.append)
     assert phases == ["Verifying the engine…", "Unpacking the engine…"]
+
+
+# ---- GPU detection and selection ----
+from types import SimpleNamespace  # noqa: E402
+
+from app import GpuInfo, detect_gpus, resolve_gpus  # noqa: E402
+
+_CSV = ("GPU-aaa, NVIDIA GeForce RTX 3090, 24576, 4, 8, Disabled\n"
+        "GPU-ccc, NVIDIA GeForce RTX 4070, 12282, 4, 1, Enabled\n")
+
+
+def test_detect_gpus_parses_csv():
+    seen = []
+
+    def run(argv, **kw):
+        seen.append((argv, kw))
+        return SimpleNamespace(returncode=0, stdout=_CSV)
+    g = detect_gpus(run)
+    assert g[0] == GpuInfo("GPU-aaa", "NVIDIA GeForce RTX 3090", 24576, "4", "8", False)
+    assert g[1].display is True and g[1].uuid == "GPU-ccc" and g[1].vram_mb == 12282
+    assert seen[0][0] == ["nvidia-smi", "--query-gpu=uuid,name,memory.total,pcie.link.gen.max,"
+                          "pcie.link.width.current,display_active", "--format=csv,noheader,nounits"]
+    assert seen[0][1]["timeout"] == 10
+
+
+def test_detect_gpus_missing_binary():
+    def missing(argv, **kw):
+        raise FileNotFoundError("nvidia-smi")
+    assert detect_gpus(missing) == []
+    assert detect_gpus(lambda argv, **kw: SimpleNamespace(returncode=9, stdout=_CSV)) == []
+    na = SimpleNamespace(returncode=0, stdout="GPU-x, Foo, 8192, [N/A], [N/A], [N/A]\n")
+    g = detect_gpus(lambda argv, **kw: na)
+    assert g == [GpuInfo("GPU-x", "Foo", 8192, "?", "?", False)]
+
+
+def _gpus(*names):
+    return [GpuInfo(f"GPU-{n}", f"Card {n}", 24576, "4", "8", False) for n in names]
+
+
+def test_resolve_first_run():
+    s = Settings()
+    c = resolve_gpus(s, _gpus("aaa", "bbb", "ccc"))
+    assert c.visible == "GPU-aaa,GPU-bbb,GPU-ccc"
+    assert c.settings.gpus == c.settings.gpus_known == ["GPU-aaa", "GPU-bbb", "GPU-ccc"]
+    assert len(c.notices) == 1 and c.notices[0].startswith("Using all 3 GPUs:")
+    assert s.gpus is None and s.gpus_known == []  # input untouched
+
+
+def test_resolve_user_choice_sticks():
+    s = Settings(gpus=["GPU-aaa", "GPU-bbb"], gpus_known=["GPU-aaa", "GPU-bbb", "GPU-ccc"])
+    c = resolve_gpus(s, _gpus("aaa", "bbb", "ccc"))
+    assert c.visible == "GPU-aaa,GPU-bbb" and c.notices == []
+
+
+def test_resolve_new_gpu():
+    s = Settings(gpus=["GPU-aaa"], gpus_known=["GPU-aaa", "GPU-bbb"])
+    c = resolve_gpus(s, _gpus("aaa", "bbb", "ddd"))
+    assert c.visible == "GPU-aaa,GPU-ddd"
+    assert c.settings.gpus == ["GPU-aaa", "GPU-ddd"] and c.settings.gpus_known == ["GPU-aaa", "GPU-bbb", "GPU-ddd"]
+    assert c.notices == ["New GPU found: Card ddd. In use. Change in Settings → GPUs."]
+    assert s.gpus == ["GPU-aaa"] and s.gpus_known == ["GPU-aaa", "GPU-bbb"]  # no shared lists mutated
+
+
+def test_resolve_saved_gpus_gone():
+    c = resolve_gpus(Settings(gpus=["GPU-old"], gpus_known=["GPU-old"]), _gpus("aaa", "bbb"))
+    assert c.visible == "GPU-aaa,GPU-bbb" and c.settings.gpus == ["GPU-aaa", "GPU-bbb"]
+    assert len(c.notices) == 1 and c.notices[0].startswith("Your saved GPUs aren't in this PC.")
+
+
+def test_resolve_cpu_only():
+    assert resolve_gpus(Settings(cpu_only=True), _gpus("aaa")).visible == "-1"
+    c = resolve_gpus(Settings(gpus=[], gpus_known=["GPU-aaa"]), _gpus("aaa"))
+    assert c.visible == "-1" and c.notices == []
+
+
+def test_resolve_no_nvidia():
+    s = Settings()
+    c = resolve_gpus(s, [])
+    assert c.visible is None and c.settings == s and c.notices == []
+
+
+def test_env_gpu_and_kv(tmp_home, monkeypatch):
+    for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION"):
+        monkeypatch.delenv(k, raising=False)
+    eng = Engine(data_dir(), Settings())
+    e = eng.env(11435)
+    assert not {"CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION"} & e.keys()
+    eng.gpu_visible = "GPU-aaa"
+    e = eng.env(11435)
+    assert e["CUDA_VISIBLE_DEVICES"] == "GPU-aaa" and "HIP_VISIBLE_DEVICES" not in e
+    eng.gpu_visible = "-1"
+    e = eng.env(11435)
+    assert e["CUDA_VISIBLE_DEVICES"] == e["HIP_VISIBLE_DEVICES"] == "-1"
+    eng.settings = Settings(kv_cache="q8_0")
+    e = eng.env(11435)
+    assert e["OLLAMA_KV_CACHE_TYPE"] == "q8_0" and e["OLLAMA_FLASH_ATTENTION"] == "1"
