@@ -99,7 +99,7 @@ CHAT
 ### 7.2 Ingestion
 
 - **Text:** PyMuPDF extracts the text layer per page.
-- **OCR:** if a page contains embedded images or has under ~50 chars of text, it's rendered at ~200 DPI and OCR'd with RapidOCR. OCR lines already present in the text layer are dropped. What's left is stored as the page's diagram text. Scanned PDFs are covered automatically.
+- **OCR:** if embedded images cover at least 10% of the page area, or the page has under ~50 chars of text, it's rendered at ~200 DPI and OCR'd with RapidOCR (rev. 2026-11-29: was "any embedded image"; header logos made first-run indexing take hours). OCR lines already present in the text layer are dropped. What's left is stored as the page's diagram text. Scanned PDFs are covered automatically.
 - **Chunks:** ~1,000 chars with ~150 overlap, never crossing a page boundary. Each chunk stores `file, page, chunk_idx, kind (text|diagram)`.
 - **Index store:**
   - SQLite holds `files(file, path, sha256, mtime, pages, indexed_at)`, `pages(...)` and `chunks(..., emb BLOB)`.
@@ -113,7 +113,7 @@ CHAT
 
 - **Hybrid search:** BM25 top 30 + embedding top 30, merged by reciprocal rank fusion (constant 60), deduplicated per page, top `k` (default 8) returned.
 - **Query embedding** uses fastembed `query_embed`.
-- **Hit format:** `[n] File.pdf — p.N (text|diagram) — <~400-char snippet>`.
+- **Hit format:** `[n] (File.pdf, p.N) [text|diagram] <~400-char snippet>`, the same form the agent is told to cite (rev. 2026-11-29). The citation parser also accepts `p N`, `page N`, `pp. N-M`, `—` separators and several pages per citation.
 
 ### 7.4 Agent
 

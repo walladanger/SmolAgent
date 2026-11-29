@@ -28,7 +28,7 @@ The UI only calls the Core API. Builds are PyInstaller onedir + Inno Setup on `w
 - Windows 11 x64 target. Per-user install to `%LOCALAPPDATA%\Programs\SmolAgent`, no admin.
 - Data dir `%LOCALAPPDATA%\SmolAgent\` (override with env `SMOLAGENT_HOME`; non-Windows fallback `~/.smolagent`).
 - Embedding model `BAAI/bge-small-en-v1.5` (384-d), bundled at build time.
-- Chunks ~1,000 chars, 150 overlap, never cross a page. OCR when a page has images or <50 text chars, render 200 DPI.
+- Chunks ~1,000 chars, 150 overlap, never cross a page. OCR when images cover ≥10% of the page or text <50 chars (rev. 2026-11-29), render 200 DPI.
 - Retrieval: BM25 top 30 + dense top 30 → RRF (constant 60) → top `k` (default 8). Snippet ≤400 chars.
 - Agent: `ToolCallingAgent`, `max_steps=6`, tools `search_manuals`, `read_page`, `list_manuals`. Citations `(File.pdf, p.N)`. Max **6** thumbnails, diagram pages first.
 - **Engine:**
