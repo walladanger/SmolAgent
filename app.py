@@ -592,8 +592,24 @@ def has_amd_gpu() -> bool:
     return "amd" in low or "radeon" in low
 
 
-def _kill_on_close_job():
-    """Windows Job Object that kills its processes when our handle closes. None elsewhere/on error."""
+def _kernel32():
+    """Private kernel32 handle with typed signatures (never touches the shared windll.kernel32)."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+def _kill_on_close_job(log: Callable[[str], None] = lambda m: None):
+    """Windows Job Object that kills its processes when our handle closes. None elsewhere/on failure (logged)."""
     if sys.platform != "win32":
         return None
     try:
@@ -617,31 +633,44 @@ def _kill_on_close_job():
                         ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
                         ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
-        k32 = ctypes.windll.kernel32
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32 = _kernel32()
         job = k32.CreateJobObjectW(None, None)
         if not job:
+            log(f"job object: CreateJobObjectW failed (error {ctypes.get_last_error()})")
             return None
         info = EXT()
         info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         # 9 = JobObjectExtendedLimitInformation
-        if not k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info)):
-            k32.CloseHandle(wintypes.HANDLE(job))
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            log(f"job object: SetInformationJobObject failed (error {ctypes.get_last_error()})")
+            k32.CloseHandle(job)
             return None
         return job
-    except Exception:
+    except Exception as e:
+        log(f"job object: setup raised {e!r}")
         return None
 
 
-def _assign_to_job(job, proc: "subprocess.Popen") -> None:
+def _assign_to_job(job, proc: "subprocess.Popen", log: Callable[[str], None] = lambda m: None) -> bool:
     if job is None or sys.platform != "win32":
-        return
+        return False
     try:
         import ctypes
-        from ctypes import wintypes
-        ctypes.windll.kernel32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(proc._handle))
-    except Exception:
-        pass
+        if not _kernel32().AssignProcessToJobObject(job, int(proc._handle)):
+            log(f"job object: AssignProcessToJobObject failed (error {ctypes.get_last_error()})")
+            return False
+        return True
+    except Exception as e:
+        log(f"job object: assign raised {e!r}")
+        return False
+
+
+def _close_job(job) -> None:
+    if job is not None and sys.platform == "win32":
+        try:
+            _kernel32().CloseHandle(job)
+        except Exception:
+            pass
 
 
 class Engine:
@@ -824,6 +853,7 @@ class Engine:
     def start(self, timeout: float = 60) -> str:
         if self.running() and self.url:
             return self.url
+        self.stop()  # release handles left by a previous (possibly crashed) run
         port = self.pick_port()
         models = self.models_dir()
         models.mkdir(parents=True, exist_ok=True)
@@ -837,8 +867,8 @@ class Engine:
         except OSError as e:
             self._close_log()
             raise EngineError(f"Could not start the engine: {e}") from e
-        self._job = _kill_on_close_job()
-        _assign_to_job(self._job, self._proc)
+        self._job = _kill_on_close_job(self._log_line)
+        _assign_to_job(self._job, self._proc, self._log_line)
         base = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + timeout
         while True:
@@ -857,6 +887,14 @@ class Engine:
                 raise EngineError(f"Engine did not become ready in {timeout:g}s.\n{self._log_tail()}")
             time.sleep(0.2)
 
+    def _log_line(self, msg: str) -> None:
+        if self._log:
+            try:
+                self._log.write(f"[smolagent] {msg}\n".encode())
+                self._log.flush()
+            except (OSError, ValueError):
+                pass
+
     def _close_log(self) -> None:
         if self._log:
             self._log.close()
@@ -874,11 +912,5 @@ class Engine:
         self._proc = None
         self.url = None
         self._close_log()
-        if self._job is not None and sys.platform == "win32":
-            try:
-                import ctypes
-                from ctypes import wintypes
-                ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(self._job))
-            except Exception:
-                pass
+        _close_job(self._job)
         self._job = None

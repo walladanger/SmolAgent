@@ -117,3 +117,47 @@ def test_latest_version_from_redirect(tmp_home, monkeypatch):
         def raise_for_status(self): pass
     monkeypatch.setattr(requests, "head", lambda *a, **k: R())
     assert Engine(data_dir(), Settings()).latest_version() == "v1.2.3"
+
+
+def _fake_cmd(monkeypatch, eng):
+    monkeypatch.setattr(eng, "command", lambda: [sys.executable, str(FAKE_OLLAMA), "{port}"])
+
+
+def test_restart_after_crash_releases_handles(tmp_home, monkeypatch):
+    eng = Engine(data_dir(), Settings())
+    _fake_cmd(monkeypatch, eng)
+    try:
+        eng.start(timeout=15)
+        first_log = eng._log
+        eng._proc.kill()
+        eng._proc.wait()
+        assert not eng.running()
+        url = eng.start(timeout=15)
+        assert first_log.closed and requests.get(url + "/api/version").ok
+    finally:
+        eng.stop()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Job Objects are Windows-only")
+def test_job_object_kills_engine_on_close(tmp_home, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+    eng = Engine(data_dir(), Settings())
+    _fake_cmd(monkeypatch, eng)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    k32.IsProcessInJob.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    try:
+        eng.start(timeout=30)
+        assert eng._job
+        proc, job = eng._proc, eng._job
+        res = wintypes.BOOL(0)
+        assert k32.IsProcessInJob(int(proc._handle), job, ctypes.byref(res))
+        assert res.value
+        assert k32.CloseHandle(job)
+        eng._job = None
+        proc.wait(timeout=10)
+    finally:
+        eng.stop()
