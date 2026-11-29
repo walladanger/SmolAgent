@@ -1377,3 +1377,704 @@ class Core:
             except Exception:
                 continue  # a page that won't render shouldn't lose the answer
         return out
+
+
+# ===== UI =====
+import queue  # noqa: E402
+
+import gradio as gr  # noqa: E402
+
+THEMES = {
+    "Soft": gr.themes.Soft,
+    "Default": gr.themes.Default,
+    "Ocean": gr.themes.Ocean,
+    "Monochrome": gr.themes.Monochrome,
+}
+PROVIDER_LABELS = {"Built-in engine": "engine", "External Ollama": "ollama", "Cloud": "cloud"}
+GPU_NOTE = "Both engines share your GPU. Large models in both at once can slow each other down."
+STATUS_FAST, STATUS_SLOW = 3, 30  # seconds between status checks: while not ok / once ready
+
+
+def _theme(name: str) -> "gr.themes.ThemeClass":
+    return THEMES.get(name, THEMES["Soft"])()
+
+
+def _run_bg(work: Callable[[Callable[[str, int, int], None]], object]) -> Iterator[tuple[str, object]]:
+    """Run work(progress) on a thread. Yields ("progress", (name, done, total)) at most ~5x a second,
+    then ("done", result) or ("error", exception)."""
+    q: queue.Queue = queue.Queue()
+
+    def target() -> None:
+        try:
+            q.put(("done", work(lambda name, done, total: q.put(("progress", (name, done, total))))))
+        except Exception as e:
+            q.put(("error", e))
+
+    threading.Thread(target=target, daemon=True).start()
+    while True:
+        kind, payload = q.get()
+        while kind == "progress":  # keep only the newest progress item
+            try:
+                nxt = q.get_nowait()
+            except queue.Empty:
+                break
+            kind, payload = nxt
+        yield kind, payload
+        if kind != "progress":
+            return
+        time.sleep(0.2)
+
+
+# ---- chat ----
+@dataclass
+class ChatState:
+    """Per browser session: the agent session plus the messages shown in the Chatbot."""
+    session: ChatSession
+    messages: list = field(default_factory=list)
+
+
+def _steps_title(searched: int, read: int) -> str:
+    return (f"searched {searched} {'time' if searched == 1 else 'times'} · "
+            f"read {read} {'page' if read == 1 else 'pages'}")
+
+
+def chat_send(core: Core, question: str, chat: ChatState | None) -> Iterator[tuple[list, str, ChatState]]:
+    """Stream one question: steps in a collapsible message, then the answer, then the page gallery."""
+    if chat is None:
+        chat = ChatState(core.new_session())
+    q = (question or "").strip()
+    if not q:
+        yield list(chat.messages), question or "", chat
+        return
+    msgs = chat.messages
+    msgs.append({"role": "user", "content": q})
+    steps_msg: dict | None = None
+    lines: list[str] = []
+    searched = read = 0
+    yield list(msgs), "", chat
+    for ev in core.ask(q, chat.session):
+        if ev.kind == "step":
+            searched += ev.text.startswith("searched")
+            read += ev.text.startswith("read ")
+            lines.append(f"- {ev.text}")
+            if steps_msg is None:
+                steps_msg = {"role": "assistant", "content": "", "metadata": {"title": "", "status": "pending"}}
+                msgs.append(steps_msg)
+            steps_msg["content"] = "\n".join(lines)
+            steps_msg["metadata"]["title"] = _steps_title(searched, read)
+        else:
+            if steps_msg is not None:
+                steps_msg["metadata"]["status"] = "done"
+            if ev.kind == "error":
+                msgs.append({"role": "assistant", "content": f"⚠️ {ev.text}"})
+            else:
+                msgs.append({"role": "assistant", "content": ev.text})
+                if ev.pages:
+                    shots = [(str(png), f"{f} p.{p}") for f, p, png in ev.pages]
+                    msgs.append({"role": "assistant", "content": gr.Gallery(shots, columns=6, height="auto")})
+        yield list(msgs), "", chat
+
+
+def chat_new(core: Core) -> tuple[list, str, ChatState]:
+    return [], "", ChatState(core.new_session())
+
+
+# ---- status ----
+class PullManager:
+    """One background model pull at a time, cancellable; the UI polls its fields from a gr.Timer."""
+
+    def __init__(self, core: Core):
+        self.core = core
+        self.cancel = threading.Event()
+        self.name = ""
+        self.done = self.total = 0
+        self.status = ""
+        self.message = ""
+        self._thread: threading.Thread | None = None
+        self._finished_unseen = False
+
+    def active(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def percent(self) -> int:
+        return min(100, int(self.done * 100 / self.total)) if self.total else 0
+
+    def take_finished(self) -> bool:
+        """True once after a pull ends, so the UI refreshes the installed table exactly then."""
+        was, self._finished_unseen = self._finished_unseen, False
+        return was
+
+    def start(self, name: str) -> str:
+        """Begin pulling `name`. Returns an error text, or "" when the pull is running."""
+        name = (name or "").strip()
+        if self.active():
+            return f"Already pulling {self.name}."
+        if not name:
+            return "Type or pick a model name first."
+        try:
+            models = self.core.models()
+        except EngineError as e:
+            self.message = str(e)
+            return self.message
+        self.cancel = threading.Event()
+        self.name, self.done, self.total, self.status, self.message = name, 0, 0, "starting…", ""
+        self._thread = threading.Thread(target=self._run, args=(models, name, self.cancel), daemon=True)
+        self._thread.start()
+        return ""
+
+    def _run(self, models: "Models", name: str, cancel: threading.Event) -> None:
+        try:
+            cancelled = False
+            for p in models.pull(name, cancel):
+                self.status, self.done, self.total = p.status, p.completed, p.total
+                cancelled = p.status == "cancelled"
+            if cancelled:
+                self.message = f"Cancelled pulling {name}."
+            else:
+                self.message = f"Pulled {name}."
+                try:
+                    if "tools" not in models.capabilities(name):
+                        self.message += f" {NO_TOOLS_WARNING}"
+                except requests.RequestException:
+                    pass  # capabilities unknown: don't alarm the user
+        except (ModelError, EngineError) as e:
+            self.message = f"Pull failed: {_one_line(e)}"
+        except Exception as e:
+            self.message = f"Pull failed: {_one_line(e)}"
+        finally:
+            self._finished_unseen = True
+
+    def progress_html(self) -> str:
+        if not self.name:
+            return ""
+        pct = self.percent() if self.active() else (100 if self.total and self.done >= self.total else self.percent())
+        return (f"<div><b>{self.name}</b> · {self.status} · {pct}%"
+                f"<progress value='{pct}' max='100' style='width:100%'></progress></div>")
+
+
+def status_view(core: Core, pulls: PullManager) -> tuple[str, bool, float]:
+    """(status line, show the Pull recommended button, seconds until the next check)."""
+    st = core.status()
+    text = st.text
+    if pulls.active():
+        text += f" · pulling {pulls.name} {pulls.percent()}%"
+    elif pulls.message and not st.ok:
+        text += f"\n\n{pulls.message}"
+    show = st.text == NO_MODEL_TEXT and not pulls.active()
+    return text, show, STATUS_SLOW if st.ok and not pulls.active() else STATUS_FAST
+
+
+# ---- library ----
+def _stats_text(core: Core) -> str:
+    s = core.library_stats()
+    if not s["files"]:
+        return "No manuals indexed yet."
+    last = f" · last indexed {s['last_indexed'][:16].replace('T', ' ')} UTC" if s["last_indexed"] else ""
+    n = s["files"]
+    return f"{n} manual{'' if n == 1 else 's'} · {s['pages']} pages · {s['chunks']} chunks · {s['ocr_pages']} OCR pages{last}"
+
+
+def _report_text(r: IndexReport) -> str:
+    out = [f"Added {len(r.added)}, updated {len(r.updated)}, removed {len(r.removed)}, skipped {len(r.skipped)}."]
+    out += [f"+ {f}" for f in r.added] + [f"~ {f}" for f in r.updated] + [f"- {f}" for f in r.removed]
+    out += [f"skipped {f}: {why}" for f, why in r.skipped]
+    if r.no_text_pages:
+        out.append(f"{len(r.no_text_pages)} pages had no readable text (blank or unreadable scans).")
+    return "\n".join(out)
+
+
+def index_run(core: Core, folder: str) -> Iterator[tuple[str, str, str]]:
+    """Stream (progress line, stats, log) while the folder is indexed."""
+    folder = (folder or "").strip()
+    if not folder or not Path(folder).is_dir():
+        yield "Pick an existing folder first.", _stats_text(core), ""
+        return
+    s = core.get_settings()
+    if s.pdf_folder != folder:
+        s.pdf_folder = folder
+        core.set_settings(s)
+    yield "Indexing…", _stats_text(core), ""
+    for kind, payload in _run_bg(lambda progress: core.index_folder(folder, progress)):
+        if kind == "progress":
+            name, done, total = payload
+            yield f"Indexing {name} ({done}/{total})", _stats_text(core), ""
+        elif kind == "error":
+            yield f"Indexing failed: {_one_line(payload)}", _stats_text(core), ""
+        else:
+            yield "Done.", _stats_text(core), _report_text(payload)
+
+
+# ---- models ----
+def installed_rows(core: Core) -> list[list[str]]:
+    marks = {True: "✓", False: "✗", None: "?"}
+    return [[m.name, f"{m.size_bytes / 1e9:.2f}", marks[m.tools]] for m in core.models().installed()]
+
+
+def installed_view(core: Core) -> tuple[list[list[str]], str]:
+    try:
+        return installed_rows(core), ""
+    except (EngineError, requests.RequestException) as e:
+        return [], _one_line(e)
+
+
+def search_models(core: Core, query: str) -> tuple[list[list[str]], str]:
+    """(result rows, note). An empty result shows SEARCH_FALLBACK."""
+    if not (query or "").strip():
+        return [], ""
+    # Search needs no engine: the library page is public, so any Models instance will do.
+    found = Models("http://127.0.0.1:0").search_library(query.strip())
+    if not found:
+        return [], SEARCH_FALLBACK
+    return [[m.name, ", ".join(m.sizes), m.description] for m in found], ""
+
+
+def use_model(core: Core, name: str) -> str:
+    if not name:
+        return "Click a row in the table first."
+    s = core.get_settings()
+    if s.provider == "cloud":
+        return "Models are managed by your cloud provider."
+    if s.provider == "ollama":
+        s.ollama_model = name
+    else:
+        s.engine_model = name
+    core.set_settings(s)
+    return f"Using {name}."
+
+
+def delete_model(core: Core, name: str) -> str:
+    if not name:
+        return "Click a row in the table first."
+    try:
+        core.models().delete(name)
+    except (EngineError, requests.RequestException) as e:
+        return f"Couldn't delete {name}: {_one_line(e)}"
+    return f"Deleted {name}."
+
+
+# ---- settings / engine ----
+def save_ui_settings(core: Core, provider: str, port, models_dir: str, ollama_url: str, ollama_model: str,
+                     cloud_model: str, api_key: str, theme: str) -> tuple[str, str]:
+    """Save form values. Returns (message, new value for the key box: always empty)."""
+    s = core.get_settings()
+    s.provider = PROVIDER_LABELS.get(provider, s.provider)
+    s.engine_port = int(port or s.engine_port)
+    s.engine_models_dir = (models_dir or "").strip()
+    s.ollama_url = (ollama_url or "").strip() or s.ollama_url
+    s.ollama_model = (ollama_model or "").strip() or s.ollama_model
+    s.cloud_model = (cloud_model or "").strip()
+    s.theme = theme if theme in THEMES else s.theme
+    notes = []
+    key = (api_key or "").strip()
+    if key:
+        try:
+            keyring.set_password("SmolAgent", "cloud_api_key", key)
+            notes.append("API key stored in the system keyring.")
+        except Exception as e:
+            notes.append(f"Couldn't store the API key: {_one_line(e)}")
+    try:
+        core.set_settings(s)
+    except EngineError as e:
+        return f"Saved, but the engine didn't restart: {e}", ""
+    return " ".join(["Saved."] + notes), ""
+
+
+def engine_info(core: Core) -> str:
+    ver = core.engine.installed_version()
+    running = core.engine.running()
+    return (f"Installed: {ver or 'not installed'} (tested: {ENGINE_PINNED}) · "
+            f"{'running at ' + str(core.engine.url) if running else 'stopped'}")
+
+
+def engine_action(core: Core, action: str) -> Iterator[str]:
+    """Stream a status line for install / start / update."""
+    def work(progress):
+        if action == "install":
+            core.install_engine(progress)
+            return "Engine installed."
+        if action == "update":
+            return f"Engine is at {core.update_engine(progress)}."
+        core.start_engine()
+        return "Engine started."
+
+    yield "Working…"
+    for kind, payload in _run_bg(work):
+        if kind == "progress":
+            name, done, total = payload
+            yield f"Downloading {name}… {int(done * 100 / total) if total else 0}%"
+        elif kind == "error":
+            yield f"{_one_line(payload)}"
+        else:
+            yield str(payload)
+
+
+def build_ui(core: Core) -> gr.Blocks:
+    s0 = core.get_settings()
+    pulls = PullManager(core)
+    provider_label = next(k for k, v in PROVIDER_LABELS.items() if v == s0.provider)
+
+    with gr.Blocks(title="SmolAgent", analytics_enabled=False) as demo:
+        chat_state = gr.State(None)
+
+        with gr.Tab("Chat"):
+            with gr.Row():
+                status_md = gr.Markdown(core.status().text)
+                pull_rec = gr.Button("Pull recommended model", visible=False, scale=0, min_width=240)
+            chatbot = gr.Chatbot(height=520)
+            with gr.Row():
+                box = gr.Textbox(placeholder="Ask about a fault or a job…", show_label=False, container=False, scale=8)
+                send = gr.Button("Send", variant="primary", scale=1, min_width=80)
+                new_chat = gr.Button("New chat", scale=1, min_width=100)
+
+        with gr.Tab("Library"):
+            folder = gr.Textbox(label="PDF folder", value=s0.pdf_folder, placeholder=r"C:\Manuals")
+            index_btn = gr.Button("Index now", variant="primary")
+            index_status = gr.Markdown("")
+            stats_md = gr.Markdown(_stats_text(core))
+            index_log = gr.Textbox(label="Log", lines=8, interactive=False)
+
+        with gr.Tab("Settings"):
+            provider = gr.Radio(list(PROVIDER_LABELS), value=provider_label, label="Provider")
+            with gr.Accordion("Engine", open=True):
+                eng_info = gr.Markdown(engine_info(core))
+                with gr.Row():
+                    port = gr.Number(label="Port", value=s0.engine_port, precision=0)
+                    models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
+                                            placeholder=str(data_dir() / "models"))
+                with gr.Row():
+                    install_btn = gr.Button("Install engine")
+                    start_btn = gr.Button("Start engine")
+                    update_btn = gr.Button("Update engine")
+                eng_status = gr.Markdown("")
+            with gr.Accordion("Models", open=True):
+                gr.Markdown(GPU_NOTE)
+                gr.Markdown("**Installed**")
+                inst_df = gr.Dataframe(headers=["Name", "Size (GB)", "Tools"], value=[], interactive=False,
+                                       show_label=False)
+                inst_pick = gr.Textbox(label="Selected installed model", interactive=False)
+                with gr.Row():
+                    use_btn = gr.Button("Use")
+                    del_btn = gr.Button("Delete", variant="stop")
+                gr.Markdown("**Find a model** (tool-capable models from ollama.com)")
+                with gr.Row():
+                    search_box = gr.Textbox(label="Search", placeholder="qwen", scale=4)
+                    search_btn = gr.Button("Search", scale=1)
+                search_df = gr.Dataframe(headers=["Name", "Sizes", "Description"], value=[], interactive=False,
+                                         show_label=False)
+                with gr.Row():
+                    size_dd = gr.Dropdown(label="Size", choices=[], allow_custom_value=True)
+                    pull_pick_btn = gr.Button("Pull")
+                search_pick = gr.Textbox(label="Selected search result", interactive=False)
+                with gr.Row():
+                    name_box = gr.Textbox(label="Pull by name", placeholder="qwen3:8b", scale=4)
+                    pull_name_btn = gr.Button("Pull", scale=1)
+                pull_html = gr.HTML("")
+                cancel_btn = gr.Button("Cancel")
+                models_msg = gr.Markdown("")
+            with gr.Accordion("External Ollama", open=False):
+                ollama_url = gr.Textbox(label="URL", value=s0.ollama_url)
+                ollama_model = gr.Textbox(label="Model", value=s0.ollama_model)
+            with gr.Accordion("Cloud", open=False):
+                cloud_model = gr.Textbox(label="Model id", value=s0.cloud_model)
+                api_key = gr.Textbox(label="API key", type="password", value="",
+                                     info="Stored in the system keyring. Never saved to the config file.")
+            theme = gr.Dropdown(list(THEMES), value=s0.theme if s0.theme in THEMES else "Soft",
+                                label="Theme (applies on restart)")
+            with gr.Row():
+                save_btn = gr.Button("Save", variant="primary")
+                test_btn = gr.Button("Test connection")
+            settings_msg = gr.Markdown("")
+
+        status_timer = gr.Timer(STATUS_FAST)
+        pull_timer = gr.Timer(1, active=False)
+
+        # -- chat
+        def send_handler(q, c):
+            yield from chat_send(core, q, c)  # a real generator function: Gradio streams only those
+
+        send_io = dict(fn=send_handler, inputs=[box, chat_state], outputs=[chatbot, box, chat_state])
+        box.submit(**send_io)
+        send.click(**send_io)
+        new_chat.click(lambda: chat_new(core), outputs=[chatbot, box, chat_state])
+
+        # -- status
+        def tick():
+            text, show, every = status_view(core, pulls)
+            return text, gr.Button(visible=show), gr.Timer(every, active=True)
+
+        status_timer.tick(tick, outputs=[status_md, pull_rec, status_timer])
+
+        def pull_tick():
+            rows, note = installed_view(core) if pulls.take_finished() else (gr.skip(), "")
+            msg = pulls.message if not pulls.active() else ""
+            return pulls.progress_html(), msg or note or gr.skip(), rows, gr.Timer(1, active=pulls.active())
+
+        pull_timer.tick(pull_tick, outputs=[pull_html, models_msg, inst_df, pull_timer])
+
+        def start_pull(name):
+            err = pulls.start(name)
+            return err, gr.Timer(1, active=not err)
+
+        pull_rec.click(lambda: start_pull(DEFAULT_ENGINE_MODEL), outputs=[models_msg, pull_timer])
+        pull_name_btn.click(start_pull, inputs=[name_box], outputs=[models_msg, pull_timer])
+        pull_pick_btn.click(lambda n, sz: start_pull(f"{n}:{sz}" if sz else n),
+                            inputs=[search_pick, size_dd], outputs=[models_msg, pull_timer])
+        cancel_btn.click(lambda: pulls.cancel.set())
+
+        # -- library
+        def index_handler(f):
+            yield from index_run(core, f)
+
+        index_btn.click(index_handler, inputs=[folder], outputs=[index_status, stats_md, index_log])
+
+        # -- models
+        def refresh_installed():
+            rows, note = installed_view(core)
+            return rows, note
+
+        def pick_installed(evt: gr.SelectData):
+            return evt.row_value[0]
+
+        inst_df.select(pick_installed, outputs=[inst_pick])
+        use_btn.click(lambda n: use_model(core, n), inputs=[inst_pick], outputs=[models_msg])
+
+        def do_delete(n):
+            msg = delete_model(core, n)
+            return (msg, *installed_view(core)[:1])
+
+        del_btn.click(do_delete, inputs=[inst_pick], outputs=[models_msg, inst_df])
+
+        def do_search(q):
+            rows, note = search_models(core, q)
+            return rows, note
+
+        search_btn.click(do_search, inputs=[search_box], outputs=[search_df, models_msg])
+        search_box.submit(do_search, inputs=[search_box], outputs=[search_df, models_msg])
+
+        def pick_result(evt: gr.SelectData):
+            sizes = [x.strip() for x in str(evt.row_value[1]).split(",") if x.strip()]
+            return evt.row_value[0], gr.Dropdown(choices=sizes, value=sizes[0] if sizes else None)
+
+        search_df.select(pick_result, outputs=[search_pick, size_dd])
+
+        # -- engine
+        def engine_handler(action: str):
+            def run():
+                yield from engine_action(core, action)
+            return run
+
+        for btn, action in ((install_btn, "install"), (start_btn, "start"), (update_btn, "update")):
+            btn.click(engine_handler(action), outputs=[eng_status]).then(
+                lambda: engine_info(core), outputs=[eng_info])
+
+        # -- settings
+        form = [provider, port, models_dir, ollama_url, ollama_model, cloud_model, api_key, theme]
+        save_btn.click(lambda *v: save_ui_settings(core, *v), inputs=form, outputs=[settings_msg, api_key])
+
+        def test_connection(*v):
+            msg, key = save_ui_settings(core, *v)
+            return f"{msg} {core.status().text}", key
+
+        test_btn.click(test_connection, inputs=form, outputs=[settings_msg, api_key])
+
+        def on_load():
+            rows, note = installed_view(core)
+            text, show, every = status_view(core, pulls)
+            return text, gr.Button(visible=show), rows, note, _stats_text(core), engine_info(core)
+
+        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info])
+    return demo
+
+
+# ===== ENTRY =====
+import argparse  # noqa: E402
+import contextlib  # noqa: E402
+import tempfile  # noqa: E402
+import webbrowser  # noqa: E402
+
+# Tiny, tool-capable Ollama library model (about 0.5 GB) so the CI engine selftest downloads little.
+ENGINE_SELFTEST_MODEL = "qwen3:0.6b"
+ENGINE_SELFTEST_QUESTION = "How do I remove the brake caliper?"
+_std_log = None  # keeps the redirected log file open for the life of the process
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="SmolAgent", description="Agentic search over your car-repair PDFs.")
+    p.add_argument("--selftest", action="store_true", help="index the sample PDF and check two searches")
+    p.add_argument("--engine-selftest", action="store_true",
+                   help="install the engine, pull a tiny model, ask a question (needs network)")
+    p.add_argument("--model", default=ENGINE_SELFTEST_MODEL, help="model for --engine-selftest")
+    p.add_argument("--no-window", action="store_true", help="open in the default browser instead of a window")
+    return p.parse_args(argv)
+
+
+def _ensure_std_streams() -> None:
+    """A windowed exe has no stdout/stderr: send both to data_dir()/logs/app.log."""
+    global _std_log
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    logs = data_dir() / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    _std_log = open(logs / "app.log", "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _std_log
+    if sys.stderr is None:
+        sys.stderr = _std_log
+
+
+@contextlib.contextmanager
+def _temp_home() -> Iterator[Path]:
+    """A throwaway SMOLAGENT_HOME; the environment is restored afterwards."""
+    old = os.environ.get("SMOLAGENT_HOME")
+    with tempfile.TemporaryDirectory(prefix="smolagent-selftest-") as tmp:
+        os.environ["SMOLAGENT_HOME"] = tmp
+        try:
+            yield Path(tmp)
+        finally:
+            if old is None:
+                os.environ.pop("SMOLAGENT_HOME", None)
+            else:
+                os.environ["SMOLAGENT_HOME"] = old
+
+
+def _log_result(log_path: Path, line: str) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {line}\n")
+
+
+def _selftest_body() -> None:
+    with _temp_home() as tmp:
+        folder = tmp / "pdfs"
+        folder.mkdir()
+        make_sample_pdf(folder / "sample.pdf")
+        lib = Library(tmp / "home", Embedder())
+        lib.index_folder(folder)
+        got = lib.search("relay 167")
+        assert got and got[0].page == 2, f"'relay 167' should hit page 2, got {got[:1]}"
+        got = lib.search("remove brake caliper")
+        assert got and got[0].page == 1, f"'remove brake caliper' should hit page 1, got {got[:1]}"
+
+
+def _engine_selftest_body(model: str) -> None:
+    def step(msg: str) -> None:
+        print(f"[engine-selftest] {msg}", flush=True)
+
+    with _temp_home() as tmp:
+        folder = tmp / "pdfs"
+        folder.mkdir()
+        make_sample_pdf(folder / "sample.pdf")
+        core = Core(home=tmp / "home")
+        try:
+            step(f"installing engine {ENGINE_PINNED}")
+            core.install_engine()
+            step("starting engine")
+            core.start_engine()
+            step(f"pulling {model}")
+            last = ""
+            for p in core.models().pull(model):
+                if p.status != last:
+                    step(p.status)
+                    last = p.status
+            s = core.get_settings()
+            s.provider, s.engine_model = "engine", model
+            core.set_settings(s)
+            step("indexing the sample PDF")
+            core.index_folder(str(folder))
+            step(f"asking: {ENGINE_SELFTEST_QUESTION}")
+            events = list(core.ask(ENGINE_SELFTEST_QUESTION, core.new_session()))
+            answers = [e for e in events if e.kind == "answer"]
+            assert answers, f"no answer; events: {[(e.kind, e.text) for e in events]}"
+            text = answers[-1].text
+            step(f"answer: {text[:200]}")
+            assert "caliper" in text.lower(), "the answer doesn't mention the caliper"
+            assert find_citations(text, core.library.page_counts()), "the answer cites no manual page"
+        finally:
+            core.shutdown()
+        assert not core.engine.running(), "the engine process is still running after shutdown"
+        step("engine stopped")
+
+
+def _run_selftest(name: str, body: Callable[[], None]) -> int:
+    log = data_dir() / "logs" / "selftest.log"  # the real data dir, resolved before any temp home
+    try:
+        body()
+    except BaseException as e:  # a selftest reports every failure, including a crash
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        print(f"{name} FAILED: {reason}")
+        _log_result(log, f"{name} FAILED: {reason}")
+        return 1
+    print(f"{name} OK")
+    _log_result(log, f"{name} OK")
+    return 0
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _background_startup(core: Core) -> None:
+    """Thread A: install then start the engine. Thread B: first-run indexing. They run in parallel."""
+    s = core.get_settings()
+
+    def engine_job() -> None:
+        try:
+            if core.engine.installed_version() is None:
+                core.install_engine()
+            core.start_engine()
+        except Exception as e:
+            print(f"engine startup failed: {_one_line(e)}", file=sys.stderr)
+
+    def index_job() -> None:
+        try:
+            core.index_folder(s.pdf_folder)
+        except Exception as e:
+            print(f"indexing failed: {_one_line(e)}", file=sys.stderr)
+
+    if s.provider == "engine":
+        threading.Thread(target=engine_job, name="engine-startup", daemon=True).start()
+    if s.pdf_folder and Path(s.pdf_folder).is_dir() and not core.library.page_counts():
+        threading.Thread(target=index_job, name="first-index", daemon=True).start()
+
+
+def main(argv: list[str] | None = None) -> int:
+    _ensure_std_streams()
+    args = parse_args(argv)
+    if args.selftest:
+        return _run_selftest("selftest", _selftest_body)
+    if args.engine_selftest:
+        return _run_selftest("engine-selftest", lambda: _engine_selftest_body(args.model))
+
+    core = Core()
+    demo = build_ui(core)
+    port = _free_port()
+    _, url, _ = demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
+                            ssr_mode=False, theme=_theme(core.get_settings().theme),
+                            allowed_paths=[str(data_dir())], footer_links=[])
+    _background_startup(core)
+    try:
+        if args.no_window:
+            print(f"SmolAgent is running at {url} (Ctrl+C to quit)", flush=True)
+            webbrowser.open(url)
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
+        else:
+            import webview  # imported here only: tests and selftests never need a GUI toolkit
+
+            webview.create_window("SmolAgent", url, width=1200, height=850)
+            webview.start()
+    finally:
+        core.shutdown()
+        demo.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
