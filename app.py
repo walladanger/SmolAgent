@@ -2338,7 +2338,28 @@ def _selftest_body() -> None:
             lib.close()  # before the temp dir is deleted (Windows can't delete open files)
 
 
+def check_engine_selftest(events: list[Event], page_counts: dict[str, int]) -> tuple[list[str], list[str]]:
+    """Judge an --engine-selftest answer: (failures, warnings). Only mechanics fail (a tool really ran,
+    the run ended in an answer). Answer quality only warns: a tiny model on a CPU runner words it
+    unpredictably (ruling R13)."""
+    failures: list[str] = []
+    warnings: list[str] = []
+    if not any(e.kind == "step" for e in events):
+        failures.append("no tool was executed (no step events)")
+    last = events[-1] if events else None
+    if last is None or last.kind != "answer":
+        failures.append(f"the run didn't end in an answer: {last.text if last else 'no events'}")
+    else:
+        if "caliper" not in last.text.lower():
+            warnings.append("the answer doesn't mention the caliper")
+        if not find_citations(last.text, page_counts):
+            warnings.append("the answer cites no manual page")
+    return failures, warnings
+
+
 def _engine_selftest_body(model: str) -> None:
+    real_logs = data_dir() / "logs"  # the real data dir, resolved before the temp home replaces it
+
     def step(msg: str) -> None:
         print(f"[engine-selftest] {msg}", flush=True)
 
@@ -2358,6 +2379,8 @@ def _engine_selftest_body(model: str) -> None:
                 if p.status != last:
                     step(p.status)
                     last = p.status
+            if last != "success":
+                raise AssertionError(f"pulling {model} didn't finish (last status: {last!r})")
             s = core.get_settings()
             s.provider, s.engine_model = "engine", model
             core.set_settings(s)
@@ -2365,15 +2388,25 @@ def _engine_selftest_body(model: str) -> None:
             core.index_folder(str(folder))
             step(f"asking: {ENGINE_SELFTEST_QUESTION}")
             events = list(core.ask(ENGINE_SELFTEST_QUESTION, core.new_session()))
-            answers = [e for e in events if e.kind == "answer"]
-            assert answers, f"no answer; events: {[(e.kind, e.text) for e in events]}"
-            text = answers[-1].text
-            step(f"answer: {text[:200]}")
-            assert "caliper" in text.lower(), "the answer doesn't mention the caliper"
-            assert find_citations(text, core.library.page_counts()), "the answer cites no manual page"
+            for e in events:
+                step(f"{e.kind}: {e.text[:300]}")
+            failures, warnings = check_engine_selftest(events, core.library.page_counts())
         finally:
             core.shutdown()
-        assert not core.engine.running(), "the engine process is still running after shutdown"
+            try:  # the workflow's log step and upload read the real logs folder
+                src = tmp / "home" / "logs" / "engine.log"
+                if src.exists():
+                    real_logs.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, real_logs / "engine.log")
+            except OSError as e:
+                step(f"couldn't copy engine.log: {e}")
+        for w in warnings:
+            step(f"WARNING: {w}")
+            _log_result(real_logs / "selftest.log", f"engine-selftest WARNING: {w}")
+        if core.engine.running():
+            failures.append("the engine process is still running after shutdown")
+        if failures:
+            raise AssertionError("; ".join(failures))
         step("engine stopped")
 
 

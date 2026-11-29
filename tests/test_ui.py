@@ -1,6 +1,7 @@
 import json
 import sys
 import time
+import types
 
 import gradio as gr
 import pytest
@@ -553,3 +554,54 @@ def test_engine_action_shows_install_phases(tmp_home, monkeypatch):
     monkeypatch.setattr(core.engine, "install", fake_install)
     out = list(engine_action(core, "install"))
     assert "Verifying the engine…" in out and "Unpacking the engine…" in out and out[-1] == "Engine installed."
+
+
+# ---- I10 / M10: engine smoke test fails only on mechanics; engine.log survives the temp home ----
+def test_check_engine_selftest_classifies_events():
+    pc = {"sample.pdf": 2}
+    step = app.Event("step", 'searched "caliper"')
+    good = app.Event("answer", "Remove the caliper bolts (sample.pdf, p.1).")
+    assert app.check_engine_selftest([step, good], pc) == ([], [])
+    fails, warns = app.check_engine_selftest([step, app.Event("answer", "Undo two bolts.")], pc)
+    assert fails == [] and warns == ["the answer doesn't mention the caliper", "the answer cites no manual page"]
+    fails, _ = app.check_engine_selftest([good], pc)
+    assert fails == ["no tool was executed (no step events)"]
+    fails, _ = app.check_engine_selftest([step, app.Event("error", "Couldn't get an answer")], pc)
+    assert fails == ["the run didn't end in an answer: Couldn't get an answer"]
+    fails, _ = app.check_engine_selftest([], pc)
+    assert fails == ["no tool was executed (no step events)", "the run didn't end in an answer: no events"]
+
+
+@pytest.fixture
+def fake_engine_selftest(tmp_home, release_server, monkeypatch):
+    """--engine-selftest wiring with fakes: the engine installs for real from the fake release server,
+    runs as fake_ollama, and the agent's model is scripted (its answer never says 'caliper')."""
+    from conftest import CITES_P1_P2, FAKE_OLLAMA, ScriptedModel
+    monkeypatch.setattr(app, "ENGINE_PINNED", "v9.9.9")
+    monkeypatch.setattr(app, "has_amd_gpu", lambda: False)
+    monkeypatch.setattr(app.Engine, "command", lambda self: [sys.executable, str(FAKE_OLLAMA), "{port}"])
+    real_core, made = app.Core, []
+
+    def make_core(home=None, model=None, engine=None):
+        c = real_core(home=home, model=ScriptedModel(answer=CITES_P1_P2))
+        c.engine.base_url = release_server.url
+        made.append(c)
+        return c
+
+    monkeypatch.setattr(app, "Core", make_core)
+    return types.SimpleNamespace(made=made, core_cls=real_core)
+
+
+def test_engine_selftest_end_to_end_with_fakes(tmp_home, fake_engine_selftest, strict_tempdir):
+    assert main(["--engine-selftest", "--model", "tiny:1b"]) == 0
+    log = (tmp_home / "logs" / "selftest.log").read_text()
+    assert "engine-selftest OK" in log
+    assert "engine-selftest WARNING: the answer doesn't mention the caliper" in log
+    assert (tmp_home / "logs" / "engine.log").exists()  # copied out of the temp home (M10)
+    assert not fake_engine_selftest.made[0].engine.running()
+
+
+def test_engine_selftest_fails_when_no_tool_runs(tmp_home, fake_engine_selftest, monkeypatch):
+    monkeypatch.setattr(fake_engine_selftest.core_cls, "_step_text", staticmethod(lambda call: None))  # no steps
+    assert main(["--engine-selftest", "--model", "tiny:1b"]) == 1
+    assert "no tool was executed" in (tmp_home / "logs" / "selftest.log").read_text()
