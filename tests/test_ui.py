@@ -617,3 +617,24 @@ def test_engine_start_failure_shows_log_tail_and_path(tmp_home, monkeypatch):
     assert out.startswith("Engine exited early (code 3).\n\n```\n")
     assert "line 29" in out and "line 9\n" not in out  # the last 20 lines, not the first
     assert out.endswith(f"\n```\n\nLog: `{log}`")
+
+
+def test_selftest_logs_litellm_roundtrip_step(tmp_home):
+    assert main(["--selftest"]) == 0
+    assert "selftest step litellm-roundtrip OK" in (tmp_home / "logs" / "selftest.log").read_text()
+
+
+def test_litellm_roundtrip_restores_env_and_fails_loudly(tmp_home, monkeypatch):
+    import os
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://before:1")
+    app._litellm_roundtrip()
+    assert os.environ["OLLAMA_API_BASE"] == "http://before:1"
+    monkeypatch.delenv("OLLAMA_API_BASE")
+    app._litellm_roundtrip()
+    assert "OLLAMA_API_BASE" not in os.environ
+
+    def boom(*a, **k):
+        raise ImportError("Please install 'litellm' extra to use LiteLLMModel")
+    monkeypatch.setattr(app, "build_model", boom)
+    assert main(["--selftest"]) == 1
+    assert "litellm" in (tmp_home / "logs" / "selftest.log").read_text()

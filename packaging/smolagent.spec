@@ -8,7 +8,7 @@ ROOT = Path(SPECPATH).parent  # SPECPATH = packaging/
 WIN = sys.platform == "win32"
 
 datas = []
-for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "litellm", "rapidocr_onnxruntime", "fastembed"):
+for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "rapidocr_onnxruntime", "fastembed"):
     datas += collect_data_files(pkg)
 datas += [
     (str(ROOT / "packaging" / "models"), "models"),
@@ -20,6 +20,14 @@ for pkg in ("gradio", "gradio_client", "uvicorn", "smolagents", "keyring.backend
     hiddenimports += collect_submodules(pkg)
 hiddenimports += ["webview"]
 binaries = []
+# litellm imports most of its submodules lazily/dynamically, and tiktoken finds its encodings through the
+# tiktoken_ext namespace plugin; PyInstaller's static analysis sees neither, so collect them whole.
+# (tokenizers and jinja2 are already picked up by PyInstaller's hooks/analysis: the frozen --selftest passes.)
+for pkg in ("litellm", "tiktoken", "tiktoken_ext"):
+    d, b, h = collect_all(pkg)
+    datas += d
+    binaries += b
+    hiddenimports += h
 if WIN:
     hiddenimports += ["webview.platforms.edgechromium", "webview.platforms.winforms", "clr"]
     for pkg in ("webview", "clr_loader", "pythonnet"):  # WebView2 loader + .NET interop DLLs, Python.Runtime.dll

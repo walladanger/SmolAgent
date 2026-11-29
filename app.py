@@ -2347,7 +2347,61 @@ def _log_result(log_path: Path, line: str) -> None:
         f.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {line}\n")
 
 
+def _litellm_roundtrip() -> None:
+    """Selftest step: a LiteLLM chat round-trip through build_model against a fake Ollama on 127.0.0.1
+    (no network). It catches a frozen build that lacks litellm or its lazily imported pieces."""
+    import http.server
+
+    class FakeOllama(http.server.BaseHTTPRequestHandler):
+        def _send(self, obj: dict) -> None:
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            path = self.path.split("?")[0]
+            if path == "/api/chat":
+                self._send({"model": "selftest", "created_at": "2026-01-01T00:00:00Z",
+                            "message": {"role": "assistant", "content": "pong"}, "done": True,
+                            "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
+            elif path == "/api/show":
+                self._send({"capabilities": ["completion", "tools"], "model_info": {}})
+            else:
+                self._send({})
+
+        def do_GET(self) -> None:
+            self._send({})
+
+        def log_message(self, *args) -> None:  # keep the selftest output quiet
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
+    threading.Thread(target=server.serve_forever, name="fake-ollama", daemon=True).start()
+    saved = {k: os.environ.get(k) for k in ("OLLAMA_API_BASE", "NO_PROXY", "no_proxy")}
+    try:
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        model = build_model(Settings(provider="ollama", ollama_url=url, ollama_model="selftest"))
+        reply = model.generate([{"role": "user", "content": [{"type": "text", "text": "ping"}]}])
+        assert "pong" in (reply.content or ""), f"LiteLLM round-trip: expected 'pong', got {reply.content!r}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _selftest_body() -> None:
+    log = data_dir() / "logs" / "selftest.log"  # the real data dir, resolved before the temp home
     with _temp_home() as tmp:
         folder = tmp / "pdfs"
         folder.mkdir()
@@ -2361,6 +2415,8 @@ def _selftest_body() -> None:
             assert got and got[0].page == 1, f"'remove brake caliper' should hit page 1, got {got[:1]}"
         finally:
             lib.close()  # before the temp dir is deleted (Windows can't delete open files)
+    _litellm_roundtrip()
+    _log_result(log, "selftest step litellm-roundtrip OK")
 
 
 def check_engine_selftest(events: list[Event], page_counts: dict[str, int]) -> tuple[list[str], list[str]]:
