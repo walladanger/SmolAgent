@@ -1,7 +1,12 @@
 import re
 
-from app import (ListManualsTool, ReadPageTool, SearchManualsTool, Settings, SYSTEM_PROMPT,
-                 build_agent, build_model, find_citations)
+import pytest
+import requests
+
+import app
+from app import (CLOUD_PROVIDERS, CloudError, ListManualsTool, ReadPageTool, SearchManualsTool, Settings,
+                 SYSTEM_PROMPT, build_agent, build_model, cloud_key, find_citations, list_cloud_models,
+                 set_cloud_key)
 from conftest import ScriptedModel
 
 
@@ -55,17 +60,108 @@ def test_agent_config(lib_with_sample):
 
 
 def test_build_model_engine_uses_engine_url():
-    m = build_model(Settings(provider="engine", engine_model="qwen3:8b"), engine_url="http://127.0.0.1:11435")
+    m = build_model(Settings(provider="engine", thorough_model="qwen3:8b"), "thorough", "http://127.0.0.1:11435")
     assert m.model_id == "ollama_chat/qwen3:8b" and "11435" in str(m.api_base)
 
 
-def test_build_model_ollama_and_cloud(monkeypatch):
-    m = build_model(Settings(provider="ollama", ollama_model="llama3.1", ollama_url="http://localhost:11434"))
+def test_build_model_ollama_url():
+    m = build_model(Settings(provider="ollama", thorough_model="llama3.1", ollama_url="http://localhost:11434"),
+                    "thorough")
     assert m.model_id == "ollama_chat/llama3.1" and "11434" in str(m.api_base)
-    import keyring
-    monkeypatch.setattr(keyring, "get_password", lambda s, u: "sk-test" if (s, u) == ("SmolAgent", "cloud_api_key") else None)
-    c = build_model(Settings(provider="cloud", cloud_model="gpt-4o"))
-    assert c.model_id == "gpt-4o" and c.api_key == "sk-test"
+
+
+@pytest.mark.parametrize("provider", ["engine", "ollama"])
+def test_local_role_model_kwargs(provider):
+    s = Settings(provider=provider, thorough_model="big:1", quick_model="small:1", quick_think=False)
+    url = "http://127.0.0.1:11435"
+    m = build_model(s, "thorough", url)
+    assert m.model_id == "ollama_chat/big:1"
+    assert m.kwargs["num_ctx"] == s.num_ctx and m.kwargs["keep_alive"] == -1
+    assert m.kwargs["reasoning_effort"] == "high"
+    q = build_model(s, "quick", url)
+    assert q.model_id == "ollama_chat/small:1" and q.kwargs["reasoning_effort"] == "none"
+    n = build_model(s, "thorough", url, can_think=False)
+    assert "reasoning_effort" not in n.kwargs and n.kwargs["keep_alive"] == -1
+
+
+def test_cloud_role_model(monkeypatch):
+    store = {("SmolAgent", "anthropic_api_key"): "sk"}
+    monkeypatch.setattr(app.keyring, "get_password", lambda s, u: store.get((s, u)))
+    s = Settings(thorough_provider="anthropic", thorough_model="claude-x")
+    m = build_model(s, "thorough")
+    assert m.model_id == "anthropic/claude-x" and m.api_key == "sk"
+    assert "reasoning_effort" not in m.kwargs and "num_ctx" not in m.kwargs
+    store.clear()
+    with pytest.raises(CloudError) as e:
+        build_model(s, "thorough")
+    assert "Anthropic (Claude)" in str(e.value) and "API key" in str(e.value)
+
+
+def test_cloud_key_helpers(monkeypatch):
+    store = {}
+    monkeypatch.setattr(app.keyring, "set_password", lambda s, u, k: store.__setitem__((s, u), k))
+    monkeypatch.setattr(app.keyring, "get_password", lambda s, u: store.get((s, u)))
+    set_cloud_key("openai", "sk-o")
+    assert store == {("SmolAgent", "openai_api_key"): "sk-o"} and cloud_key("openai") == "sk-o"
+
+    def boom(s, u):
+        raise RuntimeError("no backend")
+    monkeypatch.setattr(app.keyring, "get_password", boom)
+    assert cloud_key("openai") is None
+    assert set(CLOUD_PROVIDERS) == {"anthropic", "openai", "gemini"}
+
+
+class _Resp:
+    def __init__(self, data, status=200):
+        self._d, self.status_code = data, status
+
+    def json(self):
+        return self._d
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} error")
+
+
+def _fake_get(data, calls, status=200):
+    def get(url, headers=None, params=None, timeout=None):
+        calls.append((url, headers, params))
+        return _Resp(data, status)
+    return get
+
+
+def test_list_cloud_models():
+    calls = []
+    out = list_cloud_models("anthropic", "sk", _fake_get({"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}]}, calls))
+    assert out == ["a", "b"]
+    assert calls[0][0].startswith("https://api.anthropic.com/v1/models")
+    assert calls[0][1]["x-api-key"] == "sk" and calls[0][1]["anthropic-version"] == "2023-06-01"
+
+    calls = []
+    ids = ["gpt-x", "text-embedding-3-small", "tts-1", "whisper-1", "dall-e-3", "omni-moderation-latest",
+           "gpt-x-realtime", "gpt-x-transcribe", "o4"]
+    out = list_cloud_models("openai", "sk", _fake_get({"data": [{"id": i} for i in ids]}, calls))
+    assert out == ["gpt-x", "o4"]
+    assert calls[0][0].startswith("https://api.openai.com/v1/models")
+    assert calls[0][1]["Authorization"] == "Bearer sk"
+
+    calls = []
+    data = {"models": [{"name": "models/gemini-x", "supportedGenerationMethods": ["generateContent"]},
+                       {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]}]}
+    out = list_cloud_models("gemini", "sk", _fake_get(data, calls))
+    assert out == ["gemini-x"]
+    assert calls[0][0].startswith("https://generativelanguage.googleapis.com/v1beta/models")
+    assert calls[0][1]["x-goog-api-key"] == "sk"
+
+
+def test_list_cloud_models_errors():
+    with pytest.raises(CloudError, match="rejected"):
+        list_cloud_models("openai", "bad", _fake_get({}, [], status=401))
+
+    def down(url, **kw):
+        raise requests.ConnectionError("refused")
+    with pytest.raises(CloudError, match="Couldn't reach"):
+        list_cloud_models("openai", "sk", down)
 
 
 # ---- final fix wave: I4 (citation parsing) ----
@@ -149,7 +245,7 @@ def test_engine_mode_model_lookups_go_to_the_engine(fake_ollama_url, lib_with_sa
     try:
         from app import Models
         list(Models(fake_ollama_url).pull("tiny:1b"))
-        model = build_model(Settings(provider="engine", engine_model="tiny:1b"), engine_url=fake_ollama_url)
+        model = build_model(Settings(provider="engine", thorough_model="tiny:1b"), "thorough", fake_ollama_url)
         answer = build_agent(lib_with_sample, model).run("How do I remove the caliper?")
         assert "sample.pdf" in str(answer)
         reqs = requests.get(fake_ollama_url + "/_requests", timeout=5).json()["requests"]
@@ -165,10 +261,18 @@ def test_engine_mode_model_lookups_go_to_the_engine(fake_ollama_url, lib_with_sa
 
 def test_build_model_ollama_sets_api_base_env(monkeypatch):
     monkeypatch.setenv("OLLAMA_API_BASE", "")
-    build_model(Settings(provider="ollama", ollama_url="http://10.0.0.5:11434"))
+    build_model(Settings(provider="ollama", ollama_url="http://10.0.0.5:11434"), "thorough")
     assert os.environ["OLLAMA_API_BASE"] == "http://10.0.0.5:11434"
 
 
 # ---- M4: LiteLLM uses its bundled cost map (no network fetch at import) ----
 def test_litellm_local_cost_map_env():
     assert os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") == "True"
+
+
+# ---- final fix wave (v0.2): M5 ----
+def test_cloud_role_model_has_a_request_timeout(monkeypatch):
+    monkeypatch.setattr(app.keyring, "get_password", lambda s, u: "sk")
+    for provider in ("anthropic", "openai", "gemini"):
+        m = build_model(Settings(quick_provider=provider, quick_model="m"), "quick")
+        assert m.kwargs["timeout"] == 120, provider

@@ -1,6 +1,7 @@
 """SmolAgent: agentic search over car-repair PDFs (single-file app)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import io
@@ -11,7 +12,7 @@ import sqlite3
 import sys
 import threading
 from datetime import datetime, timezone
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -40,35 +41,156 @@ def data_dir() -> Path:
     return p
 
 
+CONFIG_VERSION = 2
+ROLES = ("thorough", "quick")
+CLOUD_IDS = ("anthropic", "openai", "gemini")
+_Q8, _Q4 = "qwen3.8:27b-q8_0", "qwen3.8:27b-q4_K_M"
+PRESETS: dict[str, tuple[str, str]] = {  # name -> (thorough model, quick model)
+    "A": (_Q8, DEFAULT_ENGINE_MODEL),
+    "B": (_Q8, _Q4),
+    "C": (_Q8, _Q8),
+}
+
+
 @dataclass
 class Settings:
+    config_version: int = CONFIG_VERSION
     pdf_folder: str = ""
-    provider: str = "engine"  # engine | ollama | cloud
+    provider: str = "engine"  # local backend: engine | ollama
     engine_port: int = 11435
     engine_models_dir: str = ""  # "" means data_dir()/models
-    engine_model: str = DEFAULT_ENGINE_MODEL
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = DEFAULT_ENGINE_MODEL
-    num_ctx: int = 16384
-    cloud_model: str = ""
+    num_ctx: int = 32768
+    thorough_provider: str = "local"  # local | anthropic | openai | gemini
+    thorough_model: str = DEFAULT_ENGINE_MODEL
+    thorough_think: bool = True
+    quick_provider: str = "local"
+    quick_model: str = DEFAULT_ENGINE_MODEL
+    quick_think: bool = False
+    roles_set: bool = False
+    swapping: bool = True
+    kv_cache: str = "f16"  # f16 | q8_0
+    gpus: list[str] | None = None  # None = all detected GPUs
+    gpus_known: list[str] = field(default_factory=list)
+    cpu_only: bool = False
     theme: str = "Soft"
     k: int = 8
+
+
+def role(s: Settings, name: str) -> tuple[str, str, bool]:
+    """(provider, model, think) for a role name in ROLES."""
+    return getattr(s, f"{name}_provider"), getattr(s, f"{name}_model"), getattr(s, f"{name}_think")
+
+
+def apply_preset(s: Settings, name: str) -> Settings:
+    thorough, quick = PRESETS[name]
+    return replace(s, thorough_provider="local", thorough_model=thorough, thorough_think=True,
+                   quick_provider="local", quick_model=quick, quick_think=False, roles_set=True)
+
+
+def default_roles(total_vram_gb: float) -> tuple[str, str]:
+    """First-run (thorough, quick) models by total VRAM of the GPUs the engine may use."""
+    if total_vram_gb >= 44:
+        return PRESETS["A"]
+    if total_vram_gb >= 22:
+        return (_Q4, _Q4)
+    return (DEFAULT_ENGINE_MODEL, DEFAULT_ENGINE_MODEL)
+
+
+def migrate_v1(raw: dict) -> tuple[dict, str | None]:
+    """v1 config dict -> (v2 dict, cloud provider id whose keyring key must move, or None)."""
+    out = {k: v for k, v in raw.items() if k not in ("engine_model", "ollama_model", "cloud_model")}
+    out["config_version"] = CONFIG_VERSION
+    if out.get("num_ctx", 16384) == 16384:
+        out["num_ctx"] = 32768
+    provider = out.get("provider", "engine")
+    move_key = None
+    roles_provider, model = "local", ""
+    if provider == "cloud":
+        out["provider"] = "engine"
+        cloud = str(raw.get("cloud_model") or "").strip()
+        prefix, sep, rest = cloud.partition("/")
+        if sep and prefix in CLOUD_IDS and rest:
+            roles_provider, model, move_key = prefix, rest, prefix
+        elif cloud and not sep:
+            roles_provider, model, move_key = "openai", cloud, "openai"
+    else:
+        model = str(raw.get("ollama_model" if provider == "ollama" else "engine_model") or "")
+        if model == DEFAULT_ENGINE_MODEL:
+            model = ""
+    if model:
+        out.update(thorough_provider=roles_provider, thorough_model=model,
+                   quick_provider=roles_provider, quick_model=model, roles_set=True)
+    else:
+        out.update(thorough_provider="local", quick_provider="local", roles_set=False)
+    return out, move_key
+
+
+THOROUGH_WORDS = ("why", "diagnos", "intermittent", "nois", "won't start", "wont start", "no start",
+                  "misfir", "stall", "leak", "smell", "vibrat", "warning light", "check engine",
+                  "fault", "symptom", "code", "light on", "lights on")
+QUICK_WORDS = ("where is", "where's", "torque", "capacity", "spec", "part number", "fuse",
+               "how much", "what size", "location", "gap", "pressure", "interval")
+# Stems keep only a left boundary, so any ending matches (R23): diagnose, misfiring, vibration, stalling,
+# leaking, smelly, noise/noisy/noises, intermittently, faulty.
+ROUTE_STEMS = ("diagnos", "misfir", "vibrat", "stall", "leak", "smell", "nois", "intermittent", "fault")
+OBD_CODE = re.compile(r"\b[PBCU][0-9A-F]{4}\b", re.I)
+
+
+def _words_re(words: tuple[str, ...]) -> re.Pattern:
+    """Whole words or phrases (ruling R18), each also matching its plural "s" ("specs", "codes"); a stem
+    in ROUTE_STEMS needs only a word start. So "spec" isn't found in "inspect", nor "code" in "decoder"."""
+    alts = "|".join(re.escape(w) + ("" if w in ROUTE_STEMS else r"s?\b") for w in words)
+    return re.compile(rf"\b(?:{alts})", re.I)
+
+
+THOROUGH_RE, QUICK_RE = _words_re(THOROUGH_WORDS), _words_re(QUICK_WORDS)
+
+
+def route(question: str, mode: str) -> str:
+    """Pick a role: explicit mode wins; auto = Thorough for fault codes/symptoms, Quick for lookups."""
+    if mode in ROLES:
+        return mode
+    if OBD_CODE.search(question) or THOROUGH_RE.search(question):
+        return "thorough"
+    return "quick" if QUICK_RE.search(question) else "thorough"
 
 
 def _config_path() -> Path:
     return data_dir() / "config.json"
 
 
+def _move_cloud_key(provider: str) -> None:
+    """Best effort: copy the v1 keyring key to the provider's user, then delete the old one."""
+    try:
+        key = keyring.get_password("SmolAgent", "cloud_api_key")
+        if key:
+            keyring.set_password("SmolAgent", f"{provider}_api_key", key)
+            keyring.delete_password("SmolAgent", "cloud_api_key")
+    except Exception:  # noqa: BLE001 - keyring backends raise assorted errors; migration must not fail
+        pass
+
+
 def load_settings() -> Settings:
-    """Missing keys get defaults; a missing or corrupt file gives all defaults."""
+    """Missing keys get defaults; a missing or corrupt file gives all defaults. v1 files migrate once."""
     try:
         raw = json.loads(_config_path().read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("config is not an object")
     except (OSError, ValueError):
         return Settings()
+    ver = raw.get("config_version", 1)
+    migrated = not isinstance(ver, int) or ver < CONFIG_VERSION  # a non-number version is treated as v1
+    if migrated:
+        raw, move_key = migrate_v1(raw)
+        if move_key:
+            _move_cloud_key(move_key)
     known = {f.name for f in fields(Settings)}
-    return Settings(**{k: v for k, v in raw.items() if k in known})
+    s = Settings(**{k: v for k, v in raw.items() if k in known})
+    if migrated:
+        with contextlib.suppress(OSError):  # best effort: a read-only folder must not stop the app
+            save_settings(s)
+    return s
 
 
 def save_settings(s: Settings) -> None:
@@ -528,6 +650,7 @@ class Library:
 
 # ===== AGENT =====
 import keyring  # noqa: E402
+import requests  # noqa: E402
 from smolagents import LiteLLMModel, Model, Tool, ToolCallingAgent  # noqa: E402
 from smolagents.monitoring import LogLevel  # noqa: E402
 
@@ -631,14 +754,116 @@ def _point_litellm_at(base: str | None) -> None:
         os.environ["OLLAMA_API_BASE"] = base
 
 
-def build_model(s: Settings, engine_url: str | None = None) -> Model:
-    if s.provider == "engine":
-        _point_litellm_at(engine_url)
-        return LiteLLMModel(model_id=f"ollama_chat/{s.engine_model}", api_base=engine_url, num_ctx=s.num_ctx)
-    if s.provider == "ollama":
-        _point_litellm_at(s.ollama_url)
-        return LiteLLMModel(model_id=f"ollama_chat/{s.ollama_model}", api_base=s.ollama_url, num_ctx=s.num_ctx)
-    return LiteLLMModel(model_id=s.cloud_model, api_key=keyring.get_password("SmolAgent", "cloud_api_key"))
+@dataclass(frozen=True)
+class CloudProvider:
+    label: str
+    prefix: str
+    key_user: str
+    models_url: str
+
+
+CLOUD_PROVIDERS: dict[str, CloudProvider] = {
+    "anthropic": CloudProvider("Anthropic (Claude)", "anthropic/", "anthropic_api_key",
+                               "https://api.anthropic.com/v1/models?limit=1000"),
+    "openai": CloudProvider("OpenAI", "openai/", "openai_api_key", "https://api.openai.com/v1/models"),
+    "gemini": CloudProvider("Google Gemini", "gemini/", "gemini_api_key",
+                            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"),
+}
+_OPENAI_DENY = ("embedding", "tts", "whisper", "dall-e", "moderation", "realtime", "transcribe", "audio",
+                "image", "search")
+
+
+class CloudError(Exception):
+    """A cloud provider problem with a message fit to show the user."""
+
+
+CLOUD_TIMEOUT_S = 120  # seconds per cloud request: a stuck provider ends in an error instead of a hang
+
+
+def _exc_chain(e: BaseException, limit: int = 12) -> Iterator[BaseException]:
+    """`e`, then the exceptions it was raised from or during (smolagents and LiteLLM both wrap errors)."""
+    seen: set[int] = set()
+    x: BaseException | None = e
+    while x is not None and id(x) not in seen and len(seen) < limit:
+        seen.add(id(x))
+        yield x
+        x = x.__cause__ or x.__context__
+
+
+def is_auth_error(e: BaseException) -> bool:
+    """True when a provider rejected the API key (LiteLLM AuthenticationError, or any HTTP 401)."""
+    return any(getattr(x, "status_code", None) == 401 or type(x).__name__ == "AuthenticationError"
+               for x in _exc_chain(e))
+
+
+def cloud_key_rejected_text(provider: str) -> str:
+    return (f"{CLOUD_PROVIDERS[provider].label} rejected the API key. "
+            "Paste a new one under Settings → Cloud and press Test.")
+
+
+def cloud_key(provider: str) -> str | None:
+    try:
+        return keyring.get_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user) or None
+    except Exception:  # noqa: BLE001 - keyring backends raise assorted errors
+        return None
+
+
+def set_cloud_key(provider: str, key: str) -> None:
+    keyring.set_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user, key)
+
+
+def list_cloud_models(provider: str, key: str, get: Callable = requests.get, timeout: float = 10) -> list[str]:
+    """Model ids the key can use, sorted and de-duplicated."""
+    p = CLOUD_PROVIDERS[provider]
+    if provider == "anthropic":
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    elif provider == "openai":
+        headers = {"Authorization": f"Bearer {key}"}
+    else:
+        headers = {"x-goog-api-key": key}
+    try:
+        r = get(p.models_url, headers=headers, timeout=timeout)
+        if r.status_code in (401, 403):
+            raise CloudError(f"{p.label} rejected the API key.")
+        r.raise_for_status()
+        data = r.json()
+        if provider == "gemini":
+            ids = [m["name"].removeprefix("models/") for m in data.get("models", [])
+                   if "generateContent" in m.get("supportedGenerationMethods", [])]
+        else:
+            ids = [m["id"] for m in data.get("data", [])]
+            if provider == "openai":
+                ids = [i for i in ids if not any(d in i for d in _OPENAI_DENY)]
+    except CloudError:
+        raise
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as e:
+        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        raise CloudError(f"Couldn't reach {p.label}: {why}") from e
+    return sorted(set(ids))
+
+
+def build_model(s: Settings, role_name: str, engine_url: str | None = None, can_think: bool = True) -> Model:
+    """LiteLLM model for one role. Local roles always carry keep_alive=-1 and num_ctx; reasoning_effort is
+    sent only when `can_think` (the model reports the "thinking" capability). Cloud roles send neither."""
+    provider, model, think = role(s, role_name)
+    if provider in CLOUD_PROVIDERS:
+        key = cloud_key(provider)
+        if not key:
+            raise CloudError(f"No {CLOUD_PROVIDERS[provider].label} API key set. Add an API key in Settings.")
+        return _cloud_model(provider, model, key)
+    base = engine_url if s.provider == "engine" else s.ollama_url
+    _point_litellm_at(base)
+    kw: dict = {"num_ctx": s.num_ctx, "keep_alive": -1}
+    if can_think:
+        kw["reasoning_effort"] = "high" if think else "none"
+    return LiteLLMModel(model_id=f"ollama_chat/{model}", api_base=base, **kw)
+
+
+def _cloud_model(provider: str, model: str, key: str, **extra) -> Model:
+    """The cloud path of build_model (also run by --selftest): a LiteLLM model for a cloud provider id,
+    with a request timeout and no reasoning_effort (ruling R2)."""
+    return LiteLLMModel(model_id=CLOUD_PROVIDERS[provider].prefix + model, api_key=key, timeout=CLOUD_TIMEOUT_S,
+                        **extra)
 
 
 def build_agent(library: "Library", model: Model) -> ToolCallingAgent:
@@ -737,6 +962,78 @@ def has_amd_gpu() -> bool:
     return "amd" in low or "radeon" in low
 
 
+@dataclass(frozen=True)
+class GpuInfo:
+    uuid: str
+    name: str
+    vram_mb: int
+    pcie_gen: str
+    pcie_width: str
+    display: bool
+
+
+GPU_QUERY = ["nvidia-smi", "--query-gpu=uuid,name,memory.total,pcie.link.gen.max,pcie.link.width.current,display_active",
+             "--format=csv,noheader,nounits"]
+
+
+def detect_gpus(run: Callable = subprocess.run) -> list[GpuInfo]:
+    """NVIDIA GPUs in nvidia-smi order. Missing binary, failure or timeout means no GPUs."""
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        r = run(GPU_QUERY, capture_output=True, text=True, timeout=10, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    out: list[GpuInfo] = []
+    for line in (r.stdout or "").splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 6 or not parts[0]:
+            continue
+        try:
+            vram = int(float(parts[2]))
+        except ValueError:
+            vram = 0
+        def _val(v: str) -> str:
+            return "?" if v.startswith("[") or not v else v
+        out.append(GpuInfo(parts[0], parts[1], vram, _val(parts[3]), _val(parts[4]),
+                           parts[5].lower() == "enabled"))
+    return out
+
+
+@dataclass
+class GpuChoice:
+    visible: str | None  # CUDA_VISIBLE_DEVICES value; None = leave to the engine
+    settings: Settings
+    notices: list[str]
+
+
+def resolve_gpus(s: Settings, detected: list[GpuInfo]) -> GpuChoice:
+    """Which GPUs the engine may use. Pure: returns a new Settings, never edits `s` or shares its lists."""
+    out = replace(s, gpus=None if s.gpus is None else list(s.gpus), gpus_known=list(s.gpus_known))
+    notices: list[str] = []
+    if s.cpu_only:  # explicit choice wins, even when no NVIDIA GPU was detected
+        return GpuChoice("-1", out, notices)
+    if not detected:
+        return GpuChoice(None, out, notices)
+    if s.gpus == []:
+        return GpuChoice("-1", out, notices)
+    uuids = [g.uuid for g in detected]
+    if s.gpus is None:
+        out.gpus, out.gpus_known = list(uuids), list(uuids)
+        notices.append(f"Using all {len(detected)} GPUs: {', '.join(g.name for g in detected)}.")
+    elif not any(u in uuids for u in out.gpus):
+        out.gpus, out.gpus_known = list(uuids), list(uuids)
+        notices.append(f"Your saved GPUs aren't in this PC. Using all {len(detected)} GPUs.")
+    else:
+        for g in detected:
+            if g.uuid not in out.gpus_known:
+                out.gpus_known.append(g.uuid)
+                out.gpus.append(g.uuid)
+                notices.append(f"New GPU found: {g.name}. In use. Change in Settings → GPUs.")
+    return GpuChoice(",".join(u for u in uuids if u in out.gpus), out, notices)
+
+
 def _kernel32():
     """Private kernel32 handle with typed signatures (never touches the shared windll.kernel32)."""
     import ctypes
@@ -831,6 +1128,7 @@ class Engine:
         self._log = None
         self._job = None
         self.url: str | None = None
+        self.gpu_visible: str | None = None  # CUDA_VISIBLE_DEVICES value, set by Core before start
         self._lock = threading.RLock()  # start, stop and the install swap run one at a time
         self._abort = threading.Event()  # set by stop(): a start() still waiting for readiness gives up
 
@@ -1038,6 +1336,13 @@ class Engine:
             # Possibly the user's own Ollama folder: `serve` would prune blobs it thinks are unused
             # (e.g. one the user's Ollama is still pulling).
             e["OLLAMA_NOPRUNE"] = "1"
+        if self.gpu_visible is not None:
+            e["CUDA_VISIBLE_DEVICES"] = self.gpu_visible
+            if self.gpu_visible == "-1":
+                e["HIP_VISIBLE_DEVICES"] = "-1"
+        if self.settings.kv_cache == "q8_0":
+            e["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
+            e["OLLAMA_FLASH_ATTENTION"] = "1"
         return e
 
     @staticmethod
@@ -1330,9 +1635,127 @@ class Models:
             _mlog.debug("library search failed", exc_info=True)
             return []
 
+    def load(self, name: str, num_ctx: int) -> float:
+        """Load `name` and pin it (keep_alive -1). Returns the load time in seconds."""
+        t0 = time.perf_counter()
+        r = requests.post(f"{self.base}/api/generate",
+                          json={"model": name, "keep_alive": -1, "options": {"num_ctx": num_ctx}},
+                          timeout=(10, 600))
+        d = self._generate_json(r)
+        ns = d.get("load_duration")
+        if isinstance(ns, (int, float)) and ns > 0:
+            return float(ns) / 1e9
+        return time.perf_counter() - t0  # Ollama may omit load_duration for an empty-prompt load
+
+    def unload(self, name: str) -> None:
+        r = requests.post(f"{self.base}/api/generate", json={"model": name, "keep_alive": 0},
+                          timeout=(10, 600))
+        self._generate_json(r)
+
+    @staticmethod
+    def _generate_json(r) -> dict:
+        try:
+            d = r.json()
+        except ValueError:
+            d = {}
+        if isinstance(d, dict) and d.get("error"):
+            raise ModelError(str(d["error"]))
+        r.raise_for_status()
+        return d if isinstance(d, dict) else {}
+
+    def loaded(self) -> list[Loaded]:
+        r = requests.get(f"{self.base}/api/ps", timeout=10)
+        r.raise_for_status()
+        return [Loaded(m.get("name") or m.get("model") or "", int(m.get("size") or 0),
+                       int(m.get("size_vram") or 0)) for m in r.json().get("models", [])]
+
+
+NOTICE_NO_FIT = ("Thorough and Quick don't both fit in VRAM and swapping is off. "
+                 "Pick preset A or C in Settings, or turn swapping on.")
+SLOW_LOAD_S = 20
+SLOW_NOTICE_PREFIX = "Loading took "
+
+
+def slow_load_notice(seconds: float) -> str:
+    """The one wording of the slow-load hint (preload, ask-time swap and Settings all use it)."""
+    return (f"{SLOW_NOTICE_PREFIX}{seconds:.0f} s. If your models are on a slow drive, turn Model swapping "
+            "off in Settings.")
+
+
+@dataclass(frozen=True)
+class Loaded:
+    name: str
+    size: int
+    size_vram: int
+
+
+@dataclass
+class SlotReport:
+    load_s: dict[str, float]
+    both_fit: bool
+    resident: list[str]
+    notices: list[str]
+
+
+@dataclass
+class Ensure:
+    model: str
+    load_s: float | None
+    fallback: bool
+
+
+class RoleSlots:
+    """Keeps the Thorough and Quick models loaded, or swaps them when they don't fit together."""
+
+    def __init__(self, models: Models, num_ctx: int, gpu: bool):
+        self.models, self.num_ctx, self.gpu = models, num_ctx, gpu
+
+    def _fits(self, loaded: dict[str, Loaded], names: list[str]) -> bool:
+        return all(n in loaded and (not self.gpu or loaded[n].size_vram >= loaded[n].size)
+                   for n in names)
+
+    def preload(self, thorough: str | None, quick: str | None, swapping: bool,
+                on_load: Callable[[str], None] | None = None) -> SlotReport:
+        """Load both role models; on_load(name) is called right before each load (for the banner)."""
+        def load(n: str) -> float:
+            if on_load is not None:
+                on_load(n)
+            return self.models.load(n, self.num_ctx)
+
+        names: list[str] = []
+        for n in (thorough, quick):
+            if n is not None and n not in names:
+                names.append(n)
+        load_s = {n: load(n) for n in names}
+        notices: list[str] = []
+        both_fit, resident = True, list(names)
+        # One distinct local model: nothing to fit against (ruling R11).
+        if len(names) > 1 and not self._fits({m.name: m for m in self.models.loaded()}, names):
+            both_fit = False
+            for n in names:
+                self.models.unload(n)
+            load_s[thorough] = load(thorough)
+            resident = [thorough]
+            if not swapping:
+                notices.append(NOTICE_NO_FIT)
+        if swapping and any(s > SLOW_LOAD_S for s in load_s.values()):
+            notices.append(slow_load_notice(max(load_s.values())))
+        return SlotReport(load_s, both_fit, resident, notices)
+
+    def ensure(self, want: str, other: str | None, swapping: bool, both_fit: bool) -> Ensure:
+        present = {m.name: m for m in self.models.loaded()}
+        if want in present:  # gpu=False: presence is enough
+            return Ensure(want, None, False)
+        if not swapping:
+            if other is not None and other in present:
+                return Ensure(other, None, True)  # never load mid-chat
+            return Ensure(want, None, False)  # Ollama loads it on the chat request
+        if not both_fit and other is not None and other != want and other in present:
+            self.models.unload(other)
+        return Ensure(want, self.models.load(want, self.num_ctx), False)
+
 
 # ===== CORE =====
-import contextlib  # noqa: E402
 from dataclasses import field, replace  # noqa: E402
 
 from smolagents.memory import FinalAnswerStep, ToolCall  # noqa: E402
@@ -1342,7 +1765,6 @@ PAGE_ZOOM = 1.5
 EMPTY_LIBRARY_TEXT = "No manuals indexed yet. Add your PDF folder in the Library tab."
 NO_ENGINE_TEXT = "Engine isn't installed. Click Install engine in Settings."
 ENGINE_STOPPED_TEXT = "Engine isn't running. Click Start engine in Settings."
-NO_MODEL_TEXT = "No model installed yet. Click Pull recommended model."
 ENGINE_STARTING_TEXT = "Starting the engine…"
 ENGINE_BUSY_TEXT = "Engine is already {job}."  # job: installing | updating | starting
 STATUS_TIMEOUT = 2  # seconds; every network call in status() is bounded by this
@@ -1353,6 +1775,7 @@ class Event:
     kind: str  # "step" | "answer" | "error"
     text: str
     pages: list[tuple[str, int, Path]] = field(default_factory=list)
+    header: str = ""  # "answer" events: who answered, e.g. "Thorough · qwen3:8b · thinking on"
 
 
 @dataclass
@@ -1382,6 +1805,11 @@ def _version_key(v: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", v))
 
 
+def _tagged(name: str) -> str:
+    """Ollama always reports tagged names: a bare role model "qwen3" is "qwen3:latest" on the wire."""
+    return name if ":" in name else f"{name}:latest"
+
+
 def _one_line(e: BaseException) -> str:
     msg = " ".join(str(e).split())
     return (msg or type(e).__name__)[:300]
@@ -1398,14 +1826,33 @@ class ChatSession:
 class Core:
     """The only thing the UI talks to. Construction never starts the engine or touches the network."""
 
-    def __init__(self, home: Path | None = None, model: Model | None = None, engine: "Engine | None" = None):
+    def __init__(self, home: Path | None = None, model: Model | None = None, engine: "Engine | None" = None,
+                 detect: Callable[[], list[GpuInfo]] = detect_gpus,
+                 models_by_role: dict[str, Model] | None = None):
         self.home = Path(home) if home is not None else data_dir()
         self.settings = load_settings()
         self.library = Library(self.home, Embedder())  # Embedder loads its model on first use
         self.engine = engine or Engine(self.home, self.settings)
-        self._injected = model  # test seam: kept across set_settings()
-        self._model: Model | None = None
-        self._model_key: tuple | None = None
+        self._detect = detect  # test seam; only called from start_engine
+        self._gpus: list[GpuInfo] = []
+        self.gpu_notices: list[str] = []  # one-time GPU notices (detection), kept for the session
+        self.load_notices: list[str] = []  # fit / load notices: each preload replaces them
+        # (base url, tagged model) -> "engine" | "ollama": models this session pinned (keep_alive -1)
+        self._pinned: dict[tuple[str, str], str] = {}
+        self.preload_thread: threading.Thread | None = None  # the last background preload (tests join it)
+        self.unload_thread: threading.Thread | None = None  # the last background unload (tests join it)
+        # test seam, kept across set_settings(): `model` stands in for both roles, models_by_role per role
+        self._injected: dict[str, Model] = {r: model for r in ROLES} if model is not None else {}
+        self._injected.update(models_by_role or {})
+        self._role_models: dict[str, tuple[tuple, Model]] = {}  # role -> (cache key, model)
+        self._caps: dict[str, list[str]] = {}  # model name -> /api/show capabilities (successes only)
+        self.load_times: dict[str, float] = {}  # role -> seconds its last load took
+        self.both_fit: bool | None = None  # None = unknown (before a preload, or after settings changed)
+        self._gen = 0  # bumped when a setting that affects model residency changes
+        self._safety_gen = -1  # the generation whose ask-time safety-net preload already ran
+        self._slots_lock = threading.RLock()  # serialises preload, the ask-time ensure/load and unloads
+        self.loading_text: str | None = None  # banner text while a preload or swap runs
+        self.loading_since: float | None = None  # time.monotonic() when the current load started
         self._lock = threading.RLock()
         self._job_lock = threading.Lock()
         self._engine_job: str | None = None  # "installing" | "updating" | "starting" while one runs
@@ -1416,17 +1863,54 @@ class Core:
         return replace(self.settings)  # a copy: callers edit it, then hand it back to set_settings()
 
     def set_settings(self, s: Settings) -> None:
+        """Save and apply settings. Leaving the built-in engine stops it; models this session pinned that
+        are no longer a role model on the current backend are unloaded in the background (best effort)."""
+        stale = False
+        try:
+            with self._lock:
+                old = self.settings
+                s = replace(s)
+                save_settings(s)
+                self.settings = s
+                self.engine.settings = s
+                self._role_models.clear()
+                if self._residency_changed(old, s):
+                    self._gen += 1
+                    self.both_fit = None
+                keys = ("engine_port", "engine_models_dir", "gpus", "cpu_only", "kv_cache")
+                leaving = old.provider == "engine" and s.provider != "engine"
+                restart = (not leaving and any(getattr(s, k) != getattr(old, k) for k in keys)
+                           and self.engine.running())
+                if leaving or restart:
+                    self._forget_engine_pins()  # the engine takes its pinned models down with it
+                stale = bool(self._stale_pins())
+                if leaving:
+                    self.engine.stop()
+                elif restart:
+                    self.engine.gpu_visible = resolve_gpus(s, self._gpus).visible  # cached detection
+                    self.engine.stop()
+                    self.engine.start()
+        finally:  # an engine restart error still leaves the stale unloads to do
+            if stale:
+                self.unload_thread = threading.Thread(target=self._unload_stale, name="unload-stale",
+                                                      daemon=True)
+                self.unload_thread.start()
+
+    def update_settings(self, edit: Callable[[Settings], Settings | None]) -> tuple[Settings, Settings]:
+        """Read-modify-write of the settings under the settings lock, so a concurrent writer (GPU
+        detection at engine start) is never overwritten with stale values. Returns (old, new)."""
         with self._lock:
-            old = self.settings
-            s = replace(s)
-            save_settings(s)
-            self.settings = s
-            self.engine.settings = s
-            self._model = None
-            if (s.engine_port, s.engine_models_dir) != (old.engine_port, old.engine_models_dir) \
-                    and self.engine.running():
-                self.engine.stop()
-                self.engine.start()
+            old = self.get_settings()
+            new = self.get_settings()
+            new = edit(new) or new
+            self.set_settings(new)
+            return old, self.get_settings()
+
+    @staticmethod
+    def _residency_changed(old: Settings, new: Settings) -> bool:
+        keys = ("provider", "ollama_url", "num_ctx", "swapping", "gpus", "cpu_only", "kv_cache")
+        roles = tuple(f"{r}_{f}" for r in ROLES for f in ("provider", "model", "think"))
+        return any(getattr(old, k) != getattr(new, k) for k in keys + roles)
 
     # ---- engine lifecycle ----
     @contextlib.contextmanager
@@ -1484,6 +1968,7 @@ class Core:
             if installed and _version_key(latest) <= _version_key(installed):
                 return installed
             was_running = self.engine.running()
+            self._forget_engine_pins()
             self.engine.stop()
             try:
                 self._install(latest, progress, phase)
@@ -1494,19 +1979,109 @@ class Core:
                 raise
             self.engine.start()
         with self._lock:
-            self._model = None
+            self._role_models.clear()
         return latest
+
+    def gpus(self) -> list[GpuInfo]:
+        """The GPUs found by the last detection (empty before the engine first starts)."""
+        return list(self._gpus)
+
+    def _apply_gpus(self) -> None:
+        """Detect GPUs, resolve which the engine may use, apply first-run role defaults, tell the engine."""
+        detected = self._detect()
+        with self._lock:
+            self._gpus = detected
+            choice = resolve_gpus(self.settings, detected)
+            s = choice.settings
+            if not s.roles_set:
+                vis = set((choice.visible or "").split(","))
+                gb = sum(g.vram_mb for g in detected if g.uuid in vis) / 1024
+                s.thorough_model, s.quick_model = default_roles(gb)
+                s.roles_set = True
+            if s != self.settings:
+                if self._residency_changed(self.settings, s):
+                    self._gen += 1
+                    self.both_fit = None
+                save_settings(s)
+                self.settings = s
+                self.engine.settings = s
+                self._role_models.clear()
+            self.engine.gpu_visible = choice.visible
+            self.gpu_notices = self.gpu_notices + [n for n in choice.notices if n not in self.gpu_notices]
 
     def start_engine(self) -> str:
         with self._engine_op("starting"):
+            self._apply_gpus()
             url = self.engine.start()
         with self._lock:
-            self._model = None
+            self._role_models.clear()
         return url
 
+    @property
+    def notices(self) -> list[str]:
+        """What the status banner shows below the status line: GPU notices, then the current load notices."""
+        return [*self.gpu_notices, *self.load_notices]
+
     def shutdown(self) -> None:
+        """Unload, from an external Ollama, the role models and every model this session pinned there
+        (best effort, 2 s limits); stop our engine (it takes its models down with it); close the library."""
+        s = self.settings
+        with self._lock:
+            by_base: dict[str, set[str]] = {}
+            for (base, model), kind in self._pinned.items():
+                if kind != "engine":
+                    by_base.setdefault(base, set()).add(model)
+            if s.provider == "ollama":
+                by_base.setdefault(s.ollama_url.rstrip("/"), set()).update(self._local_role_models())
+        for base, names in by_base.items():
+            self._unload_models(base, names)
         self.engine.stop()
         self.library.close()
+
+    # ---- pinned models (keep_alive -1) ----
+    def _pin(self, base: str, model: str, kind: str) -> None:
+        with self._lock:
+            self._pinned[(base, model)] = kind
+
+    def _forget_engine_pins(self) -> None:
+        """The engine is stopping or restarting: the models it had pinned go with it."""
+        with self._lock:
+            self._pinned = {k: v for k, v in self._pinned.items() if v != "engine"}
+
+    def _stale_pins(self) -> list[tuple[str, str]]:
+        """Pinned (base, model) pairs that are no longer a local role model on the current backend."""
+        with self._lock:
+            base = self._base_url()
+            want = set(self._local_role_models())
+            return [p for p in self._pinned if p[0] != base or p[1] not in want]
+
+    def _unload_stale(self) -> None:
+        """Background, best effort: unload the stale pins. Holds the slots lock, so it never races a
+        preload or an ask-time load, and re-checks staleness then (settings may have changed back)."""
+        with self._slots_lock:
+            with self._lock:
+                stale = self._stale_pins()
+                for p in stale:
+                    self._pinned.pop(p, None)
+            by_base: dict[str, set[str]] = {}
+            for base, model in stale:
+                by_base.setdefault(base, set()).add(model)
+            for base, names in by_base.items():
+                self._unload_models(base, names)
+
+    @staticmethod
+    def _unload_models(base: str, names: set[str], timeout: float = 2) -> None:
+        """Unload each of `names` (tagged) that /api/ps on `base` reports loaded. Best effort."""
+        try:
+            r = requests.get(base + "/api/ps", timeout=timeout)
+            r.raise_for_status()
+            loaded = [m.get("name") or m.get("model") or "" for m in r.json().get("models", [])]
+        except (requests.RequestException, ValueError, AttributeError):
+            return
+        for name in loaded:
+            if name in names:
+                with contextlib.suppress(requests.RequestException):
+                    requests.post(base + "/api/generate", json={"model": name, "keep_alive": 0}, timeout=timeout)
 
     # ---- status / models ----
     def _base_url(self) -> str | None:
@@ -1514,16 +2089,57 @@ class Core:
         if s.provider == "engine":
             return self.engine.url if self.engine.running() else None
         if s.provider == "ollama":
-            return s.ollama_url
+            return s.ollama_url.rstrip("/")
         return None
 
     def models(self) -> "Models":
-        if self.settings.provider == "cloud":
-            raise EngineError("Models are managed by your cloud provider.")
         base = self._base_url()
         if base is None:
             raise EngineError(self.status().text)
         return Models(base)
+
+    def _local_role_models(self) -> list[str]:
+        """Distinct models of the roles that run on the local backend, in role order."""
+        out: list[str] = []
+        for r in ROLES:
+            provider, model, _ = role(self.settings, r)
+            if provider not in CLOUD_IDS and model and _tagged(model) not in out:
+                out.append(_tagged(model))
+        return out
+
+    def _installed_names(self, base: str, timeout: float = STATUS_TIMEOUT) -> set[str] | None:
+        """Installed model names, or None when the backend can't be reached."""
+        try:
+            r = requests.get(base + "/api/tags", timeout=timeout)
+            r.raise_for_status()
+            return {m.get("name") or m.get("model") or "" for m in r.json().get("models", [])}
+        except (requests.RequestException, ValueError):
+            return None
+
+    @staticmethod
+    def _is_installed(model: str, names: set[str]) -> bool:
+        return _tagged(model) in names or model in names
+
+    def _capabilities(self, base: str, model: str, timeout: float = STATUS_TIMEOUT) -> list[str] | None:
+        """/api/show capabilities, cached per model name; None when unknown (not cached)."""
+        if model in self._caps:
+            return self._caps[model]
+        try:
+            r = requests.post(base + "/api/show", json={"model": model}, timeout=timeout)
+            r.raise_for_status()
+            caps = list(r.json().get("capabilities") or [])
+        except (requests.RequestException, ValueError, AttributeError):
+            return None
+        self._caps[model] = caps
+        return caps
+
+    def missing_role_models(self) -> list[str]:
+        """Local role models that aren't installed, in role order. Empty when the backend is unknown."""
+        base = self._base_url()
+        names = self._installed_names(base) if base else None
+        if names is None:
+            return []
+        return [m for m in self._local_role_models() if not self._is_installed(m, names)]
 
     def status(self) -> Status:
         try:
@@ -1533,48 +2149,55 @@ class Core:
 
     def _status(self) -> Status:
         s = self.settings
-        if s.provider == "cloud":
-            try:
-                key = keyring.get_password("SmolAgent", "cloud_api_key")
-            except Exception:
-                key = None
-            if not key or not s.cloud_model:
-                return Status(False, "Add your API key in Settings.")
-            return Status(True, f"Cloud · {s.cloud_model}")
-        if s.provider == "engine":
-            busy = self._install_text
-            if busy is not None and not self.engine.running():
-                return Status(False, busy)
-            if self.engine.installed_version() is None:
-                return Status(False, NO_ENGINE_TEXT)
-            base = self._base_url()
-            if base is None:
-                return Status(False, ENGINE_STARTING_TEXT if self._engine_job == "starting" else ENGINE_STOPPED_TEXT)
-            model, label = s.engine_model, "Engine ready"
-        else:
-            base, model, label = s.ollama_url.rstrip("/"), s.ollama_model, "Ollama"
-            try:
-                requests.get(base + "/api/version", timeout=STATUS_TIMEOUT).raise_for_status()
-            except requests.RequestException:
-                return Status(False, f"Can't reach Ollama at {s.ollama_url}. Start it, or switch to Built-in engine.")
-        try:
-            r = requests.get(base + "/api/tags", timeout=STATUS_TIMEOUT)
-            r.raise_for_status()
-            names = {m.get("name") or m.get("model") or "" for m in r.json().get("models", [])}
-        except (requests.RequestException, ValueError):
+        roles = {r: role(s, r) for r in ROLES}
+        local = [r for r in ROLES if roles[r][0] not in CLOUD_IDS]
+        base, label = None, "Cloud"
+        if local:
             if s.provider == "engine":
-                return Status(False, ENGINE_STOPPED_TEXT)
-            return Status(False, f"Can't reach Ollama at {s.ollama_url}. Start it, or switch to Built-in engine.")
-        if not model or not ({model, f"{model}:latest"} & names):
-            return Status(False, NO_MODEL_TEXT)
-        try:
-            r = requests.post(base + "/api/show", json={"model": model}, timeout=STATUS_TIMEOUT)
-            r.raise_for_status()
-            if "tools" not in (r.json().get("capabilities") or []):
-                return Status(False, NO_TOOLS_WARNING)
-        except (requests.RequestException, ValueError):
-            pass  # unknown capabilities: don't block the user
-        return Status(True, f"{label} · {model} · {base}")
+                label = "Engine ready"
+                busy = self._install_text
+                if busy is not None and not self.engine.running():
+                    return Status(False, busy)
+                if self.engine.installed_version() is None:
+                    return Status(False, NO_ENGINE_TEXT)
+                base = self._base_url()
+                if base is None:
+                    return Status(False, ENGINE_STARTING_TEXT if self._engine_job == "starting"
+                                  else ENGINE_STOPPED_TEXT)
+            else:
+                label = "Ollama"
+                base = s.ollama_url.rstrip("/")
+                try:
+                    requests.get(base + "/api/version", timeout=STATUS_TIMEOUT).raise_for_status()
+                except requests.RequestException:
+                    return Status(False, f"Can't reach Ollama at {s.ollama_url}. "
+                                         "Start it, or switch to Built-in engine.")
+        for r in ROLES:
+            provider = roles[r][0]
+            if provider in CLOUD_IDS and not cloud_key(provider):
+                return Status(False, f"Add your {CLOUD_PROVIDERS[provider].label} API key in Settings.")
+        loading, since = self.loading_text, self.loading_since
+        if loading:
+            return Status(False, loading if since is None else f"{loading} {time.monotonic() - since:.1f} s")
+        if base is not None:
+            names = self._installed_names(base)
+            if names is None:
+                if s.provider == "engine":
+                    return Status(False, ENGINE_STOPPED_TEXT)
+                return Status(False, f"Can't reach Ollama at {s.ollama_url}. Start it, or switch to Built-in engine.")
+            missing = [m for m in self._local_role_models() if not self._is_installed(m, names)]
+            if missing:
+                return Status(False, f"Not installed: {', '.join(missing)}. Click Pull role models.")
+            for m in self._local_role_models():
+                caps = self._capabilities(base, m)
+                if caps is not None and "tools" not in caps:  # unknown capabilities: don't block the user
+                    return Status(False, f"{m}: {NO_TOOLS_WARNING}")
+        parts = []
+        for r in ROLES:
+            provider, model, _ = roles[r]
+            shown = model if provider not in CLOUD_IDS else f"{CLOUD_PROVIDERS[provider].label} {model}"
+            parts.append(f"{r.capitalize()} {shown}")
+        return Status(True, " · ".join([label, *parts]))
 
     # ---- library ----
     def index_folder(self, folder: str, progress: Callable[[str, int, int], None] | None = None) -> IndexReport:
@@ -1583,44 +2206,215 @@ class Core:
     def library_stats(self) -> dict:
         return self.library.stats()
 
+    # ---- roles: preload ----
+    def _slots(self, base: str, s: Settings | None = None) -> "RoleSlots":
+        s = s or self.settings
+        gpu = self.engine.gpu_visible not in (None, "-1") if s.provider == "engine" else False
+        return RoleSlots(Models(base), s.num_ctx, gpu)
+
+    def _set_loading(self, text: str | None) -> None:
+        """Banner text for a load in progress (status() adds the elapsed seconds), or None when done."""
+        if text is None:
+            self.loading_text = None
+            self.loading_since = None
+        else:
+            self.loading_since = time.monotonic()
+            self.loading_text = text
+
+    def _add_load_notice(self, text: str) -> None:
+        """Add one load notice, de-duplicated; a slow-load hint replaces the previous one."""
+        slow = text.startswith(SLOW_NOTICE_PREFIX)
+        notes = [n for n in self.load_notices if not (slow and n.startswith(SLOW_NOTICE_PREFIX))]
+        self.load_notices = notes if text in notes else notes + [text]
+
+    @staticmethod
+    def _role_targets(s: Settings) -> dict[str, str | None]:
+        """role -> tagged local model, or None for a cloud role."""
+        return {r: _tagged(role(s, r)[1]) if role(s, r)[0] not in CLOUD_IDS else None for r in ROLES}
+
+    @staticmethod
+    def _roles_label(targets: dict[str, str | None], model: str) -> str:
+        """"Thorough", "Quick" or "Thorough and Quick": the roles that use `model`."""
+        return " and ".join(r.capitalize() for r in ROLES if targets[r] == model)
+
+    def _spill_notices(self, slots: "RoleSlots", resident: list[str], targets: dict[str, str | None]) -> list[str]:
+        """A notice for each resident role model that runs partly on the CPU (GPUs in use only)."""
+        if not slots.gpu or not resident:
+            return []
+        try:
+            loaded = {m.name: m for m in slots.models.loaded()}
+        except (ModelError, requests.RequestException, ValueError):
+            return []
+        out = []
+        for m in resident:
+            got = loaded.get(m)
+            if got is not None and got.size_vram < got.size:
+                out.append(f"{self._roles_label(targets, m)} model ({m}) doesn't fully fit in VRAM; "
+                           "part of it runs on the CPU (slower).")
+        return out
+
+    def preload_roles(self) -> "SlotReport | None":
+        """Load the role models and pin them. None (nothing done) when there's no local role or the
+        backend can't be reached; failures become a notice, never an exception. Each call replaces the
+        load notices with its own."""
+        with self._lock:  # settings, generation and backend read together, before waiting for the slots
+            s, gen, base = self.settings, self._gen, self._base_url()
+        targets = self._role_targets(s)
+        thorough, quick = targets[ROLES[0]], targets[ROLES[1]]
+        with self._slots_lock:  # ask() waits for us instead of racing our loads
+            if base is None or (thorough is None and quick is None):
+                self.both_fit = None
+                self.load_notices = []
+                return None
+            for m in (thorough, quick):
+                if m is not None:
+                    self._pin(base, m, s.provider)
+            first = thorough or quick
+            self._set_loading(f"Loading {self._roles_label(targets, first)} ({first})…")
+            slots = self._slots(base, s)
+            try:
+                report = slots.preload(thorough, quick, s.swapping, on_load=lambda m: self._set_loading(
+                    f"Loading {self._roles_label(targets, m)} ({m})…"))
+            except requests.ConnectionError:
+                self.both_fit = None
+                self.load_notices = []
+                return None  # backend not reachable (yet): status() says so
+            except (ModelError, requests.RequestException) as e:
+                self.both_fit = None
+                self.load_notices = [f"Couldn't load the role models: {_one_line(e)}"]
+                return None
+            finally:
+                self._set_loading(None)
+            self.load_times = {r: report.load_s[m] for r, m in zip(ROLES, (thorough, quick))
+                               if m in report.load_s}
+            self.both_fit = report.both_fit if gen == self._gen else None  # settings changed meanwhile
+            notes = list(dict.fromkeys(report.notices + self._spill_notices(slots, report.resident, targets)))
+            self.load_notices = notes
+            return report
+
+    def preload_async(self) -> threading.Thread:
+        """preload_roles() on a daemon thread, skipped while a local role model isn't installed (never
+        load what isn't there: the status line offers the pull). Returns the thread."""
+        def run() -> None:
+            try:
+                if not self.missing_role_models():
+                    self.preload_roles()
+            except Exception as e:  # a background preload must never take the app down
+                print(f"model preload failed: {_one_line(e)}", file=sys.stderr)
+
+        t = threading.Thread(target=run, name="role-preload", daemon=True)
+        self.preload_thread = t
+        t.start()
+        return t
+
+    def model_pulled(self, name: str) -> threading.Thread | None:
+        """A model was just pulled: forget its cached capabilities. Only when it is one of the local role
+        models, preload the roles (once none is missing, a pull of the last missing role model loads both,
+        so role switches don't reload). Any other pull leaves the loaded models alone (R24)."""
+        with self._lock:
+            for n in (name, _tagged(name), name.removesuffix(":latest")):
+                self._caps.pop(n, None)
+            is_role_model = _tagged(name) in self._local_role_models()
+        return self.preload_async() if is_role_model else None
+
     # ---- chat ----
     def new_session(self) -> ChatSession:
         return ChatSession()
 
-    def _get_model(self) -> Model:
-        """The injected model, else one built for the current provider. Never builds an engine model
-        without a running engine (that would silently fall back to the user's own Ollama). The cached
-        model is reused only while the base URL it was built against is still the live one."""
-        if self._injected is not None:
-            return self._injected
+    def _model_for(self, role_name: str, base: str | None, can_think: bool, model_name: str | None = None) -> Model:
+        """The chat model for a role, cached by (role, provider, backend url, model, think, can_think)."""
+        s = self.settings
+        if model_name is not None:
+            s = replace(s, **{f"{role_name}_model": model_name})
+        provider, model, think = role(s, role_name)
+        key = (role_name, provider, base, model, think, can_think)
         with self._lock:
-            s = self.settings
-            url = None
-            if s.provider == "engine":
-                url = self._base_url()  # read once; used for both the check and the build
-                if url is None:
-                    raise EngineError(self.status().text)
-            if self._model is not None and self._model_key == (s.provider, url):
-                return self._model
-            st = self.status()
-            if not st.ok:
-                raise EngineError(st.text)
-            self._model = build_model(s, url)
-            self._model_key = (s.provider, url)
-            return self._model
+            hit = self._role_models.get(role_name)
+            if hit is not None and hit[0] == key:
+                return hit[1]
+            m = build_model(s, role_name, base, can_think)
+            self._role_models[role_name] = (key, m)
+            return m
 
-    def ask(self, question: str, session: ChatSession) -> Iterator[Event]:
+    def _header(self, role_name: str, can_think: bool) -> str:
+        provider, model, think = role(self.settings, role_name)
+        head = role_name.capitalize()
+        if provider in CLOUD_IDS:
+            return f"{head} · {CLOUD_PROVIDERS[provider].label} · {model}"
+        return f"{head} · {model} · thinking {'on' if think and can_think else 'off'}"
+
+    def _prepare(self, role_name: str) -> tuple[Model, str]:
+        """(model, answer header) for a role, with its model loaded. Raises EngineError / CloudError /
+        ModelError / requests errors; ask() turns them into one error event."""
+        s = self.settings
+        provider, model, think = role(s, role_name)
+        if provider in CLOUD_IDS:
+            if not cloud_key(provider):
+                raise CloudError(f"No {CLOUD_PROVIDERS[provider].label} API key set. Add an API key in Settings.")
+            if self._injected.get(role_name) is not None:
+                return self._injected[role_name], self._header(role_name, False)
+            return self._model_for(role_name, None, False), self._header(role_name, False)
+        if self._injected.get(role_name) is not None:
+            return self._injected[role_name], self._header(role_name, False)
+        # Never build a local model without a reachable backend: LiteLLM would fall back to the
+        # user's own Ollama on port 11434.
+        base = self._base_url()
+        if base is None:
+            raise EngineError(self.status().text)
+        names = self._installed_names(base, 10)
+        if names is None:
+            raise EngineError(self.status().text)
+        if not self._is_installed(model, names):
+            raise EngineError(f"Not installed: {model}. Click Pull role models.")
+        caps = self._capabilities(base, model, 10)
+        if caps is not None and "tools" not in caps:
+            raise EngineError(f"{model}: {NO_TOOLS_WARNING}")
+        can_think = caps is not None and "thinking" in caps
+        other = ROLES[1] if role_name == ROLES[0] else ROLES[0]
+        o_provider, o_model, o_think = role(s, other)
+        o_local = _tagged(o_model) if o_provider not in CLOUD_IDS and not self._injected.get(other) else None
+        want = _tagged(model)
+        with self._slots_lock:  # waits for an in-flight preload; its loads are then simply present
+            # Safety net: whether both role models fit is unknown (no preload since the roles changed),
+            # so find out once, the same way, instead of swapping blind on every role switch.
+            if (self.both_fit is None and o_local is not None and o_local != want
+                    and self._safety_gen != self._gen and self._is_installed(o_local, names)):
+                self._safety_gen = self._gen
+                self.preload_roles()  # re-entrant: _slots_lock is an RLock
+            self._set_loading(f"Loading {role_name.capitalize()} ({want})…")
+            try:
+                ens = self._slots(base, s).ensure(want, o_local, s.swapping, bool(self.both_fit))
+            finally:
+                self._set_loading(None)
+            self._pin(base, ens.model, s.provider)  # loaded now, or by the chat request (keep_alive -1)
+            if ens.load_s is not None:
+                self.load_times[role_name] = ens.load_s
+                if s.swapping and ens.load_s > SLOW_LOAD_S:
+                    self._add_load_notice(slow_load_notice(ens.load_s))
+        if ens.fallback:
+            used = other
+            used_caps = self._capabilities(base, ens.model, 10)
+            used_think = used_caps is not None and "thinking" in used_caps
+            chat = self._model_for(used, base, used_think, ens.model)
+            return chat, (f"{role_name.capitalize()} model isn't loaded; answered with {used.capitalize()} "
+                          f"({ens.model}), thinking {'on' if o_think and used_think else 'off'}.")
+        return self._model_for(role_name, base, can_think), self._header(role_name, can_think)
+
+    def ask(self, question: str, session: ChatSession, mode: str = "auto") -> Iterator[Event]:
         if not self.library.page_counts():
             yield Event("error", EMPTY_LIBRARY_TEXT)
             return
+        role_name = route(question, mode)
         try:
-            model = self._get_model()
-        except EngineError as e:
+            model, header = self._prepare(role_name)
+        except (EngineError, CloudError) as e:
             yield Event("error", str(e))
             return
+        except (ModelError, requests.RequestException) as e:
+            yield Event("error", f"Couldn't load the {role_name.capitalize()} model: {_one_line(e)}")
+            return
         except Exception as e:
-            yield Event("error", f"Couldn't get an answer from the model: {_one_line(e)}. "
-                                 "Check Settings → Test connection.")
+            yield Event("error", self._answer_error(role_name, e))
             return
         try:
             if session.agent is None:
@@ -1638,10 +2432,16 @@ class Core:
                     answer = str(item.output)
             if answer is None:
                 raise RuntimeError("the model gave no answer")
-            yield Event("answer", answer, self._pages_for(answer))
+            yield Event("answer", answer, self._pages_for(answer), header)
         except Exception as e:
-            yield Event("error", f"Couldn't get an answer from the model: {_one_line(e)}. "
-                                 "Check Settings → Test connection.")
+            yield Event("error", self._answer_error(role_name, e))
+
+    def _answer_error(self, role_name: str, e: BaseException) -> str:
+        """One line for a failed answer; a cloud role whose key was rejected says what to do about it."""
+        provider = role(self.settings, role_name)[0]
+        if provider in CLOUD_IDS and is_auth_error(e):
+            return cloud_key_rejected_text(provider)
+        return f"Couldn't get an answer from the model: {_one_line(e)}. Check Settings → Test connection."
 
     @staticmethod
     def _step_text(call: "ToolCall") -> str | None:
@@ -1678,7 +2478,15 @@ THEMES = {
     "Ocean": gr.themes.Ocean,
     "Monochrome": gr.themes.Monochrome,
 }
-PROVIDER_LABELS = {"Built-in engine": "engine", "External Ollama": "ollama", "Cloud": "cloud"}
+PROVIDER_LABELS = {"Built-in engine": "engine", "External Ollama": "ollama"}  # local backends only
+ROLE_PROVIDERS = [("Local", "local")] + [(CLOUD_PROVIDERS[c].label, c) for c in CLOUD_IDS]
+CHAT_MODES = ["Auto", "Quick", "Thorough"]
+EXPERIMENTAL = " (experimental)"
+SLOW_LOAD_S = 20
+SAVE_KEYS = ("backend", "port", "models_dir", "ollama_url", "num_ctx", "kv_cache", "gpus", "cpu_only",
+                 "thorough_provider", "thorough_model", "thorough_think",
+                 "quick_provider", "quick_model", "quick_think",
+                 "swapping", "theme", "anthropic_key", "openai_key", "gemini_key")
 GPU_NOTE = "Both engines share your GPU. Large models in both at once can slow each other down."
 MODELS_DIR_NOTE = "Pointing this at your normal Ollama folder shares models: deleting here deletes there too."
 STATUS_FAST, STATUS_SLOW = 3, 30  # seconds between status checks: while not ok / once ready
@@ -1737,8 +2545,10 @@ def _steps_title(searched: int, read: int) -> str:
             f"read {read} {'page' if read == 1 else 'pages'}")
 
 
-def chat_send(core: Core, question: str, chat: ChatState | None) -> Iterator[tuple[list, str, ChatState]]:
-    """Stream one question: steps in a collapsible message, then the answer, then the page gallery."""
+def chat_send(core: Core, question: str, chat: ChatState | None,
+              mode: str = "auto") -> Iterator[tuple[list, str, ChatState]]:
+    """Stream one question: steps in a collapsible message, then the answer (headed by who answered),
+    then the page gallery. mode is auto | quick | thorough (any case)."""
     if chat is None:
         chat = ChatState(core.new_session())
     q = (question or "").strip()
@@ -1751,7 +2561,7 @@ def chat_send(core: Core, question: str, chat: ChatState | None) -> Iterator[tup
     lines: list[str] = []
     searched = read = 0
     yield list(msgs), "", chat
-    for ev in core.ask(q, chat.session):
+    for ev in core.ask(q, chat.session, (mode or "auto").lower()):
         if ev.kind == "step":
             searched += ev.text.startswith("searched")
             read += ev.text.startswith("read ")
@@ -1767,7 +2577,8 @@ def chat_send(core: Core, question: str, chat: ChatState | None) -> Iterator[tup
             if ev.kind == "error":
                 msgs.append({"role": "assistant", "content": f"⚠️ {ev.text}"})
             else:
-                msgs.append({"role": "assistant", "content": ev.text})
+                head = f"*{ev.header}*\n\n" if ev.header else ""
+                msgs.append({"role": "assistant", "content": head + ev.text})
                 if ev.pages:
                     shots = [(str(png), f"{f} p.{p}") for f, p, png in ev.pages]
                     msgs.append({"role": "assistant", "content": gr.Gallery(shots, columns=6, height="auto")})
@@ -1836,6 +2647,7 @@ class PullManager:
                         self.message += f" {NO_TOOLS_WARNING}"
                 except requests.RequestException:
                     pass  # capabilities unknown: don't alarm the user
+                self.core.model_pulled(name)  # preloads the roles once none is missing
         except (ModelError, EngineError) as e:
             self.message = f"Pull failed: {_one_line(e)}"
         except Exception as e:
@@ -1859,14 +2671,16 @@ def pull_view(core: Core, pulls: PullManager):
 
 
 def status_view(core: Core, pulls: PullManager) -> tuple[str, bool, float]:
-    """(status line, show the Pull recommended button, seconds until the next check)."""
+    """(status line, show the Pull role models button, seconds until the next check)."""
     st = core.status()
     text = st.text
     if pulls.active():
         text += f" · pulling {pulls.name} {pulls.percent()}%"
     elif pulls.message and not st.ok:
         text += f"\n\n{pulls.message}"
-    show = st.text == NO_MODEL_TEXT and not pulls.active()
+    for note in core.notices:
+        text += f"\n\nℹ {note}"
+    show = bool(core.missing_role_models()) and not pulls.active()
     return text, show, STATUS_SLOW if st.ok and not pulls.active() else STATUS_FAST
 
 
@@ -1973,8 +2787,13 @@ def index_run(core: Core, folder: str) -> Iterator[tuple[str, str, str]]:
 
 # ---- models ----
 def installed_rows(core: Core) -> list[list[str]]:
+    """Name, size, tools mark. A Hugging Face model without confirmed tool support is marked experimental."""
     marks = {True: "✓", False: "✗", None: "?"}
-    return [[m.name, f"{m.size_bytes / 1e9:.2f}", marks[m.tools]] for m in core.models().installed()]
+    rows = []
+    for m in core.models().installed():
+        name = m.name + (EXPERIMENTAL if m.name.startswith("hf.co/") and m.tools is not True else "")
+        rows.append([name, f"{m.size_bytes / 1e9:.2f}", marks[m.tools]])
+    return rows
 
 
 def installed_view(core: Core) -> tuple[list[list[str]], str]:
@@ -1995,18 +2814,29 @@ def search_models(core: Core, query: str) -> tuple[list[list[str]], str]:
     return [[m.name, ", ".join(m.sizes), m.description] for m in found], ""
 
 
-def use_model(core: Core, name: str) -> str:
+def _plain_model_name(name: str) -> str:
+    """A table cell back to the real model name (drops the experimental suffix)."""
+    name = (name or "").strip()
+    return name[:-len(EXPERIMENTAL)] if name.endswith(EXPERIMENTAL) else name
+
+
+def use_model(core: Core, name: str, role_name: str) -> str:
+    """Point one role (thorough | quick) at an installed local model."""
+    name = _plain_model_name(name)
     if not name:
         return "Click a row in the table first."
-    s = core.get_settings()
-    if s.provider == "cloud":
-        return "Models are managed by your cloud provider."
-    if s.provider == "ollama":
-        s.ollama_model = name
-    else:
-        s.engine_model = name
-    core.set_settings(s)
-    return f"Using {name}."
+    if role_name not in ROLES:
+        return f"Unknown role: {role_name}."
+
+    def edit(s: Settings) -> None:
+        setattr(s, f"{role_name}_provider", "local")
+        setattr(s, f"{role_name}_model", name)
+        s.roles_set = True
+
+    old, new = core.update_settings(edit)
+    if role(old, role_name)[:2] != role(new, role_name)[:2]:  # same model again: nothing to reload (R24)
+        core.preload_async()  # load both roles now, so the first role switch doesn't reload
+    return f"{role_name.capitalize()} now uses {name}."
 
 
 def delete_model(core: Core, name: str) -> str:
@@ -2020,30 +2850,195 @@ def delete_model(core: Core, name: str) -> str:
 
 
 # ---- settings / engine ----
-def save_ui_settings(core: Core, provider: str, port, models_dir: str, ollama_url: str, ollama_model: str,
-                     cloud_model: str, api_key: str, theme: str) -> tuple[str, str]:
-    """Save form values. Returns (message, new value for the key box: always empty)."""
+def gpu_choices(core: Core) -> list[tuple[str, str]]:
+    """(label, uuid) for each GPU found by the last detection."""
+    out = []
+    for g in core.gpus():
+        pcie = f"PCIe {g.pcie_gen}.0 x{g.pcie_width}" if "?" not in (g.pcie_gen, g.pcie_width) else "PCIe ?"
+        out.append((f"{g.name} · {round(g.vram_mb / 1024)} GB · {pcie}" + (" · 🖥" if g.display else ""), g.uuid))
+    return out
+
+
+def gpu_view(core: Core) -> tuple[list[tuple[str, str]], list[str], str]:
+    """(choices, ticked uuids, note) for the GPU picker."""
+    choices = gpu_choices(core)
     s = core.get_settings()
-    s.provider = PROVIDER_LABELS.get(provider, s.provider)
-    s.engine_port = int(port or s.engine_port)
-    s.engine_models_dir = (models_dir or "").strip()
-    s.ollama_url = (ollama_url or "").strip() or s.ollama_url
-    s.ollama_model = (ollama_model or "").strip() or s.ollama_model
-    s.cloud_model = (cloud_model or "").strip()
-    s.theme = theme if theme in THEMES else s.theme
-    notes = []
-    key = (api_key or "").strip()
+    present = [u for _, u in choices]
+    ticked = present if s.gpus is None else [u for u in present if u in s.gpus]
+    note = "" if choices else "No NVIDIA GPU found yet. GPUs are detected when the engine starts."
+    return choices, ticked, note
+
+
+def preset_values(name: str) -> dict:
+    """Role fields (save_ui_settings keys) for preset A, B or C."""
+    s = apply_preset(Settings(), name)
+    return {f"{r}_{f}": v for r in ROLES for f, v in zip(("provider", "model", "think"), role(s, r))}
+
+
+def preset_b_interactive(swapping: bool) -> bool:
+    """Preset B puts two big models side by side, which only works with swapping on."""
+    return bool(swapping)
+
+
+def load_times_md(core: Core) -> str:
+    """Settings: each role's last load time, then the current fit / load notices (as in the Chat banner)."""
+    times = dict(core.load_times)  # a copy: an ask may record a load time while we read
+    lines = [f"{r.capitalize()}: {times[r]:.1f} s" for r in ROLES if r in times]
+    if not lines:
+        lines = ["Load times show here once the role models have loaded."]
+    notes = [n for n in core.load_notices if not n.startswith(SLOW_NOTICE_PREFIX)]
+    if core.get_settings().swapping and times and max(times.values()) > SLOW_LOAD_S:
+        notes.append(slow_load_notice(max(times.values())))
+    return "\n\n".join(lines + [f"ℹ {n}" for n in notes])
+
+
+def role_model_choices(core: Core, provider: str) -> list[str]:
+    """Models a role can use: installed ones for local, the key's models for a cloud provider."""
+    if provider == "local":
+        try:
+            return [m.name for m in core.models().installed()]
+        except (EngineError, requests.RequestException):
+            return []
+    key = cloud_key(provider) if provider in CLOUD_IDS else None
+    if not key:
+        return []
+    try:
+        return list_cloud_models(provider, key)
+    except CloudError:
+        return []
+
+
+def cloud_test(core: Core, provider: str, key: str) -> tuple[str, list[str]]:
+    """Store a typed key, then list the provider's models. Returns (message, models)."""
+    label = CLOUD_PROVIDERS[provider].label
+    key = (key or "").strip()
     if key:
         try:
-            keyring.set_password("SmolAgent", "cloud_api_key", key)
-            notes.append("API key stored in the system keyring.")
-        except Exception as e:
-            notes.append(f"Couldn't store the API key: {_one_line(e)}")
+            set_cloud_key(provider, key)
+        except Exception as e:  # noqa: BLE001 - keyring backends raise assorted errors
+            return f"Couldn't store the {label} key: {_one_line(e)}", []
+    else:
+        key = cloud_key(provider) or ""
+    if not key:
+        return f"Paste your {label} API key first.", []
     try:
-        core.set_settings(s)
+        models = list_cloud_models(provider, key)
+    except CloudError as e:
+        return str(e), []
+    return f"Connected · {len(models)} models", models
+
+
+def _apply_form(s: Settings, v: dict, present: list[str], notes: list[str]) -> None:
+    """Edit `s` in place from the Settings form values `v` (see save_ui_settings); notes collect messages."""
+    old = replace(s)
+    if "backend" in v:
+        s.provider = PROVIDER_LABELS.get(v["backend"], v["backend"]) if v["backend"] else s.provider
+        if s.provider not in PROVIDER_LABELS.values():
+            s.provider = old.provider
+    for key, attr in (("port", "engine_port"), ("num_ctx", "num_ctx")):
+        try:
+            if v.get(key):
+                setattr(s, attr, int(v[key]))
+        except (TypeError, ValueError):
+            notes.append(f"Ignored {key.replace('_', ' ')}: {v[key]!r} isn't a number.")
+    if "models_dir" in v:
+        s.engine_models_dir = (v["models_dir"] or "").strip()
+    if (v.get("ollama_url") or "").strip():
+        s.ollama_url = v["ollama_url"].strip()
+    if v.get("kv_cache") in ("f16", "q8_0"):
+        s.kv_cache = v["kv_cache"]
+    if "cpu_only" in v:
+        s.cpu_only = bool(v["cpu_only"])
+    # Only the GPUs the form actually showed take its ticks; one it never rendered (detected after the
+    # page loaded) keeps its saved state, so nothing rendered means nothing changes.
+    shown = [u for u in present if u in (v.get("gpus_rendered", present) or [])]
+    if "gpus" in v and shown:
+        current = present if s.gpus is None else s.gpus
+        form = v["gpus"] or []
+        ticked = [u for u in present if (u in form if u in shown else u in current)]
+        absent = [u for u in (s.gpus or []) if u not in present]  # a reseated card comes back ticked
+        if s.gpus is None and len(ticked) == len(present):
+            s.gpus = None
+        else:
+            s.gpus = ticked + absent
+        if not ticked and not s.cpu_only:
+            s.cpu_only = True
+            notes.append("No GPU ticked, so CPU only is on.")
+    for r in ROLES:
+        provider = v.get(f"{r}_provider")
+        model = (v.get(f"{r}_model") or "").strip()
+        if provider in ("local",) + CLOUD_IDS:
+            if provider != "local" and not model:
+                if provider != role(s, r)[0]:
+                    notes.append(f"{r.capitalize()}: pick a model first.")
+                    continue
+            setattr(s, f"{r}_provider", provider)
+        if model:
+            setattr(s, f"{r}_model", model)
+        if f"{r}_think" in v:
+            setattr(s, f"{r}_think", bool(v[f"{r}_think"]))
+    if "swapping" in v:
+        s.swapping = bool(v["swapping"])
+    if v.get("theme") in THEMES:
+        s.theme = v["theme"]
+    s.roles_set = s.roles_set or any(role(s, r) != role(old, r) for r in ROLES)
+
+
+def save_ui_settings(core: Core, v: dict) -> str:
+    """Save the Settings form. `v` holds SAVE_KEYS, plus "gpus_rendered" (the GPU UUIDs the form showed;
+    missing = every GPU present). A missing key leaves that setting alone and a blank API key keeps the
+    stored one. The form is merged onto the current settings under Core's lock, so a concurrent writer
+    (GPU detection at engine start) isn't overwritten. Returns the message to show."""
+    notes: list[str] = []
+    key_notes: list[str] = []
+    for p in CLOUD_IDS:
+        key = (v.get(f"{p}_key") or "").strip()
+        if key:
+            try:
+                set_cloud_key(p, key)
+                key_notes.append(f"{CLOUD_PROVIDERS[p].label} key stored in the system keyring.")
+            except Exception as e:  # noqa: BLE001
+                key_notes.append(f"Couldn't store the {CLOUD_PROVIDERS[p].label} key: {_one_line(e)}")
+
+    def edit(s: Settings) -> None:
+        notes.clear()
+        _apply_form(s, v, [g.uuid for g in core.gpus()], notes)
+
+    try:
+        old, new = core.update_settings(edit)
     except EngineError as e:
-        return f"Saved, but the engine didn't restart: {e}", ""
-    return " ".join(["Saved."] + notes), ""
+        return " ".join([f"Saved, but the engine didn't restart: {e}"] + notes + key_notes)
+    if Core._residency_changed(old, new):
+        core.preload_async()
+    return " ".join(["Saved."] + notes + key_notes)
+
+
+def saved_key_model_choices(core: Core, v: dict) -> dict[str, list[str] | None]:
+    """After a Save: role -> its provider's live model list, for each role whose form provider is a cloud
+    provider whose key this Save stored (spec §8: the list loads once a key is saved). None = leave the
+    role's list alone (also when the list can't be fetched)."""
+    lists: dict[str, list[str]] = {}
+    out: dict[str, list[str] | None] = {}
+    for r in ROLES:
+        p = v.get(f"{r}_provider")
+        if p in CLOUD_IDS and (v.get(f"{p}_key") or "").strip():
+            if p not in lists:
+                lists[p] = role_model_choices(core, p)
+            out[r] = lists[p] or None
+        else:
+            out[r] = None
+    return out
+
+
+def gpu_refresh(core: Core, rendered: list[str] | None) -> tuple[list[tuple[str, str]], list[str], str, bool,
+                                                                  list[str]] | None:
+    """(choices, ticked, note, cpu only, uuids) to re-render the GPU picker when the detected GPUs differ
+    from the `rendered` ones; None when they match (or `rendered` is unknown)."""
+    present = [g.uuid for g in core.gpus()]
+    if rendered is None or list(rendered) == present:
+        return None
+    choices, ticked, note = gpu_view(core)
+    return choices, ticked, note, core.get_settings().cpu_only, [u for _, u in choices]
 
 
 def engine_info(core: Core) -> str:
@@ -2101,23 +3096,290 @@ def engine_action(core: Core, action: str) -> Iterator[str]:
             yield str(payload)
 
 
+# ---- settings help ----
+SETTINGS_KEYS = SAVE_KEYS + ("presets", "pull", "engine_actions")
+
+
+def _help(short: str, hover: str, what: str, when: str, trade: str) -> tuple[str, str, str]:
+    return short, hover, f"**What it does**\n\n{what}\n\n**When to change it**\n\n{when}\n\n**Trade-offs**\n\n{trade}"
+
+
+HELP: dict[str, tuple[str, str, str]] = {
+    "backend": _help(
+        "Which Ollama answers questions: SmolAgent's own engine, or one you already run.",
+        "Built-in engine is SmolAgent's own private copy of Ollama. It needs no setup and never touches a normal "
+        "Ollama install. External Ollama uses a server you already run, at the address in External Ollama below.",
+        "Chooses where the AI models run. **Built-in engine** is a private Ollama that SmolAgent installs and starts "
+        "by itself. **External Ollama** talks to an Ollama you run yourself.",
+        "Leave it on Built-in engine unless you already keep an Ollama server running and want to share its models.",
+        "The built-in engine needs a one-time download of about 1.5 GB and keeps its models in its own folder. "
+        "External Ollama saves disk space if you already have models, but the GPU choice (including "
+        "CPU only) and KV cache in this window do not apply to it; set those on that server. Context does apply."),
+    "port": _help(
+        "Network port for the built-in engine. 11435 is the default; never 11434.",
+        "The door number the built-in engine listens on, on this PC only. Default 11435. SmolAgent never uses "
+        "11434, which a normal Ollama install owns. Change it only if another program already uses 11435.",
+        "Sets the local network port the built-in engine listens on. It is only reachable from this PC.",
+        "Only if another program already uses 11435, or the engine says the port is busy. Pick a number "
+        "between 11435 and 11460, then Save. The engine restarts by itself.",
+        "Nothing else changes. Do not use 11434: that is the normal Ollama port, and SmolAgent stays away "
+        "from it so both can run side by side."),
+    "models_dir": _help(
+        MODELS_DIR_NOTE,
+        "Where the downloaded AI models live on disk. Blank uses SmolAgent's own folder. Models are large "
+        "(many GB each), so put this on a fast drive with plenty of free space. Pointing it at your normal "
+        "Ollama folder shares models, and deleting here deletes there.",
+        "Chooses the folder the built-in engine keeps its models in. Each model is several GB, up to tens of GB.",
+        "When your system drive is short of space, or to put models on a fast NVMe or SSD drive. "
+        "Then Save. A running engine restarts by itself.",
+        "A fast SSD loads models in seconds; a slow disk can take minutes and makes model swapping painful. "
+        "Pointing it at your normal Ollama folder shares models, but deleting a model here then deletes it there too. "
+        "Models already downloaded are not moved for you."),
+    "ollama_url": _help(
+        "Address of an Ollama you run yourself. Only used with External Ollama.",
+        "The web address of your own Ollama server, for example http://127.0.0.1:11434. Only used when Local "
+        "backend is External Ollama. The built-in engine ignores it.",
+        "Tells SmolAgent where your own Ollama server is. It is used only when Local backend is **External Ollama**.",
+        "Only if your Ollama runs on a different port or on another PC on your network.",
+        "A server on another PC sends your questions across the network. The GPU choice (including CPU "
+        "only) and KV cache in this window do not apply to an external server; Context does."),
+    "num_ctx": _help(
+        "How much text the AI can read at once, in tokens. 32768 is the default.",
+        "How much the AI can hold in its head at once: your question, the manual pages it found and its own "
+        "notes. 32768 (about 24,000 words) is the default. Bigger needs more GPU memory. Lower it if answers "
+        "are slow or the model will not fit.",
+        "Sets the size of the model's working memory, counted in tokens (a token is about three quarters of a "
+        "word). Manual pages pulled in by the search all have to fit in it.",
+        "Lower it (16384) if answers are slow, especially on CPU, or the model no longer fits in GPU memory. "
+        "Raise it only if long searches get cut off.",
+        "More context lets the AI read more manual pages at once, but uses more GPU memory and makes every answer "
+        "slower. Too small and it forgets the pages it just found. Changing it reloads the models."),
+    "kv_cache": _help(
+        "How the model's working memory is stored. f16 is normal; q8_0 uses about half the memory.",
+        "f16 is the normal, most accurate setting. q8_0 shrinks the model's working memory to about half so "
+        "bigger context fits, with a tiny drop in accuracy. It also turns on flash attention.",
+        "The KV cache is the model's working memory while it reads. **f16** stores it at full detail. "
+        "**q8_0** stores it compressed, using about half the GPU memory.",
+        "Leave it on f16. Switch to q8_0 only when a model or the context size does not fit in GPU memory, "
+        "and you would rather compress than shrink them.",
+        "q8_0 frees GPU memory but can very slightly reduce answer quality. It also turns on Ollama's flash "
+        "attention. Changing it restarts the engine."),
+    "gpus": _help(
+        "Tick the GPUs the engine may use. A GPU marked with a screen drives a display.",
+        "Models run only on the ticked graphics cards. Unticked cards are hidden from the engine. A 🖥 mark means "
+        "the card drives a monitor. Leaving a small display card unticked keeps your screen smooth.",
+        "Lists every NVIDIA graphics card found on this PC (name, memory in GB, PCIe speed). "
+        "Models run only on the ticked cards. A model that fits on one card uses one; a bigger one spreads "
+        "across the ticked cards.",
+        "Untick a card that drives your monitors or is too small to help, so the engine leaves it alone. "
+        "Untick everything to run on the CPU only.",
+        "More ticked cards means room for bigger models, but a slow PCIe link (x1 or x4) or a small card "
+        "can drag a spread-out model down. Changing the ticks restarts the engine."),
+    "cpu_only": _help(
+        "Ignore all GPUs and run on the CPU. Much slower.",
+        "Runs the models on the processor and ignores every graphics card. Much slower. Use it only to test, or when a GPU is missing or misbehaving.",
+        "Hides every GPU from the engine so the models run on the CPU and in normal RAM.",
+        "Only when there is no usable NVIDIA GPU, or the GPU driver is giving errors and you need answers anyway.",
+        "Works anywhere but is much slower, and big models need many GB of RAM. Use a small model "
+        "(8B) and a smaller context when running on the CPU."),
+    "thorough_provider": _help(
+        "Where the Thorough role runs: this PC, or a cloud service.",
+        "Thorough is the careful model used for diagnosis and why-questions. Local runs it on this PC with no "
+        "internet. Anthropic, OpenAI or Google Gemini run it in the cloud and need an API key below.",
+        "Picks who answers Thorough questions: **Local** (the engine on this PC) or a cloud provider "
+        "(Anthropic, OpenAI, Google Gemini).",
+        "Switch to a cloud provider when your PC cannot run a big model well. Add that provider's API key "
+        "under Cloud first, press Test, then choose a model.",
+        "Local keeps your questions and manual text on this PC and costs nothing per answer. "
+        "Cloud answers can be better but send your question and the manual pages found to that company, "
+        "and cost money per answer."),
+    "thorough_model": _help(
+        "The model for Thorough questions. Bigger is slower but more careful.",
+        "The AI model used for diagnosis, fault codes and why-questions. Bigger models reason better but are "
+        "slower and need more GPU memory. A preset button above fills this in for you.",
+        "Names the model that answers Thorough questions. Local models are the ones you have downloaded; "
+        "for a cloud provider, press Test on its key to list its models.",
+        "Use a preset button for a sensible pick. Change by hand to try another model you have downloaded.",
+        "A 27B model gives the best local answers. q4_K_M is about 18 GB and fits one 24 GB card; "
+        "q8_0 is about 30 GB and needs two 24 GB cards. A smaller model like qwen3:8b is quick but misses more. A model with no tool support "
+        "cannot search your manuals."),
+    "thorough_think": _help(
+        "Let the Thorough model think before answering. Better answers, slower.",
+        "When on, the model reasons step by step before it answers: slower, but better for diagnosis. "
+        "Default is on for Thorough. Only local models have this switch.",
+        "Turns the model's \"thinking\" mode on or off. With it on, the model works through the problem "
+        "before replying.",
+        "Leave on for Thorough. Turn it off if answers take too long and the questions are simple.",
+        "Thinking adds seconds, sometimes a minute, before the first words appear and uses more context. "
+        "Models without thinking support ignore the switch."),
+    "quick_provider": _help(
+        "Where the Quick role runs: this PC, or a cloud service.",
+        "Quick is the fast model used for look-ups like torque specs, capacities and fuse locations. Local runs "
+        "it on this PC. Cloud providers need an API key below.",
+        "Picks who answers Quick questions: **Local** or a cloud provider (Anthropic, OpenAI, Google Gemini).",
+        "Leave it on Local for quick look-ups. Use a cloud provider only if your PC is too slow.",
+        "Local is private and free per answer. Cloud sends your question and the manual pages to that company "
+        "and costs money per answer."),
+    "quick_model": _help(
+        "The model for Quick look-ups. A small or fast model is fine here.",
+        "The AI model used for short facts: torque values, part numbers, capacities. A small model (qwen3:8b) "
+        "is fast. A preset button fills this in for you.",
+        "Names the model that answers Quick questions, such as where something is or what torque to use.",
+        "Use a preset button. Pick the same model as Thorough if you want only one model loaded at a time.",
+        "A small model answers in seconds and leaves GPU memory free. Sharing the Thorough model avoids "
+        "reloading but is slower than a small one."),
+    "quick_think": _help(
+        "Let the Quick model think before answering. Off by default for speed.",
+        "When on, the model reasons before it answers. Off by default for Quick so look-ups come back fast. "
+        "Only local models have this switch.",
+        "Turns thinking on or off for Quick answers.",
+        "Leave off for fast look-ups. Turn on if Quick answers are often wrong.",
+        "Thinking adds seconds to each answer. Quick questions are usually simple facts, so it rarely helps."),
+    "swapping": _help(
+        "Unload one model to load the other when both don't fit in GPU memory.",
+        "When on, the engine unloads one model to load the other when they do not both fit in GPU memory. "
+        "Turn it off if models sit on a slow drive such as SATA, where each load takes too long.",
+        "Lets the two roles share GPU memory by taking turns. Before loading the other role's model, SmolAgent "
+        "unloads the current one, so nothing is half loaded onto the CPU.",
+        "Turn it off if loads take more than 20 seconds (a slow SATA disk). The load times shown below tell "
+        "you. Also leave it off when both models fit at once.",
+        "On: bigger models fit, but switching roles reloads a model, which is quick on NVMe and slow on "
+        "SATA. Off: no reloads, but both models must fit together, and Preset B is unavailable."),
+    "theme": _help(
+        "Colour theme of the window. Applies after you restart SmolAgent.",
+        "Changes the look of the SmolAgent window. It takes effect the next time you start the app.",
+        "Chooses the colour scheme: Soft, Default, Ocean or Monochrome.",
+        "Whenever you like. Save, then close and reopen SmolAgent.",
+        "Looks only; nothing about answers or speed changes."),
+    "anthropic_key": _help(
+        "Anthropic (Claude) API key. Kept in the Windows keyring, never in the config file.",
+        "Paste your Anthropic API key here, then press Test. It is stored in the Windows keyring, never in "
+        "the config file. Leave blank to keep the saved key. Needed only if a role uses Anthropic.",
+        "Holds the key SmolAgent uses to call Claude models. It is saved in the system keyring "
+        "(Windows Credential Manager), not in the config file. The box clears after saving; blank keeps the stored key.",
+        "Only when you want a role to use Anthropic. Press Test: it checks the key and lists the models.",
+        "Each cloud answer is billed to your account and sends your question and the manual pages found "
+        "to Anthropic. Local roles never need a key."),
+    "openai_key": _help(
+        "OpenAI API key. Kept in the Windows keyring, never in the config file.",
+        "Paste your OpenAI API key here, then press Test. It is stored in the Windows keyring, never in the "
+        "config file. Leave blank to keep the saved key. Needed only if a role uses OpenAI.",
+        "Holds the key SmolAgent uses to call OpenAI models. It is saved in the system keyring "
+        "(Windows Credential Manager), not in the config file. The box clears after saving; blank keeps the stored key.",
+        "Only when you want a role to use OpenAI. Press Test: it checks the key and lists the models.",
+        "Each cloud answer is billed to your account and sends your question and the manual pages found "
+        "to OpenAI. Local roles never need a key."),
+    "gemini_key": _help(
+        "Google Gemini API key. Kept in the Windows keyring, never in the config file.",
+        "Paste your Google Gemini API key here, then press Test. It is stored in the Windows keyring, never in "
+        "the config file. Leave blank to keep the saved key. Needed only if a role uses Gemini.",
+        "Holds the key SmolAgent uses to call Google Gemini models. It is saved in the system keyring "
+        "(Windows Credential Manager), not in the config file. The box clears after saving; blank keeps the stored key.",
+        "Only when you want a role to use Gemini. Press Test: it checks the key and lists the models.",
+        "Each cloud answer may be billed to your account and sends your question and the manual pages found "
+        "to Google. Local roles never need a key."),
+    "presets": _help(
+        "One click to fill both roles with a tested pair of models.",
+        "A: Thorough 27B q8 plus a small Quick 8B. B: Thorough 27B q8 plus Quick 27B q4, swapping needed. "
+        "C: the one 27B q8 for both roles. All three use local models, with Thorough thinking on and Quick off.",
+        "Fills in both roles at once. **A**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3:8b` (both stay loaded). "
+        "**B**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3.8:27b-q4_K_M` (one loaded at a time, needs "
+        "Model swapping). **C**: `qwen3.8:27b-q8_0` for both roles (never reloads). Sizes: 27B q8_0 is about 30 GB "
+        "(needs two 24 GB cards, so A, B and C all need that), 27B q4_K_M about 18 GB, qwen3:8b about 5 GB.",
+        "A, B or C only with two 24 GB cards (44 GB or more). With one 24 GB card, set both roles to "
+        "`qwen3.8:27b-q4_K_M` (the first-run default for 22 to 43 GB). Press Save afterwards; a preset only fills the boxes.",
+        "A answers Quick questions fastest and never reloads, but needs the most GPU memory. B saves memory "
+        "but reloads on every role switch. C is simplest, but Quick uses the big model too. "
+        "Models are never downloaded until you click Pull."),
+    "pull": _help(
+        "See, search, download and delete models. Nothing downloads without a click.",
+        "Lists models on this PC, finds more on ollama.com and downloads one when you click Pull. Models are "
+        "several GB each. Use for Thorough or Use for Quick puts an installed model into that role.",
+        "Manages models: the **Installed** list (sizes in GB), a search of tool-capable models from ollama.com, "
+        "and Pull by name. Select an installed model, then use it for a role or delete it.",
+        "When a preset needs a model you do not have, or you want to try a different one. Pick a size that "
+        "fits your GPU memory.",
+        "Downloads are large and use disk space and internet. SmolAgent never pulls a model without a click. "
+        "Deleting a model removes it from disk; pull it again to get it back. Models without tool support "
+        "cannot search your manuals."),
+    "engine_actions": _help(
+        "Install, start or update the built-in engine.",
+        "Install downloads the built-in Ollama engine (about 1.5 GB). Start launches it. Update installs the "
+        f"newest Ollama release (newer than the tested {ENGINE_PINNED}). Each runs in the background; progress "
+        "shows underneath.",
+        f"**Install engine** downloads the built-in Ollama (about 1.5 GB), the version SmolAgent was tested with "
+        f"({ENGINE_PINNED}). **Start engine** launches it. **Update engine** replaces it with the newest Ollama "
+        f"release, which is newer than the tested {ENGINE_PINNED}.",
+        "Install on first run. Start if status says the engine is stopped. Update when a new model needs a "
+        "newer Ollama, or a model will not load.",
+        "Install and update need internet and some minutes. An update brings Ollama's latest fixes and model "
+        "support, but that release has not been tested with SmolAgent."),
+}
+
+
+def _visible_vram_gb(core: Core) -> float:
+    detected = core.gpus()
+    vis = set((resolve_gpus(core.get_settings(), detected).visible or "").split(","))
+    return sum(g.vram_mb for g in detected if g.uuid in vis) / 1024
+
+
+def help_md(core: Core, key: str) -> str:
+    """Full help for one control, plus a line about this PC for gpus, presets and num_ctx."""
+    full = HELP[key][2]
+    if key == "gpus":
+        labels = [label for label, _ in gpu_choices(core)]
+        full += "\n\n**On this PC:** " + ("; ".join(labels) if labels else "no NVIDIA GPU detected yet.")
+    elif key == "presets":
+        gb = _visible_vram_gb(core)
+        pick = default_roles(gb)
+        name = ("A" if pick == PRESETS["A"] else
+                "27B Q4 one model" if pick == (_Q4, _Q4) else "8B one model")
+        full += f"\n\n**On this PC:** {gb:.0f} GB of GPU memory in use. Recommended: {name}."
+    elif key == "num_ctx":
+        full += f"\n\n**On this PC:** {core.get_settings().num_ctx} (default 32768). Lower it if answers are slow on CPU."
+    return full
+
+
+def help_head() -> str:
+    """A <script> for demo.launch(head=...): sets each control's and ⓘ button's hover `title`."""
+    titles = {}
+    for key, (_, hover, _) in HELP.items():
+        titles[f"set-{key}"] = hover
+        titles[f"help-{key}"] = hover
+    return ("<script>\n(function () {\n  const T = " + json.dumps(titles) + ";\n"
+            "  function apply() {\n    for (const id in T) {\n      const el = document.getElementById(id);\n"
+            "      if (el && el.title !== T[id]) el.title = T[id];\n    }\n  }\n"
+            "  new MutationObserver(apply).observe(document.documentElement, {childList: true, subtree: true});\n"
+            "  document.addEventListener('DOMContentLoaded', apply);\n  apply();\n})();\n</script>")
+
+
 def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
     s0 = core.get_settings()
     pulls = PullManager(core)
     job = index_job or IndexJob(core)
-    provider_label = next(k for k, v in PROVIDER_LABELS.items() if v == s0.provider)
+    backend_label = next((k for k, v in PROVIDER_LABELS.items() if v == s0.provider), "Built-in engine")
+    gpu_choice_list, gpu_ticked, gpu_note_text = gpu_view(core)
 
     with gr.Blocks(title="SmolAgent", analytics_enabled=False) as demo:
         chat_state = gr.State(None)
+        gpus_rendered = gr.State([u for _, u in gpu_choice_list])  # the GPU UUIDs this page's picker shows
+        help_btns: dict[str, gr.Button] = {}
+
+        def hbtn(key: str) -> gr.Button:
+            """The small ⓘ button next to a Settings control; click shows its full help in the side panel."""
+            help_btns[key] = gr.Button("ⓘ", elem_id=f"help-{key}", scale=0, min_width=36, size="sm")
+            return help_btns[key]
 
         with gr.Tabs(selected=selected_tab(job)) as tabs:
             with gr.Tab("Chat", id="chat"):
                 with gr.Row():
                     status_md = gr.Markdown(core.status().text)
-                    pull_rec = gr.Button("Pull recommended model", visible=False, scale=0, min_width=240)
+                    pull_rec = gr.Button("Pull role models", visible=False, scale=0, min_width=240)
                 chatbot = gr.Chatbot(height=520)
                 with gr.Row():
                     box = gr.Textbox(placeholder="Ask about a fault or a job…", show_label=False, container=False, scale=8)
+                    mode_radio = gr.Radio(CHAT_MODES, value="Auto", show_label=False, container=False, scale=3,
+                                          min_width=220)
                     send = gr.Button("Send", variant="primary", scale=1, min_width=80)
                     new_chat = gr.Button("New chat", scale=1, min_width=100)
 
@@ -2129,88 +3391,220 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
                 index_log = gr.Textbox(label="Log", lines=8, interactive=False)
 
             with gr.Tab("Settings", id="settings"):
-                provider = gr.Radio(list(PROVIDER_LABELS), value=provider_label, label="Provider")
-                with gr.Accordion("Engine", open=True):
-                    eng_info = gr.Markdown(engine_info(core))
-                    with gr.Row():
-                        port = gr.Number(label="Port", value=s0.engine_port, precision=0)
-                        models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
-                                                placeholder=str(data_dir() / "models"), info=MODELS_DIR_NOTE)
-                    with gr.Row():
-                        install_btn = gr.Button("Install engine")
-                        start_btn = gr.Button("Start engine")
-                        update_btn = gr.Button("Update engine")
-                    eng_status = gr.Markdown("")
-                with gr.Accordion("Models", open=True):
-                    gr.Markdown(GPU_NOTE)
-                    gr.Markdown("**Installed**")
-                    inst_df = gr.Dataframe(headers=["Name", "Size (GB)", "Tools"], value=[], interactive=False,
-                                           show_label=False)
-                    inst_pick = gr.Textbox(label="Selected installed model", interactive=False)
-                    with gr.Row():
-                        use_btn = gr.Button("Use")
-                        del_btn = gr.Button("Delete", variant="stop")
-                    gr.Markdown("**Find a model** (tool-capable models from ollama.com)")
-                    with gr.Row():
-                        search_box = gr.Textbox(label="Search", placeholder="qwen", scale=4)
-                        search_btn = gr.Button("Search", scale=1)
-                    search_df = gr.Dataframe(headers=["Name", "Sizes", "Description"], value=[], interactive=False,
-                                             show_label=False)
-                    with gr.Row():
-                        size_dd = gr.Dropdown(label="Size", choices=[], allow_custom_value=True)
-                        pull_pick_btn = gr.Button("Pull")
-                    search_pick = gr.Textbox(label="Selected search result", interactive=False)
-                    with gr.Row():
-                        name_box = gr.Textbox(label="Pull by name", placeholder="qwen3:8b", scale=4)
-                        pull_name_btn = gr.Button("Pull", scale=1)
-                    pull_html = gr.HTML("")
-                    cancel_btn = gr.Button("Cancel")
-                    models_msg = gr.Markdown("")
-                with gr.Accordion("External Ollama", open=False):
-                    ollama_url = gr.Textbox(label="URL", value=s0.ollama_url)
-                    ollama_model = gr.Textbox(label="Model", value=s0.ollama_model)
-                with gr.Accordion("Cloud", open=False):
-                    cloud_model = gr.Textbox(label="Model id", value=s0.cloud_model)
-                    api_key = gr.Textbox(label="API key", type="password", value="",
-                                         info="Stored in the system keyring. Never saved to the config file.")
-                theme = gr.Dropdown(list(THEMES), value=s0.theme if s0.theme in THEMES else "Soft",
-                                    label="Theme (applies on restart)")
-                with gr.Row():
-                    save_btn = gr.Button("Save", variant="primary")
-                    test_btn = gr.Button("Test connection")
-                settings_msg = gr.Markdown("")
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=3):
+                        with gr.Row():
+                            backend = gr.Radio(list(PROVIDER_LABELS), value=backend_label, label="Local backend",
+                                               info=HELP["backend"][0], elem_id="set-backend", scale=20)
+                            hbtn("backend")
+                        with gr.Accordion("GPUs", open=True):
+                            gpu_note = gr.Markdown(gpu_note_text)
+                            with gr.Row():
+                                gpus = gr.CheckboxGroup(choices=gpu_choice_list, value=gpu_ticked, label="GPUs",
+                                                        info=HELP["gpus"][0], elem_id="set-gpus", scale=20)
+                                hbtn("gpus")
+                            with gr.Row():
+                                cpu_only = gr.Checkbox(label="CPU only", value=s0.cpu_only,
+                                                       info=HELP["cpu_only"][0], elem_id="set-cpu_only", scale=20)
+                                hbtn("cpu_only")
+                        with gr.Accordion("Models", open=True):
+                            gr.Markdown(GPU_NOTE)
+                            with gr.Row(elem_id="set-presets"):
+                                preset_a = gr.Button("Preset A")
+                                preset_b = gr.Button("Preset B", interactive=preset_b_interactive(s0.swapping))
+                                preset_c = gr.Button("Preset C")
+                                hbtn("presets")
+                            gr.Markdown("A: Thorough " + f"`{PRESETS['A'][0]}`, Quick `{PRESETS['A'][1]}` · "
+                                        f"B: Thorough `{PRESETS['B'][0]}`, Quick `{PRESETS['B'][1]}` (needs swapping) · "
+                                        f"C: both `{PRESETS['C'][0]}`")
+                            role_ui: dict[str, dict] = {}
+                            for r in ROLES:
+                                prov, mdl, think = role(s0, r)
+                                name = r.capitalize()
+                                with gr.Row():
+                                    role_ui[r] = {}
+                                    role_ui[r]["provider"] = gr.Dropdown(ROLE_PROVIDERS, value=prov, label=f"{name} provider",
+                                                                         info=HELP[f"{r}_provider"][0], elem_id=f"set-{r}_provider",
+                                                                         scale=4)
+                                    hbtn(f"{r}_provider")
+                                    role_ui[r]["model"] = gr.Dropdown([mdl] if mdl else [], value=mdl or None, label=f"{name} model",
+                                                                      allow_custom_value=True, info=HELP[f"{r}_model"][0],
+                                                                      elem_id=f"set-{r}_model", scale=8)
+                                    hbtn(f"{r}_model")
+                                    role_ui[r]["think"] = gr.Checkbox(label=f"{name} thinking", value=think, visible=prov == "local",
+                                                                      info=HELP[f"{r}_think"][0], elem_id=f"set-{r}_think", scale=3)
+                                    hbtn(f"{r}_think")
+                            with gr.Row():
+                                swapping = gr.Checkbox(label="Model swapping", value=s0.swapping,
+                                                       info=HELP["swapping"][0], elem_id="set-swapping", scale=20)
+                                hbtn("swapping")
+                            load_md = gr.Markdown(load_times_md(core))
+                            with gr.Row():
+                                num_ctx = gr.Number(label="Context (tokens)", value=s0.num_ctx, precision=0,
+                                                    info=HELP["num_ctx"][0], elem_id="set-num_ctx", scale=10)
+                                hbtn("num_ctx")
+                                kv_cache = gr.Radio([("f16 (default)", "f16"), ("q8_0 (half the memory)", "q8_0")],
+                                                    value=s0.kv_cache, label="KV cache", info=HELP["kv_cache"][0],
+                                                    elem_id="set-kv_cache", scale=10)
+                                hbtn("kv_cache")
+                            with gr.Row(elem_id="set-pull"):
+                                gr.Markdown("**Installed** models, and find or pull more below")
+                                hbtn("pull")
+                            inst_df = gr.Dataframe(headers=["Name", "Size (GB)", "Tools"], value=[], interactive=False,
+                                                   show_label=False)
+                            inst_pick = gr.Textbox(label="Selected installed model", interactive=False)
+                            with gr.Row():
+                                use_t_btn = gr.Button("Use for Thorough")
+                                use_q_btn = gr.Button("Use for Quick")
+                                del_btn = gr.Button("Delete", variant="stop")
+                            gr.Markdown("**Find a model** (tool-capable models from ollama.com)")
+                            with gr.Row():
+                                search_box = gr.Textbox(label="Search", placeholder="qwen", scale=4)
+                                search_btn = gr.Button("Search", scale=1)
+                            search_df = gr.Dataframe(headers=["Name", "Sizes", "Description"], value=[], interactive=False,
+                                                     show_label=False)
+                            with gr.Row():
+                                size_dd = gr.Dropdown(label="Size", choices=[], allow_custom_value=True)
+                                pull_pick_btn = gr.Button("Pull")
+                            search_pick = gr.Textbox(label="Selected search result", interactive=False)
+                            with gr.Row():
+                                name_box = gr.Textbox(label="Pull by name",
+                                                      placeholder="qwen3:8b or hf.co/unsloth/Qwen3.8-27B-GGUF:Q8_0", scale=4)
+                                pull_name_btn = gr.Button("Pull", scale=1)
+                            pull_html = gr.HTML("")
+                            cancel_btn = gr.Button("Cancel")
+                            models_msg = gr.Markdown("")
+                        with gr.Accordion("Cloud", open=False):
+                            gr.Markdown("Keys are stored in the system keyring and never saved to the config file. "
+                                        "Leave a box blank to keep the stored key. Then pick the provider for a role above.")
+                            cloud_ui: dict[str, dict] = {}
+                            for pid in CLOUD_IDS:
+                                label = CLOUD_PROVIDERS[pid].label
+                                with gr.Row():
+                                    key_box = gr.Textbox(label=f"{label} API key", type="password", value="",
+                                                         info=HELP[f"{pid}_key"][0], elem_id=f"set-{pid}_key", scale=4)
+                                    hbtn(f"{pid}_key")
+                                    test_cloud_btn = gr.Button("Test", scale=1)
+                                cloud_msg = gr.Markdown("")
+                                cloud_ui[pid] = dict(key=key_box, test=test_cloud_btn, msg=cloud_msg)
+                        with gr.Accordion("Engine", open=True):
+                            eng_info = gr.Markdown(engine_info(core))
+                            with gr.Row():
+                                port = gr.Number(label="Port", value=s0.engine_port, precision=0,
+                                                 info=HELP["port"][0], elem_id="set-port", scale=2)
+                                hbtn("port")
+                                models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
+                                                        placeholder=str(data_dir() / "models"),
+                                                        info=HELP["models_dir"][0], elem_id="set-models_dir", scale=6)
+                                hbtn("models_dir")
+                            with gr.Row(elem_id="set-engine_actions"):
+                                install_btn = gr.Button("Install engine")
+                                start_btn = gr.Button("Start engine")
+                                update_btn = gr.Button("Update engine")
+                                hbtn("engine_actions")
+                            eng_status = gr.Markdown("")
+                        with gr.Accordion("External Ollama", open=False):
+                            with gr.Row():
+                                ollama_url = gr.Textbox(label="URL", value=s0.ollama_url, info=HELP["ollama_url"][0],
+                                                        elem_id="set-ollama_url", scale=20)
+                                hbtn("ollama_url")
+                        with gr.Row():
+                            theme = gr.Dropdown(list(THEMES), value=s0.theme if s0.theme in THEMES else "Soft",
+                                                label="Theme (applies on restart)", info=HELP["theme"][0],
+                                                elem_id="set-theme", scale=20)
+                            hbtn("theme")
+                        with gr.Row():
+                            save_btn = gr.Button("Save", variant="primary")
+                            test_btn = gr.Button("Test connection")
+                        settings_msg = gr.Markdown("")
+                    with gr.Column(scale=2, visible=False, elem_id="help-panel") as help_panel:
+                        help_text = gr.Markdown("")
+                        help_close = gr.Button("Close", size="sm")
 
         status_timer = gr.Timer(STATUS_FAST)
         index_timer = gr.Timer(1)
         pull_timer = gr.Timer(1, active=False)
 
         # -- chat
-        def send_handler(q, c):
-            yield from chat_send(core, q, c)  # a real generator function: Gradio streams only those
+        def send_handler(q, c, m):
+            yield from chat_send(core, q, c, (m or "Auto").lower())  # a real generator function: Gradio streams only those
 
-        send_io = dict(fn=send_handler, inputs=[box, chat_state], outputs=[chatbot, box, chat_state])
+        send_io = dict(fn=send_handler, inputs=[box, chat_state, mode_radio], outputs=[chatbot, box, chat_state])
         box.submit(**send_io)
         send.click(**send_io)
         new_chat.click(lambda: chat_new(core), outputs=[chatbot, box, chat_state])
 
-        # -- status
-        def tick():
-            text, show, every = status_view(core, pulls)
-            return text, gr.Button(visible=show), gr.Timer(every, active=True), engine_info(core)
+        # -- role controls
+        role_outputs = [c for r in ROLES for c in (role_ui[r]["provider"], role_ui[r]["model"], role_ui[r]["think"])]
 
-        status_timer.tick(tick, outputs=[status_md, pull_rec, status_timer, eng_info])
+        def local_model_updates(names: list[str] | None = None):
+            """Refresh the model lists of roles on the local backend (cloud lists need a click, not a load)."""
+            s = core.get_settings()
+            out = []
+            for r in ROLES:
+                if role(s, r)[0] != "local":
+                    out.append(gr.skip())
+                    continue
+                choices = names if names is not None else role_model_choices(core, "local")
+                out.append(gr.Dropdown(choices=choices))
+            return out
+
+        def provider_changed(provider):
+            choices = role_model_choices(core, provider)
+            pick = choices[0] if choices and provider == "local" else None  # cloud: the user picks (R19)
+            return gr.Dropdown(choices=choices, value=pick), gr.Checkbox(visible=provider == "local")
+
+        for r in ROLES:
+            role_ui[r]["provider"].input(provider_changed,  # user edits only: presets/Use-for set it programmatically
+                                          inputs=[role_ui[r]["provider"]],
+                                          outputs=[role_ui[r]["model"], role_ui[r]["think"]])
+
+        def preset_handler(name):
+            def run():
+                v = preset_values(name)
+                return [x for r in ROLES for x in (v[f"{r}_provider"], v[f"{r}_model"],
+                                                   gr.Checkbox(value=v[f"{r}_think"], visible=True))]
+            return run
+
+        for btn, name in ((preset_a, "A"), (preset_b, "B"), (preset_c, "C")):
+            btn.click(preset_handler(name), outputs=role_outputs)
+        swapping.change(lambda v: gr.Button(interactive=preset_b_interactive(v)), inputs=[swapping],
+                        outputs=[preset_b])
+
+        # -- status
+        def gpu_updates(rendered):
+            """(picker, note, CPU only, rendered uuids) updates: a re-render only when the GPUs changed."""
+            got = gpu_refresh(core, rendered)
+            if got is None:
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip()
+            choices, ticked, note, cpu, uuids = got
+            return gr.CheckboxGroup(choices=choices, value=ticked), note, cpu, uuids
+
+        gpu_outputs = [gpus, gpu_note, cpu_only, gpus_rendered]
+
+        def tick(rendered=None):
+            text, show, every = status_view(core, pulls)
+            return (text, gr.Button(visible=show), gr.Timer(every, active=True), load_times_md(core),
+                    *gpu_updates(rendered), engine_info(core))
+
+        status_timer.tick(tick, inputs=[gpus_rendered],
+                          outputs=[status_md, pull_rec, status_timer, load_md, *gpu_outputs, eng_info])
 
         def pull_tick():
             html, msg, rows, active = pull_view(core, pulls)
-            return html, msg, rows, gr.Timer(1, active=active)
+            names = [_plain_model_name(x[0]) for x in rows] if isinstance(rows, list) else None
+            return (html, msg, rows, gr.Timer(1, active=active),
+                    *(local_model_updates(names) if names is not None else [gr.skip()] * len(ROLES)))
 
-        pull_timer.tick(pull_tick, outputs=[pull_html, models_msg, inst_df, pull_timer])
+        pull_timer.tick(pull_tick, outputs=[pull_html, models_msg, inst_df, pull_timer,
+                                            role_ui["thorough"]["model"], role_ui["quick"]["model"]])
 
         def start_pull(name):
             err = pulls.start(name)
             return err, gr.Timer(1, active=not err)
 
-        pull_rec.click(lambda: start_pull(DEFAULT_ENGINE_MODEL), outputs=[models_msg, pull_timer])
+        pull_rec.click(lambda: start_pull((core.missing_role_models() or [DEFAULT_ENGINE_MODEL])[0]),
+                       outputs=[models_msg, pull_timer])
         pull_name_btn.click(start_pull, inputs=[name_box], outputs=[models_msg, pull_timer])
         pull_pick_btn.click(lambda n, sz: start_pull(f"{n}:{sz}" if sz else n),
                             inputs=[search_pick, size_dd], outputs=[models_msg, pull_timer])
@@ -2229,15 +3623,22 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
         index_timer.tick(index_tick, outputs=[index_status, stats_md, index_log])
 
         # -- models
-        def refresh_installed():
-            rows, note = installed_view(core)
-            return rows, note
-
         def pick_installed(evt: gr.SelectData):
-            return evt.row_value[0]
+            return _plain_model_name(evt.row_value[0])
 
         inst_df.select(pick_installed, outputs=[inst_pick])
-        use_btn.click(lambda n: use_model(core, n), inputs=[inst_pick], outputs=[models_msg])
+
+        def use_for(role_name):
+            def run(n):
+                msg = use_model(core, n, role_name)
+                if role(core.get_settings(), role_name)[:2] != ("local", _plain_model_name(n)):
+                    return msg, gr.skip(), gr.skip(), gr.skip()
+                return msg, "local", _plain_model_name(n), gr.Checkbox(visible=True)
+            return run
+
+        for btn, r in ((use_t_btn, "thorough"), (use_q_btn, "quick")):
+            ui = role_ui[r]
+            btn.click(use_for(r), inputs=[inst_pick], outputs=[models_msg, ui["provider"], ui["model"], ui["think"]])
 
         def do_delete(n):
             msg = delete_model(core, n)
@@ -2258,33 +3659,84 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
 
         search_df.select(pick_result, outputs=[search_pick, size_dd])
 
+        # -- cloud
+        def cloud_tester(pid):
+            def run(key, t_provider, q_provider):
+                msg, models = cloud_test(core, pid, key)
+                out = [msg, "" if models else gr.skip()]
+                out += [gr.Dropdown(choices=models) if models and p == pid else gr.skip()
+                        for p in (t_provider, q_provider)]
+                return out
+            return run
+
+        for pid, ui in cloud_ui.items():
+            ui["test"].click(cloud_tester(pid),
+                             inputs=[ui["key"], role_ui["thorough"]["provider"], role_ui["quick"]["provider"]],
+                             outputs=[ui["msg"], ui["key"], role_ui["thorough"]["model"], role_ui["quick"]["model"]])
+
         # -- engine
         def engine_handler(action: str):
             def run():
                 yield from engine_action(core, action)
             return run
 
+        def refresh_gpus(rendered):
+            return gpu_updates(rendered)
+
         for btn, action in ((install_btn, "install"), (start_btn, "start"), (update_btn, "update")):
             btn.click(engine_handler(action), outputs=[eng_status]).then(
-                lambda: engine_info(core), outputs=[eng_info])
+                lambda: engine_info(core), outputs=[eng_info]).then(refresh_gpus, inputs=[gpus_rendered],
+                                                                    outputs=gpu_outputs)
+
+        # -- help panel
+        def show_help(key):
+            def show_help_panel():
+                return gr.Column(visible=True), help_md(core, key)
+            return show_help_panel
+
+        for key, btn in help_btns.items():
+            btn.click(show_help(key), outputs=[help_panel, help_text])
+        help_close.click(lambda: gr.Column(visible=False), outputs=[help_panel])
 
         # -- settings
-        form = [provider, port, models_dir, ollama_url, ollama_model, cloud_model, api_key, theme]
-        save_btn.click(lambda *v: save_ui_settings(core, *v), inputs=form, outputs=[settings_msg, api_key])
+        parts = dict(backend=backend, port=port, models_dir=models_dir, ollama_url=ollama_url, num_ctx=num_ctx,
+                     kv_cache=kv_cache, gpus=gpus, cpu_only=cpu_only, swapping=swapping, theme=theme,
+                     **{f"{r}_{f}": role_ui[r][f] for r in ROLES for f in ("provider", "model", "think")},
+                     **{f"{pid}_key": ui["key"] for pid, ui in cloud_ui.items()})
+        form = [parts[k] for k in SAVE_KEYS] + [gpus_rendered]
+        key_boxes = [cloud_ui[pid]["key"] for pid in CLOUD_IDS]
+        role_models = [role_ui[r]["model"] for r in ROLES]
+        save_outputs = [settings_msg, *key_boxes, *gpu_outputs, *role_models]
 
-        def test_connection(*v):
-            msg, key = save_ui_settings(core, *v)
-            return f"{msg} {core.status().text}", key
+        def save_handler(*vals):
+            v = dict(zip(SAVE_KEYS + ("gpus_rendered",), vals))
+            msg = save_ui_settings(core, v)
+            choices, ticked, note = gpu_view(core)  # the saved state, e.g. CPU only switched on for you
+            lists = saved_key_model_choices(core, v)
+            return (msg, *[""] * len(CLOUD_IDS),
+                    gr.CheckboxGroup(choices=choices, value=ticked), note, core.get_settings().cpu_only,
+                    [u for _, u in choices],
+                    *[gr.Dropdown(choices=lists[r]) if lists[r] is not None else gr.skip() for r in ROLES])
 
-        test_btn.click(test_connection, inputs=form, outputs=[settings_msg, api_key])
+        save_btn.click(save_handler, inputs=form, outputs=save_outputs)
+
+        def test_connection(*vals):
+            msg, *rest = save_handler(*vals)
+            return f"{msg} {core.status().text}", *rest
+
+        test_btn.click(test_connection, inputs=form, outputs=save_outputs)
 
         def on_load():
             rows, note = installed_view(core)
             text, show, every = status_view(core, pulls)
+            choices, ticked, gnote = gpu_view(core)
             return (text, gr.Button(visible=show), rows, note, _stats_text(core), engine_info(core),
-                    gr.Tabs(selected=selected_tab(job)))
+                    gr.Tabs(selected=selected_tab(job)), gr.CheckboxGroup(choices=choices, value=ticked), gnote,
+                    core.get_settings().cpu_only, [u for _, u in choices], load_times_md(core),
+                    *local_model_updates())
 
-        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info, tabs])
+        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info, tabs,
+                                    *gpu_outputs, load_md, role_ui["thorough"]["model"], role_ui["quick"]["model"]])
     return demo
 
 
@@ -2399,7 +3851,7 @@ def _agent_roundtrip(library: "Library") -> None:
     try:
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
         url = f"http://127.0.0.1:{server.server_address[1]}"
-        model = build_model(Settings(provider="ollama", ollama_url=url, ollama_model="selftest"))
+        model = build_model(Settings(provider="ollama", ollama_url=url, thorough_model="selftest"), "thorough")
         agent = build_agent(library, model)
         searched, answer = False, None
         for item in agent.run(ENGINE_SELFTEST_QUESTION, stream=True):
@@ -2416,6 +3868,47 @@ def _agent_roundtrip(library: "Library") -> None:
     finally:
         server.shutdown()
         server.server_close()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+SELFTEST_UNREACHABLE = "http://127.0.0.1:9"  # the discard port: nothing listens there
+
+
+def _import_failure(e: BaseException) -> str | None:
+    """The import problem behind `e` (an ImportError, or LiteLLM's wrapped "No module named ..."), else None."""
+    for x in _exc_chain(e):
+        if isinstance(x, ImportError) or "No module named" in str(x):
+            return f"{type(x).__name__}: {_one_line(x)}"
+    return None
+
+
+def _cloud_imports_check() -> None:
+    """Selftest step: one LiteLLM completion per cloud provider through build_model's cloud path, aimed at
+    a closed loopback port (no network, no real key). Each must fail with a connection / API error; an
+    import error means the frozen build lacks a lazily imported piece of that provider's code."""
+    import litellm
+    from smolagents import ChatMessage
+
+    saved = {k: os.environ.get(k) for k in ("NO_PROXY", "no_proxy")}
+    quiet = litellm.suppress_debug_info
+    try:
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
+        litellm.suppress_debug_info = True  # no "Give Feedback / Get Help" banner per expected failure
+        for provider in CLOUD_IDS:
+            model = _cloud_model(provider, "selftest", "sk-selftest", api_base=SELFTEST_UNREACHABLE, num_retries=0)
+            try:
+                model.generate([ChatMessage(role="user", content=[{"type": "text", "text": "ping"}])])
+            except Exception as e:
+                missing = _import_failure(e)
+                assert missing is None, f"cloud-imports: the {provider} path can't import: {missing}"
+            else:
+                raise AssertionError(f"cloud-imports: {provider} answered from {SELFTEST_UNREACHABLE}")
+    finally:
+        litellm.suppress_debug_info = quiet
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -2440,6 +3933,8 @@ def _selftest_body() -> None:
         finally:
             lib.close()  # before the temp dir is deleted (Windows can't delete open files)
     _log_result(log, "selftest step agent-roundtrip OK")
+    _cloud_imports_check()
+    _log_result(log, "selftest step cloud-imports OK")
 
 
 def check_engine_selftest(events: list[Event], page_counts: dict[str, int]) -> tuple[list[str], list[str]]:
@@ -2486,12 +3981,15 @@ def _engine_selftest_body(model: str) -> None:
             if last != "success":
                 raise AssertionError(f"pulling {model} didn't finish (last status: {last!r})")
             s = core.get_settings()
-            s.provider, s.engine_model = "engine", model
+            s.provider = "engine"
+            s.thorough_provider = s.quick_provider = "local"
+            s.thorough_model = s.quick_model = model
+            s.roles_set = True
             core.set_settings(s)
             step("indexing the sample PDF")
             core.index_folder(str(folder))
             step(f"asking: {ENGINE_SELFTEST_QUESTION}")
-            events = list(core.ask(ENGINE_SELFTEST_QUESTION, core.new_session()))
+            events = list(core.ask(ENGINE_SELFTEST_QUESTION, core.new_session(), mode="thorough"))
             for e in events:
                 step(f"{e.kind}: {e.text[:300]}")
             failures, warnings = check_engine_selftest(events, core.library.page_counts())
@@ -2569,12 +4067,28 @@ def _background_startup(core: Core, job: IndexJob) -> None:
     def engine_job() -> None:
         try:
             core.install_engine()  # a no-op when the engine is installed
+            if core.get_settings().provider != "engine":  # switched to External Ollama while downloading
+                return
             core.start_engine()
+            preload()
         except Exception as e:
             print(f"engine startup failed: {_one_line(e)}", file=sys.stderr)
 
-    if s.provider == "engine":
+    def preload() -> None:
+        if not core.missing_role_models():  # never load (or pull) what isn't installed
+            core.preload_roles()
+
+    def ollama_job() -> None:
+        try:
+            preload()
+        except Exception as e:
+            print(f"model preload failed: {_one_line(e)}", file=sys.stderr)
+
+    local_role = any(role(s, r)[0] not in CLOUD_IDS for r in ROLES)
+    if s.provider == "engine" and local_role:  # all-cloud roles: no engine to install or start (R20)
         threading.Thread(target=engine_job, name="engine-startup", daemon=True).start()
+    elif s.provider == "ollama":
+        threading.Thread(target=ollama_job, name="role-preload", daemon=True).start()
     if s.pdf_folder and Path(s.pdf_folder).is_dir():
         job.start(s.pdf_folder, first_run=not core.library.page_counts())
 
@@ -2594,7 +4108,7 @@ def main(argv: list[str] | None = None) -> int:
     demo = build_ui(core, job)
     port = _free_port()
     _, url, _ = demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
-                            ssr_mode=False, theme=_theme(core.get_settings().theme),
+                            ssr_mode=False, theme=_theme(core.get_settings().theme), head=help_head(),
                             allowed_paths=[str(data_dir())], footer_links=[])
     _background_startup(core, job)
     try:

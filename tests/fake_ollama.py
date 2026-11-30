@@ -1,10 +1,15 @@
 """Minimal fake Ollama server (stdlib only): python fake_ollama.py <port>."""
 import json
 import sys
+from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODELS: dict[str, dict] = {}  # name -> {"size", "modified_at", "capabilities"}
 REQUESTS: list[str] = []  # "METHOD /path" of every request except GET /_requests
+LOADED: dict[str, int] = {}  # name -> size_vram, in load order
+STATE: dict = {"vram": None}  # VRAM budget in bytes; None = unlimited
+GENERATES: list[list] = []  # [model, keep_alive] of every /api/generate, in order
+LAST: dict[str, dict] = {}  # request path -> last JSON body received
 CHAT_ANSWER = "Loosen the guide bolts (sample.pdf, p.1)."
 
 
@@ -15,6 +20,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _body(self) -> dict:
+        if hasattr(self, "_cached"):
+            return self._cached
+        self._cached = self._read_body()
+        return self._cached
+
+    def _read_body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
         try:
             data = json.loads(self.rfile.read(n) or b"{}")
@@ -37,6 +48,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/_requests":
             return self._json({"requests": REQUESTS})
+        if self.path == "/_generates":
+            return self._json({"generates": GENERATES})
+        if self.path.startswith("/_last"):
+            q = parse_qs(urlparse(self.path).query)
+            return self._json(LAST.get((q.get("path") or [""])[0], {}))
         REQUESTS.append(f"GET {self.path}")
         if self.path == "/api/version":
             self._json({"version": "0.0.0-fake"})
@@ -44,11 +60,42 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"models": [
                 {"name": n, "model": n, "size": m["size"], "modified_at": m["modified_at"]}
                 for n, m in MODELS.items()]})
+        elif self.path == "/api/ps":
+            self._json({"models": [
+                {"name": n, "model": n, "size": MODELS[n]["size"], "size_vram": v}
+                for n, v in LOADED.items() if n in MODELS]})
         else:
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if self.path == "/_config":
+            # {"vram": bytes|null, "models": {name: {"size", "load_ns", ...}}} (creates/updates models)
+            b = self._body()
+            if "vram" in b:
+                STATE["vram"] = b["vram"]
+            for n, m in (b.get("models") or {}).items():
+                MODELS.setdefault(n, {"size": 1000, "modified_at": "2026-01-01T00:00:00Z",
+                                      "capabilities": ["completion", "tools"]}).update(m)
+            return self._json({})
         REQUESTS.append(f"POST {self.path}")
+        LAST[self.path] = self._body()
+        if self.path == "/api/generate":
+            b = self._body()
+            name = b.get("model", "")
+            GENERATES.append([name, b.get("keep_alive")])
+            if name not in MODELS:
+                return self._json({"error": f"model '{name}' not found"}, 404)
+            if b.get("keep_alive") == 0:
+                LOADED.pop(name, None)
+                return self._json({"model": name, "done": True, "done_reason": "unload"})
+            if name not in LOADED:
+                used = sum(LOADED.values())
+                left = float("inf") if STATE["vram"] is None else max(STATE["vram"] - used, 0)
+                LOADED[name] = int(min(MODELS[name]["size"], left))
+            out = {"model": name, "done": True, "done_reason": "load"}
+            if not MODELS[name].get("no_load_duration"):  # real Ollama may omit it
+                out["load_duration"] = MODELS[name].get("load_ns", 1_000_000_000)
+            return self._json(out)
         if self.path == "/api/chat":
             # Always answer with a final_answer tool call, the way Ollama reports tool calls.
             self._body()
