@@ -1,0 +1,529 @@
+# SmolAgent v0.3 production roadmap: HTML interface
+
+**Status board** (tick a box when the stage is done, committed and pushed)
+
+- [x] Stage 0: Roadmap, prototype and branch
+- [ ] Stage 1: Local web server and API skeleton
+- [ ] Stage 2: Page service (rendering, figure boxes, legends)
+- [ ] Stage 3: Structured answers (steps, pages, kit)
+- [ ] Stage 4: Chat screen (real answers in the new UI)
+- [ ] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
+- [ ] Stage 6: AI diagrams (derived from manual figures)
+- [ ] Stage 7: Markup placement (where the orange ring goes)
+- [ ] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
+- [ ] Stage 9: Dual model consensus
+- [ ] Stage 10: Attachments and point-and-ask
+- [ ] Stage 11: Web extras (community tips, owner experiences)
+- [ ] Stage 12: Context meter and GPU telemetry
+- [ ] Stage 13: Library screen and setup wizard
+- [ ] Stage 14: Remove Gradio, packaging, CI
+- [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
+
+Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
+Current stage pointer: **Stage 1** (update this line when a stage is ticked).
+
+---
+
+## How to use this document (read first if you are picking this up)
+
+1. This file is the single source of truth for v0.3. The design reference is the clickable prototype in
+   `docs/prototype/index.html`: open it in a browser. Every screen, control and behaviour in it is
+   agreed with the owner (Warwick) through about 60 review comments. When this roadmap and the
+   prototype disagree on *looks*, the prototype wins. When they disagree on *behaviour*, this file wins.
+2. The brake-pad demo in the prototype needs real manual page images that are not committed. Run
+   `python docs/prototype/make_pages.py path/to/Brake_System.pdf` to create them.
+3. Work the stages in order. Each stage lists its goal, the files it touches, numbered steps, the tests
+   that prove it, and a **Done when** checklist. A stage is done only when every Done-when line is true,
+   `pytest` is green, and the work is committed and pushed.
+4. When a stage is done: tick it in the status board above *and* in the stage heading, move the
+   "Current stage pointer", add a line to the **Progress log** at the bottom (date, stage, commit range,
+   notes), commit with message `docs(roadmap): stage N done`, and push. Do this every time; the owner
+   wants to be able to hand the branch to another agent at any point.
+5. Commit small and push often (at least once per numbered step that leaves tests green). Commit
+   messages end with the trailer lines in "Conventions".
+6. If you hit a decision that this file does not settle, check "Decisions" below. If it is not there,
+   make the call that best fits the prototype, record it in "Decisions" as `Ruling:` with your reason,
+   and carry on. Stop and ask the owner only for something irreversible (deleting user data, publishing
+   a release, pushing to `main`).
+
+## Conventions
+
+- Single-file app stays: `app.py` holds the Python. The UI becomes static files in `ui/`
+  (`ui/index.html`, `ui/app.css`, `ui/app.js`, `ui/icons.svg`). No front-end build step, no npm, no
+  framework: vanilla HTML/CSS/JS like the prototype.
+- Python 3.12, existing dependencies. New dependency budget for v0.3: **none required**. The web
+  server uses the standard library (`http.server.ThreadingHTTPServer`). Gradio is removed in Stage 14.
+- Windows first (target PC: Windows 11, 2 × RTX 3090 + RTX 4070 driving the monitors, models on
+  NVMe). Linux must keep passing CI tests.
+- Never hard-code the GPU setup. GPU detection stays `detect_gpus()` + `resolve_gpus()`; the default
+  rule is "a GPU driving a monitor starts unticked when another GPU exists". A single-GPU PC works.
+- The built-in engine is the renamed Ollama (`smolagent-engine.exe`) on port **11435** (never 11434).
+- Commit trailer (every commit):
+  ```
+  Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+  Claude-Session: https://claude.ai/code/session_011a2h1yzs2biK89QovwoWNS
+  ```
+- Owner preferences that affect the work: terse status updates; show working output rather than
+  descriptions; never hand him partial file edits, always complete files; ask before irreversible steps.
+- Tag pushes are blocked by the session's GitHub proxy (403). Releases are created by the owner in the
+  GitHub UI (releases/new, tag `v0.3.0`, target `main`). Do not try to work around that.
+
+## Architecture (target)
+
+```
+pywebview window ──► http://127.0.0.1:<random port>/?t=<token>
+                         │
+                 ThreadingHTTPServer (app.py, "SERVER" section)
+                 ├── GET  /                      ui/index.html (+ /ui/* static, no-cache)
+                 ├── GET  /api/state             settings, presets, gpus, models, status, library stats
+                 ├── POST /api/settings          partial update → Core.update_settings
+                 ├── POST /api/ask               {question, mode, refs[], attachments[]} → {chat_id, turn_id}
+                 ├── GET  /api/events?chat=…     Server-Sent Events: routed, searching, read, answer, error, done
+                 ├── GET  /api/page/<file>/<n>   page PNG/JPEG (?dpi=200) + ETag
+                 ├── GET  /api/page/<file>/<n>/meta  {w,h,figures:[{x,y,w,h,label}],legend:[…],title}
+                 ├── POST /api/upload            attachments (image/pdf) → id
+                 ├── GET  /api/gpu               live VRAM/util/temp per ticked GPU (nvidia-smi)
+                 ├── POST /api/models/pull, /delete, /use
+                 └── POST /api/library/index     start indexing; progress over /api/events
+                         │
+                       Core (unchanged public surface: ask, settings, preload, models, engine)
+```
+
+- Auth: random 32-byte token in the URL and an `X-SmolAgent-Token` header on every API call; bind to
+  127.0.0.1 only. Reject requests without the token (403). This stops other local pages calling the API.
+- Streaming: SSE (`text/event-stream`), one event per Core `Event`, JSON payload. The UI uses
+  `EventSource`. Keep-alive comment every 15 s.
+- The UI keeps its own view state (selected step, done ticks, expanded steps, viewer zoom) in memory and
+  persists chat history through the API (`data_dir()/chats/<id>.json`).
+
+## Decisions
+
+Settled with the owner (do not reopen):
+
+1. Replace Gradio with a hand-built HTML UI. Clickable prototype first (done).
+2. Step cards with the manual's real diagrams. Markup on the real page; AI diagram only when no
+   diagram fits, derived from the manual's own figure (crop, enlarge, legend), never freehand art.
+3. Enter sends, Shift+Enter new line, no Send button. Chat and viewer split, both resizable; viewer
+   has expand (fullscreen) and new window.
+4. Source link on every step card, first in the button row. Labels in one aligned row.
+5. Tools and fasteners panel with counts per type, collapsible (Hide/Show), plus a wrench button per
+   step with that step's tools and fasteners in a drop-down.
+6. Expand on a step = longer, structured instructions (Where / How / Tool / Watch out / Check / Note /
+   Done when). It does **not** enlarge the picture.
+7. Presets (cards, equal size, name first, labels at the bottom under the "Fits" badge):
+   - Large + small model, two GPUs: Qwen 3.8 27B Q4 (card 1) + Qwen3 8B Q8 (card 2). Default.
+   - Swap models, two GPUs: one model in memory at a time (27B Q8 for Thorough, 27B Q4 for Quick).
+   - Long context, two GPUs: 27B Q8 split over both cards, 128k context, KV cache q8_0.
+   - One model, one GPU: 27B Q4 for both roles on a single 24 GB card.
+   - Dual model consensus, two GPUs: Qwen 27B Q4 on card 1 + Inkling-2-mini on card 2; both research,
+     answer, debate differences with page citations (max 3 rounds), one combined answer.
+   No one-card consensus preset (deleted). No "Checker" row on one-model cards; a Context row instead.
+8. Changing anything in Custom setup marks the setup "Custom"; clicking a preset card returns to it.
+9. Help: small "?" icons with rich hover panels (summary, how it works, what it does, when to change,
+   trade-off) and a click-through help drawer. Same rich hover/right-click panels on chat-bar buttons.
+10. Chat bar layout (final, from the owner's mockup): left column = round attach button + round
+    point-and-ask button, mode button (Auto/Quick/Thorough menu) under them, GPU readout under that;
+    middle = tall message box (3 lines, grows to ~9); under it a continuous context line that fills
+    left→right, green→amber→red, with a glow that grows as it fills, and "Context 9.0k / 32k · 27%"
+    at its right end. Chat bar is solid; messages fade/blur (34 px) as they scroll under it, mirroring
+    the fade under the title bar. Both effects switchable in Settings → Display.
+11. Viewer: opens zoomed to the step's figure together with the manual's instruction lines (~180 %);
+    elastic snap back to that view when released near it; double-click returns; any figure can be
+    popped out into its own movable, resizable, zoomable window; orange notes are short paragraphs.
+12. Point-and-ask: click a step, a fasteners row or a spot on a page, a chip appears, ask about it.
+13. Attachments: photos and PDF spec sheets (click, drag-drop, paste). Photos go to a vision model.
+14. Web extras: "Community tips" (blue box) and "Owner experiences" (purple box) under expanded steps,
+    each item linked to its source, clearly marked as not from the manual; both switchable, both off
+    means SmolAgent never goes online.
+15. GPU readout per ticked GPU: VRAM bar, GB used and %, busy column; hover for full details; click
+    opens GPU settings. Real numbers from nvidia-smi.
+16. Never involve the RTX 4070 by default on the target PC (it drives the monitors), but detection is
+    generic, not hard-coded.
+
+Open (defaults chosen so work can proceed; confirm with the owner when you reach the stage):
+
+- D1 (Stage 11) Web search provider. Default: **DuckDuckGo HTML endpoint** (no key) with a pluggable
+  `WebSearch` interface; optional Brave Search API key in Settings → Web extras. Results are fetched,
+  then the local Thorough model writes the tips/experiences with source links, cached per job.
+- D2 (Stage 7) Markup placement. Default: figure-level highlight (ring around the whole figure plus the
+  note) when no vision model is loaded; with a vision model (Inkling-2-mini, or any model whose Ollama
+  `capabilities` include `vision`) ask it for the part's box inside the figure.
+- D3 (Stage 9) Consensus partner. Default Inkling-2-mini; any second local model may be chosen.
+
+---
+
+## Stage 0: Roadmap, prototype and branch  [x]
+
+Done in commit "docs: v0.3 roadmap and HTML prototype".
+- `docs/roadmap/ROADMAP-v0.3.md` (this file), `docs/prototype/index.html`,
+  `docs/prototype/make_pages.py`, branch `build/v0.3` pushed.
+
+---
+
+## Stage 1: Local web server and API skeleton  [ ]
+
+**Goal:** the pywebview window shows `ui/index.html` served by SmolAgent itself, with live state from
+Core. Gradio stays available behind `--ui gradio` until Stage 14.
+
+**Files:** `app.py` (new `# ===== SERVER =====` section between CORE and UI; ENTRY changes),
+`ui/index.html`, `ui/app.css`, `ui/app.js`, `tests/test_server.py`.
+
+**Steps**
+1. Split the prototype into `ui/index.html` (markup), `ui/app.css` (all `<style>`), `ui/app.js` (all
+   `<script>`). Keep the sample data in `ui/app.js` behind `const DEMO = location.search.includes('demo')`
+   so the demo stays viewable; real mode loads from the API.
+2. Add `class Server` in app.py:
+   - `__init__(self, core: Core, ui_dir: Path, port: int = 0)`; makes `self.token = secrets.token_urlsafe(32)`.
+   - `start() -> str` starts `ThreadingHTTPServer(("127.0.0.1", port), Handler)` on a daemon thread and
+     returns the URL `http://127.0.0.1:<port>/?t=<token>`.
+   - `stop()`.
+   - Handler: static files from `ui_dir` (only `index.html`, `app.css`, `app.js`, `icons.svg`, fonts;
+     reject `..`), `Cache-Control: no-cache`; JSON helpers `send_json(obj, code=200)`; token check on
+     every `/api/*` path (header `X-SmolAgent-Token` or `?t=` for EventSource).
+3. `GET /api/state` returns `core.state_dict()`: settings (as dict, keys never included), presets
+   (the five from Decision 7 with need-GB, fits flag for current GPUs), detected GPUs with ticked
+   flags and monitor flag, installed models, roles, engine status + notices, library stats.
+   Add `Core.state_dict()`; reuse existing helpers.
+4. `POST /api/settings` takes a partial dict, validates against `Settings` fields, calls
+   `core.update_settings(...)`, returns new state. Unknown keys → 400.
+5. ENTRY: `--ui html` (default) | `gradio`. In html mode create `Server`, start it, open
+   `webview.create_window("SmolAgent", url, width=1400, height=900, min_size=(1000, 640))`.
+   Keep `--selftest` working; add selftest step `server-roundtrip` that starts the server on port 0,
+   GETs `/api/state` with the token, and checks 403 without it.
+6. `ui/app.js` boot: read `t` from the URL, `fetch('/api/state')`, render header status pill, nav,
+   Settings screens from real state (read-only in this stage is fine).
+
+**Tests** (`tests/test_server.py`): static index served; path traversal rejected; `/api/state`
+403 without token, 200 with; `/api/settings` round-trip changes `ctx`; unknown key 400; selftest step
+passes.
+
+**Done when**
+- [ ] `python app.py` opens the HTML UI, status pill shows the real engine state.
+- [ ] `python app.py --ui gradio` still opens the v0.2 UI.
+- [ ] Tests above pass on Linux CI and Windows CI.
+
+---
+
+## Stage 2: Page service (rendering, figure boxes, legends)  [ ]
+
+**Goal:** any manual page can be shown sharp at any zoom, and SmolAgent knows where each figure is
+and what its numbered legend says.
+
+**Files:** `app.py` (INDEX/CORE: `PageMeta`, `page_meta()`, render cache), tests.
+
+**Steps**
+1. Replace `render_page` zoom 1.5 PNG with `render_page(library, file, page, dpi=200) -> Path` writing
+   greyscale JPEG q85 with a light unsharp mask (as `docs/prototype/make_pages.py`). Cache key includes
+   file sha, page, dpi. Keep the old function name for callers.
+2. `figure_boxes(pdf_page) -> list[Box]`: use PyMuPDF `page.get_image_info(xrefs=True)` for raster
+   figures and `page.get_drawings()` clustering for vector figures; drop images under 60×60 pt
+   (icons such as the VW logo and the "i" note icon); merge overlapping boxes; return boxes in page
+   points plus the figure code found in the box's bottom-right text (pattern `[A-Z]\d{2}-\d{4,5}`).
+3. `legend(pdf_page) -> list[LegendItem]`: parse lines like `1 - Cover Plate` followed by checkbox
+   bullet lines (`❑ 12 Nm`) into `{n, name, notes[]}`; torque values recognised with
+   `(\d+(?:\.\d+)?)\s*Nm`. Store per page in the SQLite index (new table `page_meta`, schema version
+   bump, migrated on open; re-index not required: compute lazily and cache).
+4. `GET /api/page/<file>/<n>` serves the JPEG with `ETag`; `GET /api/page/<file>/<n>/meta` returns
+   `{w, h, title, figures, legend}` with coordinates in **render pixels at 110 dpi-equivalent units**
+   (the prototype uses 910×1287 for A4; define `UNIT_W = page.rect.width * 110/72`) so markup numbers
+   are stable regardless of render dpi.
+
+**Tests:** on `tests/fixtures` sample PDF and a generated PDF with one raster image: one figure box
+found at the right place; logo-sized image ignored; legend parsed (`1 - Cover Plate`, `2 - TORX® Bolt`
+with `12 Nm`); ETag 304 on repeat.
+
+**Done when**
+- [ ] Brake_System p.34 (PDF page 38) returns one figure (N46-10100) and 15 legend items.
+- [ ] p.40 returns three figures with their codes.
+- [ ] Pages render sharp at 500 % zoom in the viewer.
+
+---
+
+## Stage 3: Structured answers (steps, pages, kit)  [ ]
+
+**Goal:** the agent returns machine-readable answers the UI can draw as step cards, while prose
+answers still work.
+
+**Answer schema** (JSON, produced by a `final_answer` tool with a JSON-schema argument):
+```json
+{
+  "kind": "howto | diag | look",
+  "title": "Replacing the front brake pads (FN3 brakes)",
+  "intro": "…",
+  "value": "120 Nm",                       // look only
+  "steps": [{
+      "title": "Undo both guide pins",
+      "text": "Loosen both guide pins at the arrows and pull them out of the caliper.",
+      "page": {"file": "Brake_System.pdf", "page": 44},  // PDF page number, 1-based
+      "figure": "A46-0087",                // optional figure code on that page
+      "part": "guide pins",                // what to mark
+      "detail": [["Tool","…"],["How","…"],["Watch out","…"],["Check","…"],["Done when","…"]],
+      "chips": ["30 Nm on refit"],
+      "level": "Most likely", "checks": ["…"]   // diag only
+  }],
+  "kit": {
+      "tools": [{"name": "Torque wrench 5 to 50 Nm (VAG 1331)", "steps": [4, 7]}],
+      "fasteners": [{"qty": 2, "type": "Guide pin", "note": "30 Nm", "step": 4,
+                     "page": {"file": "Brake_System.pdf", "page": 44}}]
+  },
+  "sources": [{"file": "Brake_System.pdf", "page": 44}]
+}
+```
+
+**Steps**
+1. Add `AnswerTool` (smolagents `FinalAnswerTool` subclass) with the schema above; system prompt
+   addendum telling the model: every step must cite the page it came from; torque values only from the
+   pages read; "detail" lines must be grounded in the pages, otherwise omit them.
+2. `parse_answer(raw) -> Answer`: validate; drop steps whose page was never read in this turn (keep a
+   per-turn set of pages returned by `read_page`); clamp page numbers; if JSON fails, fall back to the
+   v0.2 prose answer wrapped as `{"kind":"look","title":"Answer","intro": prose}`.
+3. Kit consistency: totals per fastener type; every tool/fastener step index must exist.
+4. Core emits `Event("answer", text=json.dumps(answer), ...)`; v0.2 Gradio path keeps prose.
+5. Prompt tests with the fake Ollama (`tests/fake_ollama.py`): canned tool calls that read pages and
+   return the JSON; plus a malformed-JSON case.
+
+**Done when**
+- [ ] Brake pad question against the real Brake_System.pdf with Qwen 27B returns 6 to 10 steps, each with a
+  page, and a kit with VAG 1331 and T10145.
+- [ ] Malformed output still shows a readable answer.
+
+---
+
+## Stage 4: Chat screen (real answers in the new UI)  [ ]
+
+**Goal:** ask in the HTML UI, watch the live work log, get step cards exactly like the prototype.
+
+**Steps**
+1. `POST /api/ask` → starts `core.ask` on a worker thread for that chat; events pushed to a per-chat
+   queue; `GET /api/events?chat=` streams them as SSE (`routed`, `step`, `read`, `answer`, `error`,
+   `done`). One question at a time per chat (409 if busy).
+2. UI: work bubble shows streamed lines; on `answer` render with the prototype's `renderAns()` (move it
+   to `ui/app.js` unchanged except for data mapping: `page` → `/api/page/...` URLs and meta).
+3. Step card features (all from the prototype): number/done tick, title, text, source button, wrench
+   drop-down (per-step tools/fasteners), Expand (structured detail; web extras slot), chips, thumbnail
+   zoomed to the figure, AI-diagram badge.
+4. Tools and fasteners panel with Hide/Show, persisted per chat.
+5. Chat persistence: `data_dir()/chats/<id>.json` (messages + answers + done ticks); New chat button in
+   the left column under the GPU readout if the owner wants it (ask), else in the header.
+6. Mode button (Auto/Quick/Thorough menu) sends `mode`; hidden in consensus.
+
+**Done when**
+- [ ] A real question renders as step cards with real thumbnails; Done ticks and Expand work; reload
+  keeps the chat.
+- [ ] Errors (engine down, no PDFs) show as readable bubbles.
+
+---
+
+## Stage 5: Diagram viewer  [ ]
+
+**Goal:** the prototype's viewer on real pages.
+
+**Steps**
+1. Viewer loads `/api/page/...` image + meta; sheet aspect from meta (`h/w`).
+2. Opening from a step zooms to the step's figure **plus the instruction lines next to it**: box =
+   union(figure box, text block within 140 units above/beside it); target ~180 %.
+3. Zoom (wheel, buttons), pan (drag), Fit, double-click home, **elastic snap** to home when released
+   within 20 % zoom / 12 % width (cubic-bezier(.25,1.6,.45,1), 0.42 s); respect `prefers-reduced-motion`.
+4. Figure hotspots from meta: hover outline + "Pop out" chip; click opens a floating window (drag title,
+   resize corner, wheel zoom, pan, snap, Reset, ×; several at once).
+5. Prev/next page, Markup toggle, Expand (fullscreen), New window (pywebview `create_window` with the
+   page URL), divider drag/keyboard/double-click reset, ResizeObserver keeps focus.
+
+**Done when**
+- [ ] All prototype viewer interactions work on real pages at 60 fps on the target PC.
+
+---
+
+## Stage 6: AI diagrams (derived from manual figures)  [ ]
+
+**Goal:** when a step has no figure on its own page, show an "AI diagram" built from the closest real
+figure, never invented art.
+
+**Steps**
+1. Selection: for a step without `figure`, search the step's file for figures whose legend mentions the
+   step's `part` (fuzzy match on legend names) or whose page is the step's overview page; pick the best.
+2. Build: crop the figure (with 5 % margin), enlarge to the panel width, keep the manual's own item
+   numbers, add a ring on the legend item's location when known (Stage 7), and a legend list
+   ("9 Brake caliper: lift off the carrier…") written by the model from the legend + step text.
+3. Card badge "AI diagram"; header "AI diagram · derived from <file> p.<n>" and "Approximate"; dashed
+   orange frame; footer "Enlarged from the manual figure; item numbers are the manual's own, notes by
+   the AI." (prototype `imgSketchSVG`).
+
+**Done when**
+- [ ] The caliper-off step in the brake job shows the N46-10100 crop with the six-item legend.
+
+---
+
+## Stage 7: Markup placement  [ ]
+
+**Goal:** the orange ring sits on the right part, with a descriptive note.
+
+**Steps**
+1. Without vision: ring = figure box inset 8 %, note placed in the nearest blank margin (find the
+   largest empty rectangle left/right of the figure from the page's text blocks).
+2. With vision (D2): send the cropped figure + "Find: <part>. Reply JSON {x,y,w,h} in this image or
+   null." to the vision-capable loaded model; validate box inside the figure; cache per (file, page,
+   figure, part).
+3. Arrow detection bonus: the manuals mark action points with solid black arrows; detect them
+   (dark filled triangles via OpenCV-free contour on the bitmap using numpy) and prefer rings around
+   arrow targets when the step text says "-arrow-" or "-arrows-".
+4. Note text: 3 to 6 sentences: part name, what to do, what to watch, where it comes back later; written
+   by the model from the step + page text (no new facts).
+
+**Done when**
+- [ ] On the brake job, rings land on the spring, connector 1, the two caps, the two pins, the
+  resetting tool and the refitted pins (manual check against the prototype).
+
+---
+
+## Stage 8: Settings screens  [ ]
+
+**Goal:** the prototype's Settings, wired to real state.
+
+**Steps**
+1. Models: five preset cards (Decision 7) with fit badge from ticked VRAM, type label, Context row,
+   GPUs line; click applies (`apply_preset` extended: roles, ctx, kv, swap, check mode). New presets
+   replace v0.2's A/B/C; migrate saved v0.2 settings (A → Large + small, B → Swap, C → Long context)
+   with `config_version` 3.
+2. Custom setup: roles (provider/model/thinking), Two-model check (Off/Review/Consensus + model),
+   model swapping, Advanced (context, KV cache); "From preset: …" / "Custom" tag.
+3. Models table: installed models, Use for Thorough/Quick, Delete, pull by name with progress (SSE).
+4. GPUs: tick cards from `detect_gpus()`, monitor badge, CPU only; default rule (monitor-driving card
+   unticked when another exists).
+5. Engine: built-in vs own Ollama (URL), Update, logs. Cloud: keys (Windows Credential Manager via
+   keyring) with Test. Web extras (Stage 11 switches). Display: glass chat bar, top fade.
+6. Help: rich hover panels + drawer for every `?` (texts in `ui/app.js` HELP, reviewed against reality:
+   e.g. model sizes from `/api/state`).
+
+**Done when**
+- [ ] Every control changes real settings and survives restart; v0.2 settings migrate.
+
+---
+
+## Stage 9: Dual model consensus  [ ]
+
+**Goal:** both models research and answer, compare, debate differences with page citations, and return
+one combined answer.
+
+**Protocol (Core.ask when check.mode == consensus)**
+1. Run model A and model B independently (in parallel when both fit; sequentially otherwise) on the
+   same question, each producing the Stage 3 schema.
+2. Diff: align steps by page+title similarity; compare values (torques, counts, part names).
+3. For each difference: give both models both versions with their cited page text; each must answer
+   KEEP/CHANGE with a page citation. Up to 3 rounds. A version supported by a quoted page line wins.
+4. Merge into one answer; `agreement` block: pages each read, what they agreed on, each resolved
+   difference ("Step 7: 35 Nm (item 12) vs 30 Nm (item 10) → 30 Nm, both agreed"), unresolved items
+   shown side by side with evidence.
+5. UI: meta line "Two-model consensus · A + B", "Agreed · N differences resolved", "How the two models
+   agreed" details block (prototype).
+
+**Done when**
+- [ ] With the fake engine, a seeded disagreement resolves to the page-backed value; an unresolvable
+  one shows both versions.
+- [ ] On the target PC the preset runs Qwen on card 1 and Inkling on card 2 (check with nvidia-smi).
+
+---
+
+## Stage 10: Attachments and point-and-ask  [ ]
+
+**Steps**
+1. `POST /api/upload` (multipart, ≤ 25 MB; images JPEG/PNG/WebP; PDFs) stored under
+   `data_dir()/uploads/<chat>/`. UI: paperclip, drag-drop, paste; chips with remove.
+2. Photos: route to a vision-capable model (Thorough if it has vision, else the consensus partner, else
+   tell the user no loaded model can see images). Prompt: identify the part, match to manual figures
+   (send the top 3 candidate figure crops from search as context), answer as `look` with the matched
+   page + ring.
+3. Spec-sheet PDFs: extract text (PyMuPDF), compare every value against the manuals (search per value),
+   answer as a table of match / mismatch with page links.
+4. Point-and-ask: refs `{kind: step|page|row, …}` sent with the question; Core adds them to the prompt
+   ("The user pointed at step 4 'Undo both guide pins' (Brake_System p.40, figure A46-0087)" or "at
+   point (712, 722) on p.40 inside figure A46-0087, nearest legend item …"); answer zooms there.
+
+**Done when**
+- [ ] A phone photo of a caliper gets matched to the FN3 overview; a spec sheet with a wrong torque is
+  flagged; pointing at a pin on p.40 gives an answer about guide pins.
+
+---
+
+## Stage 11: Web extras  [ ]
+
+**Steps**
+1. `WebSearch` interface (D1): `search(query, n) -> list[{title,url,snippet}]`, `fetch(url) -> text`
+   (size cap 300 KB, timeout 10 s, robots-respecting, user agent "SmolAgent/0.3").
+2. After a how-to answer, if either switch is on: build queries from the car (from manual title) +
+   job + step titles; fetch top results; ask the Quick model to extract **tips** (DIY guides, parts
+   suppliers) and **experiences** (forum first-person accounts) per step, each ≤ 2 sentences,
+   paraphrased, with the source URL; drop anything contradicting the manual's torque/spec values.
+3. Cache per (car, job) in `data_dir()/web_cache/`, 30 days. Never send manual text or files to the web.
+4. UI: blue "From the community · not in the manual" and purple "Owner experiences" boxes inside
+   Expand; settings switches; when both are off no network call is made (test with a fake socket).
+
+**Done when**
+- [ ] Brake job shows tips and experiences with working links; both switches off → zero network calls.
+
+---
+
+## Stage 12: Context meter and GPU telemetry  [ ]
+
+**Steps**
+1. Context: after each model call read Ollama's `prompt_eval_count` + `eval_count`; meter = last
+   prompt tokens / `num_ctx`. Send in `answer` events and `/api/state`. At ≥ 85 % summarise older turns
+   (Quick model) and tell the user in the work log.
+2. GPU: `GET /api/gpu` runs `nvidia-smi --query-gpu=uuid,memory.used,memory.total,utilization.gpu,
+   temperature.gpu --format=csv,noheader,nounits` (≤ 1 call/s, cached); only ticked GPUs; CPU-only →
+   empty list. UI polls every 1.5 s while visible.
+
+**Done when**
+- [ ] Meter matches Ollama's counts; GPU readout matches nvidia-smi on the target PC.
+
+---
+
+## Stage 13: Library screen and setup wizard  [ ]
+
+**Steps**
+1. Library: folder picker (pywebview file dialog through `POST /api/pick-folder`), manuals table
+   (pages, diagram pages, indexed date), Re-index with progress over SSE, open any page in the viewer.
+2. Setup wizard (first run or "Run setup again"): Engine → GPUs → Models (preset) → Download → Ready,
+   as the prototype; downloads with progress and resume.
+
+**Done when**
+- [ ] Fresh install on a clean Windows user goes from wizard to first answer without touching Settings.
+
+---
+
+## Stage 14: Remove Gradio, packaging, CI  [ ]
+
+**Steps**
+1. Delete the `# ===== UI =====` Gradio section and `--ui gradio`; remove `gradio` from
+   requirements; move any still-used helpers (status texts, PullManager logic) into SERVER/CORE.
+2. `packaging/smolagent.spec`: add `ui/` as data (`datas += [("ui", "ui")]`); drop gradio
+   `collect_all`; keep litellm/tiktoken/smolagents prompts collection. Check installer size drop.
+3. `--selftest` steps: imports, agent-roundtrip, cloud-imports, server-roundtrip, page-render.
+4. CI `build-windows.yml`: build + engine-smoke unchanged; add a headless UI smoke test (start server,
+   GET index, GET `/api/state`).
+
+**Done when**
+- [ ] Windows CI green; installer installs and runs on a clean VM.
+
+---
+
+## Stage 15: Acceptance on the target PC and release  [ ]
+
+Checklist for the owner (Warwick) on his PC:
+- [ ] Install over v0.2; settings migrate; 4070 unticked; both 3090s ticked.
+- [ ] Each preset loads where its card says (nvidia-smi): Large + small, Swap, Long context, One model
+      one GPU (untick a 3090), Dual model consensus.
+- [ ] Brake pad question: 8 steps, real pages, rings in the right places, kit correct, Expand detail,
+      web extras on/off.
+- [ ] Viewer: zoom/snap/pop-out/new window/expand.
+- [ ] Photo and spec-sheet attachments; point-and-ask.
+- [ ] Context meter and GPU readout live.
+- [ ] Release: owner creates `v0.3.0` in GitHub UI from `main` after the PR from `build/v0.3` merges.
+
+---
+
+## Progress log
+
+| Date | Stage | Commits | Notes |
+|---|---|---|---|
+| 2026-11-30 | 0 | (this commit) | Roadmap, prototype (`docs/prototype/index.html`), page script, branch `build/v0.3`. |
