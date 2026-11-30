@@ -10,7 +10,7 @@ WIN = sys.platform == "win32"
 datas = []
 # smolagents: its prompt templates (smolagents/prompts/*.yaml, a data-only folder with no __init__.py) are
 # loaded at agent creation via importlib.resources; static analysis can't see them.
-for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "rapidocr_onnxruntime", "fastembed", "smolagents"):
+for pkg in ("safehttpx", "groovy", "rapidocr_onnxruntime", "fastembed", "smolagents"):
     datas += collect_data_files(pkg)
 datas += [
     (str(ROOT / "packaging" / "models"), "models"),
@@ -19,7 +19,7 @@ datas += [
 ]
 
 hiddenimports = []
-for pkg in ("gradio", "gradio_client", "uvicorn", "smolagents", "keyring.backends"):
+for pkg in ("smolagents", "keyring.backends"):
     hiddenimports += collect_submodules(pkg)
 hiddenimports += ["webview"]
 binaries = []
@@ -46,7 +46,7 @@ a = Analysis(
     datas=datas,
     hiddenimports=hiddenimports,
     excludes=["tkinter", "torch", "matplotlib.tests", "pytest"],
-    module_collection_mode={"gradio": "py"},  # gradio inspects its own source files
+    module_collection_mode={},
 )
 pyz = PYZ(a.pure)
 exe = EXE(

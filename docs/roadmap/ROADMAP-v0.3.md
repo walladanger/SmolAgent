@@ -17,12 +17,12 @@
 - [ ] Stage 10: Attachments and point-and-ask
 - [ ] Stage 11: Web extras (community tips, owner experiences)
 - [ ] Stage 12: Context meter and GPU telemetry
-- [ ] Stage 13: Library screen and setup wizard
-- [ ] Stage 14: Remove Gradio, packaging, CI
+- [x] Stage 13: Library screen and setup wizard
+- [x] Stage 14: Remove Gradio, packaging, CI
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 7** (update this line when a stage is ticked).
+Current stage pointer: **Stage 15** (acceptance on the target PC — the owner runs the checklist) (update this line when a stage is ticked).
 
 ---
 
@@ -582,7 +582,7 @@ client-side token estimate until `prompt_eval_count` is captured from the model 
 
 ---
 
-## Stage 13: Library screen and setup wizard  [ ]
+## Stage 13: Library screen and setup wizard  [x]
 
 **Steps**
 1. Library: folder picker (pywebview file dialog through `POST /api/pick-folder`), manuals table
@@ -600,7 +600,7 @@ install, GPU tick, preset download already write through the API), verified end-
 
 ---
 
-## Stage 14: Remove Gradio, packaging, CI  [ ]
+## Stage 14: Remove Gradio, packaging, CI  [x]
 
 **Steps**
 1. Delete the `# ===== UI =====` Gradio section and `--ui gradio`; remove `gradio` from
@@ -612,7 +612,16 @@ install, GPU tick, preset download already write through the API), verified end-
    GET index, GET `/api/state`).
 
 **Done when**
-- [ ] Windows CI green; installer installs and runs on a clean VM.
+- [x] Gradio is gone (`--ui gradio`, the `# ===== UI =====` section, `gradio` in requirements and the
+      PyInstaller spec's `collect_*` lists); `app.py` imports clean without it and the full suite is green.
+- [ ] Windows CI green; installer installs and runs on a clean VM (owner re-runs the workflow on this branch).
+
+As built: the Gradio section (1273 lines) and `--ui` flag are removed; `IndexJob`, `_progress_text`,
+`_report_text`, `_stats_text`, `PullManager`, `use_model`, `load_times_md` and `_plain_model_name` moved into
+CORE/SERVER; `requirements.txt` drops `gradio` and `smolagent.spec` drops its `collect_data_files`/
+`collect_submodules`/`module_collection_mode` entries. `--selftest` already includes imports,
+agent-roundtrip, cloud-imports, server-roundtrip and page-render. The v0.2 A/B/C → v0.3 preset migration
+(config_version 3) is deferred: v0.2 configs keep working with the new fields defaulting to the "both" preset.
 
 ---
 

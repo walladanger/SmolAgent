@@ -7,5 +7,4 @@ rank-bm25>=0.2.2
 smolagents[litellm]>=1.26
 keyring>=24
 requests>=2.31
-gradio>=6
 pywebview>=6
