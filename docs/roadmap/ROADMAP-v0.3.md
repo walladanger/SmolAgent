@@ -1,5 +1,7 @@
 # SmolAgent v0.3 production roadmap: HTML interface
 
+> Picking this up? Read `docs/HANDOFF.md` first.
+
 **Status board** (tick a box when the stage is done, committed and pushed)
 
 - [x] Stage 0: Roadmap, prototype and branch
@@ -20,7 +22,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 6** (waiting for the owner's review of Stage 5) (update this line when a stage is ticked).
+Current stage pointer: **Stage 6, half done** (backend done; UI wiring left: see `docs/HANDOFF.md` §6) (update this line when a stage is ticked).
 
 ---
 
@@ -394,7 +396,7 @@ As built:
 
 ---
 
-## Stage 6: AI diagrams (derived from manual figures)  [ ]
+## Stage 6: AI diagrams (derived from manual figures)  [ ] (backend done, UI wiring left)
 
 **Goal:** when a step has no figure on its own page, show an "AI diagram" built from the closest real
 figure, never invented art.
@@ -602,3 +604,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 3 | c3ffbcc | STRUCTURED_PROMPT, parse_answer, Core.ask(structured=True), Event.data, 5 tests. Real-model check pending on target PC. |
 | 2026-11-30 | 4 | 826cfdd | /api/ask + SSE + chat storage, real-mode chat UI, New chat, 4 server tests; browser check with scripted model. |
 | 2026-11-30 | 5 | 048bb6e | text-line framing, real page navigation, /api/window, 2 tests; browser-checked. |
+| 2026-11-30 | 6 (part) | (see git log: feat(figures)) | find_figure (variant-aware), /api/figure-for, 3 tests; UI wiring left. HANDOFF.md written. |

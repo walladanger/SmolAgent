@@ -158,3 +158,20 @@ def test_meta_has_text_lines(tmp_home, legend_pdf):
 
     meta = app.page_meta(Lib(), "overview.pdf", 1, ocr=None)
     assert any(ln[0] == round(43 * 110 / 72) for ln in meta["lines"])
+
+
+def test_name_score():
+    assert app._name_score("guide pins", "Guide Pins") == 1.0
+    assert app._name_score("the brake caliper", "Brake Caliper") == 1.0
+    assert app._name_score("spring", "Brake Hose with Ring Connection and Banjo Bolt") == 0.0
+
+
+def test_figure_for_endpoint(page_server):
+    srv, base = page_server
+    h = {app.TOKEN_HEADER: srv.token}
+    got = requests.get(base + "/api/figure-for", params={"file": "Brake System.pdf", "part": "guide pins", "near": 1},
+                       headers=h, timeout=60).json()["found"]
+    assert got["page"] == 1 and got["item"]["name"] == "Guide Pins" and got["item"]["torque_nm"] == 30.0
+    none = requests.get(base + "/api/figure-for", params={"file": "Brake System.pdf", "part": "flux capacitor"},
+                        headers=h, timeout=60).json()["found"]
+    assert none is None

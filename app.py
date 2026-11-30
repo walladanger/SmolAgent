@@ -2120,6 +2120,70 @@ def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], l
 
 
 
+def _name_score(part: str, name: str) -> float:
+    """How well a legend name matches the part a step is about (token overlap, 0..1)."""
+    a = {t for t in _tokens(part) if len(t) > 2}
+    b = {t for t in _tokens(name) if len(t) > 2}
+    if not a or not b:
+        return 0.0
+    stem = lambda t: t[:-1] if t.endswith("s") else t  # noqa: E731
+    a, b = {stem(t) for t in a}, {stem(t) for t in b}
+    return len(a & b) / len(b)
+
+
+def find_figure(library: "Library", file: str, part: str, near: int | None = None, max_pages: int = 12,
+                ocr: Callable[[bytes], list[str]] | None = ocr_png) -> dict | None:
+    """The manual figure that best shows `part` (roadmap Stage 6): pages of `file` that the search finds for the
+    part, plus the overview pages just before `near`, scored by how well a legend item names the part.
+    Returns {file, page, figure, item, legend} or None. Never invents: no matching legend item, no figure."""
+    if not part.strip() or file not in library.page_counts():
+        return None
+    n = library.page_counts()[file]
+    pages: list[int] = [p for p in range(near, max(0, near - 8), -1) if 1 <= p <= n] if near else []
+    for h in library.search(part, k=16):  # overview pages just before the step first, then search hits
+        if h.file == file and h.page not in pages:
+            pages.append(h.page)
+    import pymupdf as fitz
+
+    code_re = re.compile(r"\b(?=[A-Z0-9-]*\d)(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{1,5}(?:-[A-Z0-9]{1,4})?\b")
+    with fitz.open(library.pdf_path(file)) as doc:
+        def codes(pg: int) -> list[str]:  # variant codes such as FN3, FNR-G, C60 printed on a page
+            text = re.sub(r"\b([A-Z]{2,})\s(\d)\b", r"\1\2", doc[pg - 1].get_text())  # "FN 3" -> "FN3"
+            return [c for c in code_re.findall(text) if not re.fullmatch(r"[A-Z]\d", c)]  # "P1" = link debris
+
+        want: set[str] = set()
+        if near:  # the variant the step's page is about: its most frequent code(s)
+            from collections import Counter
+
+            cnt = Counter()
+            for pg in range(near, max(0, near - 5), -1):  # a procedure's later pages inherit its heading's variant
+                cnt = Counter(codes(pg))
+                if cnt:
+                    break
+            if cnt:
+                top = max(cnt.values())
+                want = {c for c, v in cnt.items() if v == top}
+        page_codes = {p: set(codes(p)) for p in pages[:max_pages]}
+    best = None
+    for p in pages[:max_pages]:
+        try:
+            meta = page_meta(library, file, p, ocr)
+        except Exception:
+            continue
+        if not meta["figures"] or not meta["legend"]:
+            continue
+        same_variant = 0.3 if want and (want & page_codes[p]) else 0.0  # e.g. the FN3 overview for an FN3 job
+        closeness = 0.05 / (1 + abs((near or p) - p))
+        for item in meta["legend"]:
+            score = _name_score(part, item["name"])
+            if score < 0.5:
+                continue
+            score += same_variant + closeness
+            if best is None or score > best[0]:
+                best = (score, {"file": file, "page": p, "figure": 0, "item": item, "legend": meta["legend"]})
+    return best[1] if best else None
+
+
 def _version_key(v: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", v))
 
@@ -3030,6 +3094,15 @@ class Server:
                         return self._json(state_dict(server.core))
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
+                    if url.path == "/api/figure-for":
+                        f = (q.get("file") or [""])[0]
+                        part = (q.get("part") or [""])[0][:120]
+                        near = (q.get("near") or [""])[0]
+                        try:
+                            got = find_figure(server.core.library, f, part, int(near) if near.isdigit() else None)
+                        except Exception as e:
+                            return self._json({"error": _one_line(e)}, 500)
+                        return self._json({"found": got})
                     if url.path == "/api/events":
                         return self._events(q)
                     if url.path == "/api/chat":
