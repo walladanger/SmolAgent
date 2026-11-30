@@ -1800,6 +1800,191 @@ def render_page(library: "Library", file: str, page: int) -> Path:
     os.replace(tmp, out)
     return out
 
+# ---- page service (HTML UI): sharp renders, figure boxes, legends ----
+UNIT_DPI = 110  # page coordinates sent to the UI are in 110-dpi pixels (A4 = 910 x 1287), whatever the render dpi
+FIG_MIN_PT = 60  # images smaller than this (logos, note icons) are not figures
+_ITEM_RE = re.compile(r"^(\d{1,2})\s*[-–]\s*(\S.*)$")
+_CODE_RE = re.compile(r"\b([A-Z]\d{2}\s?-\s?\d{4,5})\b")
+_NM_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*Nm\b")
+_CHECKBOX = {"❑", "q", "", "□"}
+
+
+def _file_tag(path: Path) -> str:
+    st = path.stat()
+    return hashlib.sha256(f"{path.name}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
+
+
+def render_page_jpeg(library: "Library", file: str, page: int, dpi: int = 200) -> Path:
+    """Greyscale JPEG of one manual page at `dpi`, lightly sharpened (line drawings stay crisp when the
+    viewer zooms in). Cached under data_dir()/page_cache; the key includes the PDF's size and mtime."""
+    from PIL import Image, ImageFilter
+    import pymupdf as fitz
+
+    dpi = max(72, min(int(dpi), 300))
+    pdf = library.pdf_path(file)
+    cache = data_dir() / "page_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    out = cache / f"{_file_tag(pdf)}_{page}_{dpi}.jpg"
+    if out.exists():
+        return out
+    with fitz.open(pdf) as doc:
+        pix = doc[page - 1].get_pixmap(dpi=dpi)
+    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L")
+    im = im.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=2))
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    im.save(tmp, "JPEG", quality=85, optimize=True)
+    os.replace(tmp, out)
+    return out
+
+
+@dataclass
+class Figure:
+    x: float
+    y: float
+    w: float
+    h: float
+    code: str = ""
+
+
+@dataclass
+class LegendItem:
+    n: int
+    name: str
+    notes: list[str] = field(default_factory=list)
+    torque_nm: float | None = None
+
+
+def figure_boxes(pdf_page, ocr: Callable[[bytes], list[str]] | None = None) -> list[Figure]:
+    """Figures on a page in PDF points: raster images at least FIG_MIN_PT on both sides, overlapping
+    boxes merged, sorted top to bottom. With `ocr`, the figure code printed in the figure's
+    bottom-right corner (e.g. N46-10100) is read from the image."""
+    import pymupdf as fitz
+
+    boxes: list[list[float]] = []
+    for im in pdf_page.get_image_info():
+        x0, y0, x1, y1 = im["bbox"]
+        if x1 - x0 < FIG_MIN_PT or y1 - y0 < FIG_MIN_PT:
+            continue
+        for b in boxes:
+            if not (x1 < b[0] or x0 > b[2] or y1 < b[1] or y0 > b[3]):
+                b[:] = [min(b[0], x0), min(b[1], y0), max(b[2], x1), max(b[3], y1)]
+                break
+        else:
+            boxes.append([x0, y0, x1, y1])
+    boxes.sort(key=lambda b: (round(b[1]), b[0]))
+    out = []
+    for x0, y0, x1, y1 in boxes:
+        code = ""
+        if ocr is not None:
+            corner = fitz.Rect(x0 + (x1 - x0) * 0.55, y0 + (y1 - y0) * 0.78, x1, y1)
+            try:
+                png = pdf_page.get_pixmap(dpi=300, clip=corner).tobytes("png")
+                m = _CODE_RE.search(" ".join(ocr(png)).replace(" ", ""))
+                code = m.group(1).replace(" ", "") if m else ""
+            except Exception:  # OCR is a nicety: a figure without a code is still a figure
+                code = ""
+        out.append(Figure(x0, y0, x1 - x0, y1 - y0, code))
+    return out
+
+
+def parse_legend(pdf_page, figures: list[Figure] | None = None) -> list[LegendItem]:
+    """Numbered parts lists such as '1 - Cover Plate' with their checkbox notes ('❑ 12 Nm').
+    Only lines left of the first figure (the legend column) start items; notes may run full width."""
+    lines = []
+    for b in pdf_page.get_text("dict")["blocks"]:
+        for ln in b.get("lines", []):
+            text = "".join(s["text"] for s in ln["spans"]).strip()
+            if text:
+                lines.append(((ln["bbox"][1] + ln["bbox"][3]) / 2, ln["bbox"][0], text))
+    lines.sort()
+    rows: list[list] = []  # lines whose centres are within 4 pt form one row, read left to right
+    for ln in lines:
+        if rows and ln[0] - rows[-1][0][0] < 4:
+            rows[-1].append(ln)
+        else:
+            rows.append([ln])
+    lines = [ln for row in rows for ln in sorted(row, key=lambda t: t[1])]
+    fig_left = min((f.x for f in figures or []), default=pdf_page.rect.width)
+    items: list[LegendItem] = []
+    note_open = False
+    for _, x, text in lines:
+        m = _ITEM_RE.match(text)
+        if m and x < fig_left and len(m.group(2)) <= 80:
+            n = int(m.group(1))
+            if items and n <= items[-1].n:  # numbering restarted: a second list or a body paragraph
+                if n == 1:
+                    items = []
+                else:
+                    continue
+            items.append(LegendItem(n, m.group(2).strip()))
+            note_open = False
+            continue
+        if not items:
+            continue
+        if text in _CHECKBOX:
+            items[-1].notes.append("")
+            note_open = True
+            continue
+        if text[:1] in _CHECKBOX and text[1:2] == " ":
+            items[-1].notes.append(text[2:].strip())
+            note_open = True
+            continue
+        if note_open and items[-1].notes:
+            prev = items[-1].notes[-1]
+            if prev.endswith(("\u2010", "\u00ad")) or (prev.endswith("-") and prev[-2:-1].isalpha()):
+                items[-1].notes[-1] = prev[:-1] + text  # word broken across lines ("with‐ out")
+            else:
+                items[-1].notes[-1] = (prev + " " + text).strip()
+    for it in items:
+        it.notes = [n for n in it.notes if n]
+        for n in it.notes:
+            t = _NM_RE.search(n)
+            if t:
+                it.torque_nm = float(t.group(1).replace(",", "."))
+                break
+    return items
+
+
+def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], list[str]] | None = ocr_png) -> dict:
+    """{w, h, title, figures, legend} for one page, coordinates in UNIT_DPI pixels. Cached as JSON next to
+    the renders (computing it OCRs each figure's corner once)."""
+    import pymupdf as fitz
+
+    pdf = library.pdf_path(file)
+    cache = data_dir() / "page_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    out = cache / f"{_file_tag(pdf)}_{page}.meta.json"
+    if out.exists():
+        try:
+            return json.loads(out.read_text("utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    k = UNIT_DPI / 72
+    with fitz.open(pdf) as doc:
+        p = doc[page - 1]
+        figs = figure_boxes(p, ocr)
+        legend = parse_legend(p, figs)
+        title = ""
+        for b in p.get_text("dict")["blocks"]:
+            for ln in b.get("lines", []):
+                spans = [s for s in ln["spans"] if s["text"].strip()]
+                if spans and max(s["size"] for s in spans) >= 12 and 70 < ln["bbox"][1] < p.rect.height * 0.92:
+                    title = "".join(s["text"] for s in spans).strip()
+                    break
+            if title:
+                break
+        meta = {
+            "w": round(p.rect.width * k), "h": round(p.rect.height * k), "title": title,
+            "figures": [{"x": round(f.x * k), "y": round(f.y * k), "w": round(f.w * k), "h": round(f.h * k),
+                         "code": f.code} for f in figs],
+            "legend": [asdict(i) for i in legend],
+        }
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(meta), "utf-8")
+    os.replace(tmp, out)
+    return meta
+
+
 
 def _version_key(v: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", v))
@@ -2601,6 +2786,8 @@ class Server:
                         return self._json({"error": "forbidden"}, 403)
                     if url.path == "/api/state":
                         return self._json(state_dict(server.core))
+                    if url.path.startswith("/api/page/"):
+                        return self._page(url.path[len("/api/page/"):], q)
                     return self._json({"error": "not found"}, 404)
                 name = "index.html" if url.path in ("/", "/index.html") else url.path.lstrip("/")
                 if name.startswith("ui/"):
@@ -2614,6 +2801,35 @@ class Server:
                 if ctype.startswith("text/") or ctype.endswith("javascript"):
                     ctype += "; charset=utf-8"
                 self._send(200, path.read_bytes(), ctype)
+
+            def _page(self, rest: str, q: dict) -> None:
+                from urllib.parse import unquote
+
+                parts = rest.split("/")
+                want_meta = parts[-1] == "meta"
+                if want_meta:
+                    parts = parts[:-1]
+                if len(parts) != 2:
+                    return self._json({"error": "use /api/page/<file>/<page>[/meta]"}, 404)
+                file, num = unquote(parts[0]), parts[1].removesuffix(".jpg")
+                counts = server.core.library.page_counts()
+                if file not in counts or not num.isdigit() or not 1 <= int(num) <= counts[file]:
+                    return self._json({"error": "no such page"}, 404)
+                page = int(num)
+                try:
+                    if want_meta:
+                        return self._json(page_meta(server.core.library, file, page))
+                    dpi = int((q.get("dpi") or ["200"])[0]) if (q.get("dpi") or ["200"])[0].isdigit() else 200
+                    path = render_page_jpeg(server.core.library, file, page, dpi)
+                except Exception as e:
+                    return self._json({"error": f"couldn't render the page: {_one_line(e)}"}, 500)
+                etag = '"' + path.stem + '"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return None
+                return self._send(200, path.read_bytes(), "image/jpeg", {"ETag": etag})
 
             def do_POST(self):  # noqa: N802
                 url = urlparse(self.path)
