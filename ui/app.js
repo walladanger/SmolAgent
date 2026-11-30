@@ -193,7 +193,7 @@ if(S.view==='config')renderCfg();if(S.view==='library')renderLib();if(S.view==='
 const openHelp=k=>{const [s,hv,what,when,trade]=HELP[k];let pc='';if(k==='presets'){const v=vram(),best=v>=44?'Large + small model, two GPUs':v>=22?'One model, one GPU':'a smaller model';pc=`You have ${v} GB on the ticked GPUs, so <b>${best}</b> is the best fit.`}
 if(k==='gpus')pc=S.gpus.map(g=>`${esc(g.name)}: ${g.vram} GB, PCIe ${g.pcie}${g.disp?', drives a monitor':''}`).join('<br>');if(k==='ctx')pc='32768 tokens is right for your GPUs.';
 const h=$('#help');h.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center"><h3>${esc(s)}</h3><button class="ghost" type="button" id="helpX" aria-label="Close help">${ic('x')}</button></div><p style="color:var(--mute)">${esc(hv)}</p><h4>What it does</h4><p>${esc(what)}</p><h4>When to change it</h4><p>${esc(when)}</p><h4>Trade-offs</h4><p>${esc(trade)}</p>${pc?`<div class="pc"><b>On this PC</b><br>${pc}</div>`:''}`;h.classList.add('on');h.setAttribute('aria-hidden','false');$('#helpX').focus()};
-const setPreset=id=>{const p=PRESETS.find(x=>x.id===id);S.preset=id;Object.assign(S.roles.thorough,{prov:'local',model:p.t,think:true});Object.assign(S.roles.quick,{prov:'local',model:p.q,think:false});S.check=p.c?{mode:'consensus',model:p.c}:{mode:'off',model:S.check.model};S.ctx=p.ctx||32768;S.kv=p.kv||'f16';if(p.c)download(p.c);
+const setPreset=id=>{if(!DEMO){api('/api/preset',{method:'POST',body:JSON.stringify({id:PRESET_IDS[id]||id})}).then(st=>{applyState(st);pill();if(S.view==='config')renderCfg()}).catch(e=>toast(e.message));return}const p=PRESETS.find(x=>x.id===id);S.preset=id;Object.assign(S.roles.thorough,{prov:'local',model:p.t,think:true});Object.assign(S.roles.quick,{prov:'local',model:p.q,think:false});S.check=p.c?{mode:'consensus',model:p.c}:{mode:'off',model:S.check.model};S.ctx=p.ctx||32768;S.kv=p.kv||'f16';if(p.c)download(p.c);
 if(p.swap&&!S.swap){S.swap=true;toast('Model swapping turned on for the Swap preset')}else toast(p.nm+' selected')};
 const download=n=>{if(S.dl[n]!=null)return;S.dl[n]=0;const t=setInterval(()=>{S.dl[n]=Math.min(100,S.dl[n]+7);if(S.dl[n]>=100){clearInterval(t);delete S.dl[n];const m=mdl(n);if(m)m.have=true;else S.models.push({n,gb:5,have:true,tools:true});toast(n+' downloaded');pill()}if(S.view==='config')renderCfg()},200)};
 document.addEventListener('toggle',e=>{if(e.target.classList&&e.target.classList.contains('kit'))S.kitMin=!e.target.open},true);
@@ -249,8 +249,8 @@ if(t.id==='fadeT'){S.fade=t.checked;applyLook();renderCfg();return}
 if(d.rprov){const R=S.roles[d.rprov];R.prov=t.value;R.model=t.value==='local'?S.models[0].n:'';S.preset='custom';renderCfg();return}
 if(d.rmodel){S.roles[d.rmodel].model=t.value;S.preset='custom';renderCfg();return}
 if(d.think){S.roles[d.think].think=t.checked;S.preset='custom';renderCfg();return}
-if(t.id==='chkMode'){S.check.mode=t.value;S.preset='custom';renderCfg();pill();return}
-if(t.id==='chkModel'){S.check.model=t.value;return}
+if(t.id==='chkMode'){S.check.mode=t.value;S.preset='custom';if(!DEMO)patch({check_mode:t.value,preset:'custom'});renderCfg();pill();return}
+if(t.id==='chkModel'){S.check.model=t.value;if(!DEMO)patch({check_model:t.value,preset:'custom'});return}
 if(t.id==='ctx'){S.ctx=Math.max(4096,Math.round(Number(t.value)||32768));if(!DEMO)patch({num_ctx:S.ctx});return}
 if(t.name==='kv'){S.kv=t.value;if(!DEMO)patch({kv_cache:S.kv});return}
 if(t.name==='mode'){S.mode=t.value;return}});
@@ -331,6 +331,7 @@ const applyState=st=>{const s=st.settings;S.real=st;
 if(st.status)S.status=st.status;
 S.gpus=st.gpus.map(g=>({id:g.uuid,name:g.name,vram:g.vram_gb,pcie:g.pcie,disp:g.display,on:g.on}));S.cpu=s.cpu_only;
 S.ctx=s.num_ctx;S.kv=s.kv_cache;S.swap=s.swapping;S.engine=s.provider==='engine'?'builtin':'own';S.url=s.ollama_url;
+S.check={mode:s.check_mode||'off',model:s.check_model||S.check.model};S.preset=PRESET_IDS[s.preset]||s.preset||'both';
 S.roles.thorough={...S.roles.thorough,prov:s.thorough_provider,model:s.thorough_model,think:s.thorough_think};
 S.roles.quick={...S.roles.quick,prov:s.quick_provider,model:s.quick_model,think:s.quick_think};
 S.notices=st.notices;Object.keys(st.keys||{}).forEach(k=>S.keys[k]=st.keys[k]?'••••••••':'')};

@@ -198,3 +198,25 @@ def test_gpu_telemetry_bad_run_returns_empty(tmp_path, monkeypatch):
         stdout = ""
 
     assert core.gpu_telemetry(lambda cmd, **kw: Bad()) == []
+
+
+# ---- Stage 8: presets ----
+def test_apply_html_preset_sets_roles_and_check():
+    s = app.apply_html_preset(app.Settings(), "xchk")
+    assert (s.thorough_model, s.quick_model) == ("qwen3.8:27b-q4_K_M", "qwen3.8:27b-q4_K_M")
+    assert s.check_mode == "consensus" and s.check_model == "inkling-2-mini"
+    assert s.preset == "xchk" and s.roles_set is True
+
+    s = app.apply_html_preset(app.Settings(), "long")
+    assert s.num_ctx == 131072 and s.kv_cache == "q8_0" and s.check_mode == "off"
+    assert app.apply_html_preset(app.Settings(), "bogus").preset == "both"  # unknown id is a no-op
+
+
+def test_preset_endpoint(server):
+    srv, base, core = server
+    r = requests.post(base + "/api/preset", json={"id": "xchk"}, headers=_h(srv), timeout=10)
+    assert r.status_code == 200
+    st = r.json()["settings"]
+    assert st["check_mode"] == "consensus" and st["preset"] == "xchk"
+    assert core.get_settings().thorough_model == "qwen3.8:27b-q4_K_M"
+    assert requests.post(base + "/api/preset", json={"id": "nope"}, headers=_h(srv), timeout=5).status_code == 400

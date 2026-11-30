@@ -70,6 +70,9 @@ class Settings:
     roles_set: bool = False
     swapping: bool = True
     kv_cache: str = "f16"  # f16 | q8_0
+    check_mode: str = "off"  # off | review | consensus (roadmap Stage 8/9)
+    check_model: str = "inkling-2-mini"
+    preset: str = "both"  # the preset card last applied (roadmap Stage 8)
     gpus: list[str] | None = None  # None = all detected GPUs
     gpus_known: list[str] = field(default_factory=list)
     cpu_only: bool = False
@@ -2954,6 +2957,21 @@ def _settable() -> dict[str, type]:
     return out
 
 
+def apply_html_preset(s: Settings, preset_id: str) -> Settings:
+    """Apply one of the five v0.3 preset cards (roadmap Stage 8): roles, context, KV cache, swapping and
+    check mode together. Unknown ids are a no-op (returns a copy unchanged)."""
+    p = next((x for x in HTML_PRESETS if x["id"] == preset_id), None)
+    if p is None:
+        return replace(s)
+    return replace(s,
+                   thorough_provider="local", thorough_model=p["thorough"], thorough_think=True,
+                   quick_provider="local", quick_model=p["quick"], quick_think=False,
+                   check_mode="consensus" if p.get("consensus") else "off",
+                   check_model=p.get("partner", "inkling-2-mini"),
+                   num_ctx=p.get("ctx", 32768), kv_cache=p.get("kv", "f16"),
+                   swapping=bool(p.get("swap")), preset=preset_id, roles_set=True)
+
+
 def state_dict(core: "Core", with_status: bool = True) -> dict:
     """Everything the HTML UI needs to draw itself. Never contains API keys (keys live in keyring)."""
     s = core.get_settings()
@@ -3270,6 +3288,12 @@ class Server:
                     except (ValueError, TypeError) as e:
                         return self._json({"error": str(e)}, 400)
                     server.core.set_settings(new)
+                    return self._json(state_dict(server.core, with_status=False))
+                if url.path == "/api/preset":
+                    pid = body.get("id") if isinstance(body, dict) else None
+                    if pid not in {p["id"] for p in HTML_PRESETS}:
+                        return self._json({"error": "unknown preset"}, 400)
+                    server.core.set_settings(apply_html_preset(server.core.get_settings(), pid))
                     return self._json(state_dict(server.core, with_status=False))
                 return self._json({"error": "not found"}, 404)
 

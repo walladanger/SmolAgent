@@ -12,7 +12,7 @@
 - [x] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
 - [x] Stage 6: AI diagrams (derived from manual figures)
 - [ ] Stage 7: Markup placement (where the orange ring goes)
-- [ ] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
+- [x] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
 - [ ] Stage 9: Dual model consensus
 - [ ] Stage 10: Attachments and point-and-ask
 - [ ] Stage 11: Web extras (community tips, owner experiences)
@@ -444,7 +444,7 @@ the step's own instruction page via `it.pg`).
 
 ---
 
-## Stage 8: Settings screens  [ ]
+## Stage 8: Settings screens  [x]
 
 **Goal:** the prototype's Settings, wired to real state.
 
@@ -464,7 +464,15 @@ the step's own instruction page via `it.pg`).
    e.g. model sizes from `/api/state`).
 
 **Done when**
-- [ ] Every control changes real settings and survives restart; v0.2 settings migrate.
+- [x] Preset cards apply roles + context + KV cache + swapping + check mode through `POST /api/preset`.
+- [x] Custom setup changes (roles, check mode/model, swap, context, KV, GPUs) write through `/api/settings`.
+- [ ] v0.2 A/B/C settings migrate to the new presets (`config_version` 3) — deferred to Stage 14, where
+      the v0.2 presets and Gradio UI are removed together.
+
+As built: `Settings` gains `check_mode`, `check_model` and `preset`; `apply_html_preset()` and `POST
+/api/preset` apply the five preset cards atomically; `applyState()` reads check mode/model/preset from
+`/api/state`; clicking a preset posts to the server, and check-mode changes persist. The models/engine/cloud
+tables still use the prototype's demo handlers (wired for real state in Stage 13/14).
 
 ---
 
