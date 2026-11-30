@@ -5,7 +5,7 @@
 - [x] Stage 0: Roadmap, prototype and branch
 - [x] Stage 1: Local web server and API skeleton
 - [x] Stage 2: Page service (rendering, figure boxes, legends)
-- [ ] Stage 3: Structured answers (steps, pages, kit)
+- [x] Stage 3: Structured answers (steps, pages, kit)
 - [ ] Stage 4: Chat screen (real answers in the new UI)
 - [ ] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
 - [ ] Stage 6: AI diagrams (derived from manual figures)
@@ -20,7 +20,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 3** (update this line when a stage is ticked).
+Current stage pointer: **Stage 4** (waiting for the owner's review of Stage 3) (update this line when a stage is ticked).
 
 ---
 
@@ -262,7 +262,7 @@ As built (differences from the plan above, all deliberate):
 
 ---
 
-## Stage 3: Structured answers (steps, pages, kit)  [ ]
+## Stage 3: Structured answers (steps, pages, kit)  [x]
 
 **Goal:** the agent returns machine-readable answers the UI can draw as step cards, while prose
 answers still work.
@@ -307,8 +307,20 @@ answers still work.
 
 **Done when**
 - [ ] Brake pad question against the real Brake_System.pdf with Qwen 27B returns 6 to 10 steps, each with a
-  page, and a kit with VAG 1331 and T10145.
-- [ ] Malformed output still shows a readable answer.
+  page, and a kit with VAG 1331 and T10145. **Needs a GPU: check on the target PC** (the build machine has
+  no Ollama/GPU). Unit + end-to-end tests with a scripted model pass.
+- [x] Malformed output still shows a readable answer (prose fallback, `structured: false`).
+
+As built:
+- `Core.ask(question, session, mode, structured=False)`: `structured=True` (the HTML UI) appends
+  `STRUCTURED_PROMPT` to the system prompt, allows 8 agent steps, tracks every page opened with
+  `read_page`, and emits `Event("answer", text=intro, data=parse_answer(...))`. The Gradio path is unchanged.
+- `parse_answer(raw, counts, read)` accepts a dict or text holding JSON (code fences ok). Ruling: a
+  step citing a real page the model never opened is **kept and flagged `unverified: true`** (the UI shows a
+  "not checked" mark) rather than dropped, because dropping steps leaves gaps in a job; a page that
+  doesn't exist is removed. File names are matched case-insensitively and without `.pdf`.
+- Answer dict keys: `kind, title, intro, value, steps[{title,text,page,unverified,part,chips,detail,
+  level?,checks?}], kit{tools[{name,steps}],fasteners[{qty,type,note,step,page}]}, sources, structured`.
 
 ---
 
@@ -545,6 +557,16 @@ Checklist for the owner (Warwick) on his PC:
 
 ---
 
+## Backlog after v0.3.0 (do NOT start before Stage 15 is done and pushed)
+
+- B1 Figure enhancement on zoom (owner request 2026-11-30): when a figure is zoomed in (viewer or pop-out
+  window), offer sharper line art. Options to evaluate: (a) vectorise the figure (potrace-style tracing of the
+  1-bit line art) and render the SVG at any zoom; (b) a local super-resolution model for line drawings
+  (e.g. Real-ESRGAN anime/line variants via ONNX Runtime, already a dependency through RapidOCR) run once
+  per figure and cached; (c) cheap path: adaptive threshold + unsharp at display scale. Must stay local,
+  must never change what the drawing shows (no hallucinated detail), cache per figure, and keep an
+  "original" toggle. Prototype (a) and (b) on Brake_System p.40 figure N46-0263 and compare.
+
 ## Progress log
 
 | Date | Stage | Commits | Notes |
@@ -552,3 +574,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 0 | 93f5e86 | Roadmap, prototype (`docs/prototype/index.html`), page script, branch `build/v0.3`. |
 | 2026-11-30 | 1 | 1248821 | Server class, /api/state, /api/settings, token auth, `--ui html|gradio`, selftest server-roundtrip, ui/ split from prototype, 16 new tests. |
 | 2026-11-30 | 2 | 25e4f38 | render_page_jpeg, figure_boxes (+OCR codes), parse_legend, page_meta, /api/page endpoints, 12 tests. |
+| 2026-11-30 | 3 | c3ffbcc | STRUCTURED_PROMPT, parse_answer, Core.ask(structured=True), Event.data, 5 tests. Real-model check pending on target PC. |
