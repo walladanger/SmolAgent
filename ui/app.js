@@ -351,14 +351,18 @@ const pageKey=async(file,page)=>{const k=file+'|'+page;if(PAGE_KEY[k])return PAG
   let m={w:910,h:1287,title:'',figures:[],legend:[]};try{m=await api(`/api/page/${encodeURIComponent(file)}/${page}/meta`)}catch(e){}
   PAGES[id]={doc:file,pg:page,fig:(m.figures||[]).map(f=>f.code).filter(Boolean).join(' / '),title:m.title||`${file.replace(/\.pdf$/i,'')} page ${page}`,
     img:`/api/page/${encodeURIComponent(file)}/${page}?dpi=200&t=${encodeURIComponent(TOKEN)}`,w:m.w,h:m.h,legend:m.legend||[],lines:m.lines||[],
-    figs:(m.figures||[]).map(f=>[f.x,f.y,f.w,f.h,f.code||'Figure'])};
+    figs:(m.figures||[]).map(f=>[f.x,f.y,f.w,f.h,f.code||'Figure']),
+    figmarks:(m.figures||[]).map(f=>f.marks||[])};
   return id};
 const focusBox=(p,f)=>{const [x,y,w,h]=f;let x0=x,y0=y,x1=x+w,y1=y+h;
   (p.lines||[]).forEach(([lx,ly,lw,lh])=>{const cy=ly+lh/2;const beside=cy>=y-10&&cy<=y+h&&lx+lw<=x+10;const above=ly+lh<=y&&ly+lh>=y-140&&lx<x+w;
     if(beside||above){x0=Math.min(x0,lx);y0=Math.min(y0,ly);x1=Math.max(x1,lx+lw);y1=Math.max(y1,ly+lh)}});
   const pad=24;return [Math.max(0,x0-pad),Math.max(0,y0-pad),Math.min(p.w,x1+pad)-Math.max(0,x0-pad),Math.min(p.h,y1+pad)-Math.max(0,y0-pad)]};
-const markFor=(pid,st,i)=>{const p=PAGES[pid];if(!p||!p.figs||!p.figs.length)return null;const f=p.figs[Math.min(i,p.figs.length-1)],[x,y,w,h]=f;
+const legendNFor=(p,want)=>{const w=(want||'').toLowerCase();if(!w)return null;const li=(p.legend||[]).find(l=>w&&(l.name.toLowerCase().includes(w)||w.includes(l.name.toLowerCase())));return li?li.n:null};
+const markFor=(pid,st,i)=>{const p=PAGES[pid];if(!p||!p.figs||!p.figs.length)return null;const fi=Math.min(i,p.figs.length-1),f=p.figs[fi],[x,y,w,h]=f;
   const lab=[st.part?st.part[0].toUpperCase()+st.part.slice(1):st.title,st.text].filter(Boolean).join('\n');
+  const n=legendNFor(p,st.part||st.title),mk=(p.figmarks[fi]||[]).find(m=>m[0]===n);
+  if(mk){return {cx:mk[1],cy:mk[2],rx:Math.max(26,w*0.14),ry:Math.max(26,h*0.14),label:lab,lx:Math.max(20,mk[1]-330),ly:mk[2],fs:12,wrap:40,fig:focusBox(p,f)}}
   return {cx:x+w/2,cy:y+h/2,rx:w*0.42,ry:h*0.42,label:lab,lx:Math.max(20,x-330),ly:y+h/2,fs:12,wrap:40,fig:focusBox(p,f)}};
 const figIndexFor=(pid,st)=>{const p=PAGES[pid];if(!p||!p.figs)return 0;const want=(st.part||st.title||'').toLowerCase();
   const li=(p.legend||[]).find(l=>want&&(want.includes(l.name.toLowerCase())||l.name.toLowerCase().includes(want)));return 0+(li?0:0)};

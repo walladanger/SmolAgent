@@ -442,6 +442,12 @@ the step's own instruction page via `it.pg`).
 - [ ] On the brake job, rings land on the spring, connector 1, the two caps, the two pins, the
   resetting tool and the refitted pins (manual check against the prototype).
 
+As built (no-vision path): `ocr_boxes()` (RapidOCR word boxes) + `legend_marks()` locate each legend item
+number inside a figure crop; `/api/page/.../meta` now returns `figures[].marks` (`[n, x, y]`), and `markFor()`
+places the ring on the matched item's digit instead of the whole figure when a mark exists (figure-level ring
+remains the fallback). The vision path (D2) and arrow detection need a running vision model / the real
+manual and are left for the target PC.
+
 ---
 
 ## Stage 8: Settings screens  [x]

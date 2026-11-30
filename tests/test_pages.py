@@ -166,6 +166,30 @@ def test_name_score():
     assert app._name_score("spring", "Brake Hose with Ring Connection and Banjo Bolt") == 0.0
 
 
+def test_legend_marks_locate_item_numbers(legend_pdf):
+    """Stage 7: a fake OCR digit box inside a figure locates the matching legend item number."""
+    import pymupdf as fitz
+    with fitz.open(legend_pdf) as doc:
+        p = doc[0]
+        figs = app.figure_boxes(p, ocr=lambda png: ["N46-10100"])
+        legend = app.parse_legend(p, figs)
+        # one digit box at (100, 200, 20, 20) in the 300-dpi crop, reading "10" (Guide Pins)
+        marks = app.legend_marks(p, figs, legend, lambda png: [("10", 100.0, 200.0, 20.0, 20.0)])
+    assert marks and marks[0][0][0] == 10
+    # item 10 -> the figure's digit centroid mapped back into UNIT_DPI page pixels (crop is 300 dpi)
+    assert abs(marks[0][0][1] - round((183 + (100 + 10) / (340 * 300 / 72) * 340) * 110 / 72)) <= 2
+
+
+def test_page_meta_includes_marks(tmp_home, legend_pdf):
+    class Lib:
+        def pdf_path(self, f):
+            return legend_pdf
+
+    meta = app.page_meta(Lib(), "overview.pdf", 1, ocr=lambda png: ["N46-10100"],
+                         ocr_boxes=lambda png: [("2", 10.0, 10.0, 8.0, 8.0)])
+    assert "marks" in meta["figures"][0] and meta["figures"][0]["marks"][0][0] == 2
+
+
 def test_figure_for_endpoint(page_server):
     srv, base = page_server
     h = {app.TOKEN_HEADER: srv.token}

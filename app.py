@@ -244,6 +244,26 @@ def ocr_png(png: bytes) -> list[str]:
     return [item[1] for item in result or [] if item[1].strip()]
 
 
+def ocr_boxes(png: bytes) -> list[tuple[str, float, float, float, float]]:
+    """OCR a PNG and return (text, x, y, w, h) word boxes in pixels (RapidOCR, loaded lazily). Used for
+    locating legend item numbers inside figure crops (roadmap Stage 7)."""
+    global _ocr_engine
+    if _ocr_engine is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _ocr_engine = RapidOCR()
+    result, _ = _ocr_engine(png)
+    out: list[tuple[str, float, float, float, float]] = []
+    for item in result or []:
+        box, text = item[0], (item[1] or "").strip()
+        if not text or not box:
+            continue
+        xs = [p[0] for p in box]
+        ys = [p[1] for p in box]
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        out.append((text, x0, y0, x1 - x0, y1 - y0))
+    return out
+
+
 def _norm(s: str) -> str:
     return "".join(s.upper().split())
 
@@ -2079,15 +2099,18 @@ def parse_legend(pdf_page, figures: list[Figure] | None = None) -> list[LegendIt
     return items
 
 
-def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], list[str]] | None = ocr_png) -> dict:
+def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], list[str]] | None = ocr_png,
+              ocr_boxes: Callable | None = None) -> dict:
     """{w, h, title, figures, legend} for one page, coordinates in UNIT_DPI pixels. Cached as JSON next to
-    the renders (computing it OCRs each figure's corner once)."""
+    the renders (computing it OCRs each figure's corner once). With `ocr_boxes`, each figure also gets a
+    `marks` list of [n, x, y] legend-number positions (roadmap Stage 7)."""
     import pymupdf as fitz
 
     pdf = library.pdf_path(file)
     cache = data_dir() / "page_cache"
     cache.mkdir(parents=True, exist_ok=True)
-    out = cache / f"{_file_tag(pdf)}_{page}.meta2.json"
+    suffix = "meta3" if ocr_boxes is not None else "meta2"
+    out = cache / f"{_file_tag(pdf)}_{page}.{suffix}.json"
     if out.exists():
         try:
             return json.loads(out.read_text("utf-8"))
@@ -2107,10 +2130,12 @@ def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], l
                     break
             if title:
                 break
+        marks = legend_marks(p, figs, legend, ocr_boxes) if ocr_boxes is not None else [[] for _ in figs]
+        figures = [{"x": round(f.x * k), "y": round(f.y * k), "w": round(f.w * k), "h": round(f.h * k),
+                    "code": f.code, "marks": marks[i]} for i, f in enumerate(figs)]
         meta = {
             "w": round(p.rect.width * k), "h": round(p.rect.height * k), "title": title,
-            "figures": [{"x": round(f.x * k), "y": round(f.y * k), "w": round(f.w * k), "h": round(f.h * k),
-                         "code": f.code} for f in figs],
+            "figures": figures,
             "legend": [asdict(i) for i in legend],
             # text lines [x, y, w, h]: the viewer frames a figure together with the instructions beside it
             "lines": [[round(ln["bbox"][0] * k), round(ln["bbox"][1] * k), round((ln["bbox"][2] - ln["bbox"][0]) * k),
@@ -2134,6 +2159,36 @@ def _name_score(part: str, name: str) -> float:
     stem = lambda t: t[:-1] if t.endswith("s") else t  # noqa: E731
     a, b = {stem(t) for t in a}, {stem(t) for t in b}
     return len(a & b) / len(b)
+
+
+def legend_marks(pdf_page, figures: list[Figure], legend: list[LegendItem],
+                 ocr_boxes: Callable[[bytes], list[tuple[str, float, float, float, float]]]) -> list[list]:
+    """For each figure, the in-figure pixel position of each legend item number (roadmap Stage 7).
+
+    The manuals draw legend numbers as raster text inside the figures; RapidOCR on the figure crop gives
+    digit boxes, which locate item `n` inside the figure without a vision model. Returns one list per
+    figure of [n, x, y] in UNIT_DPI page pixels; empty where OCR finds nothing."""
+    import pymupdf as fitz
+
+    want = {it.n for it in legend}
+    k = UNIT_DPI / 72
+    out: list[list] = []
+    for f in figures:
+        marks: list[list] = []
+        try:
+            png = pdf_page.get_pixmap(dpi=300, clip=fitz.Rect(f.x, f.y, f.x + f.w, f.y + f.h)).tobytes("png")
+            for text, x, y, w, h in ocr_boxes(png):
+                if text.isdigit():
+                    n = int(text)
+                    if n in want:
+                        # centroid of the digit, mapped back to page coordinates in UNIT_DPI units
+                        cx = f.x * k + (x + w / 2) * (f.w * k / (f.w * 300 / 72))
+                        cy = f.y * k + (y + h / 2) * (f.h * k / (f.h * 300 / 72))
+                        marks.append([n, round(cx), round(cy)])
+        except Exception:  # OCR is a nicety; a figure without marks is still a figure
+            pass
+        out.append(marks)
+    return out
 
 
 def find_figure(library: "Library", file: str, part: str, near: int | None = None, max_pages: int = 12,
@@ -3352,7 +3407,7 @@ class Server:
                 page = int(num)
                 try:
                     if want_meta:
-                        return self._json(page_meta(server.core.library, file, page))
+                        return self._json(page_meta(server.core.library, file, page, ocr_boxes=ocr_boxes))
                     dpi = int((q.get("dpi") or ["200"])[0]) if (q.get("dpi") or ["200"])[0].isdigit() else 200
                     path = render_page_jpeg(server.core.library, file, page, dpi)
                 except Exception as e:
