@@ -220,3 +220,145 @@ def test_preset_endpoint(server):
     assert st["check_mode"] == "consensus" and st["preset"] == "xchk"
     assert core.get_settings().thorough_model == "qwen3.8:27b-q4_K_M"
     assert requests.post(base + "/api/preset", json={"id": "nope"}, headers=_h(srv), timeout=5).status_code == 400
+
+
+# ---- Stage 10: attachments and point-and-ask ----
+def _multipart(name, data, filename="photo.png", ctype="image/png"):
+    b = b"--smolboundary"
+    head = (b"--" + b[2:] + b"\r\n"
+            + f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'.encode("latin-1")
+            + ("Content-Type: " + ctype + "\r\n\r\n").encode("latin-1"))
+    return head + data + b"\r\n" + b"--" + b[2:] + b"--\r\n", "multipart/form-data; boundary=smolboundary"
+
+
+def test_upload_stores_and_serves(server):
+    srv, base, core = server
+    body, ctype = _multipart("photo.png", b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    r = requests.post(base + "/api/upload", data=body,
+                      headers={app.TOKEN_HEADER: srv.token, "Content-Type": ctype}, timeout=10)
+    assert r.status_code == 200
+    att, chat = r.json()["attachment"], r.json()["chat"]
+    assert att["kind"] == "image" and att["name"] == "photo.png"
+    got = requests.get(base + att["url"], params={"t": srv.token}, timeout=10)
+    assert got.status_code == 200 and got.content.startswith(b"\x89PNG")
+    assert requests.get(base + att["url"], timeout=5).status_code == 403  # token required
+
+
+def test_upload_pdf_kind_and_size_limit(server):
+    srv, base, core = server
+    body, ctype = _multipart("spec.pdf", b"%PDF-1.4\n" + b"0" * 128, filename="spec.pdf", ctype="application/pdf")
+    r = requests.post(base + "/api/upload", data=body,
+                      headers={app.TOKEN_HEADER: srv.token, "Content-Type": ctype}, timeout=10)
+    assert r.status_code == 200 and r.json()["attachment"]["kind"] == "pdf"
+    big, _ = _multipart("big.png", b"0" * (25 * 1024 * 1024 + 1))
+    r = requests.post(base + "/api/upload", data=big,
+                      headers={app.TOKEN_HEADER: srv.token, "Content-Type": ctype}, timeout=10)
+    assert r.status_code == 413
+
+
+def test_ask_accepts_refs_and_attachments(ask_server):
+    srv, base = ask_server
+    h = {app.TOKEN_HEADER: srv.token}
+    r = requests.post(base + "/api/ask",
+                      json={"question": "what is this?", "refs": [{"kind": "step", "label": "Step 1 · Undo bolts"}],
+                            "attachments": [{"name": "photo.png", "kind": "image", "id": "a" * 16 + ".png"}]},
+                      headers=h, timeout=10)
+    assert r.status_code == 200
+    chat = r.json()["chat"]
+    evs = _sse(base, srv, chat)
+    assert any(e["kind"] == "answer" for e in evs)
+    saved = requests.get(base + "/api/chat", params={"id": chat}, headers=h, timeout=10).json()["messages"][0]
+    assert saved["refs"][0]["label"] == "Step 1 · Undo bolts" and saved["attachments"][0]["name"] == "photo.png"
+
+
+# ---- Stage 11: web extras ----
+class _FakeResp:
+    def __init__(self, text, status=200, headers=None):
+        self.text, self.status_code, self.headers = text, status, headers or {"Content-Type": "text/html"}
+
+
+def test_websearch_parses_and_caches(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMOLAGENT_HOME", str(tmp_path))
+    html = ('<a class="result__a" href="https://example.com/a">A Tip &amp; Trick</a>'
+            '<a class="result__snippet">snippet one</a>'
+            '<a class="result__a" href="https://example.com/b">Second</a>'
+            '<a class="result__snippet">snippet two</a>')
+    calls = []
+    def run(url, **kw):
+        calls.append(url)
+        return _FakeResp(html)
+
+    w = app.WebSearch(run)
+    out = w.search("brake pads fn3", n=5)
+    assert [r["title"] for r in out] == ["A Tip & Trick", "Second"]
+    assert out[0]["url"] == "https://example.com/a" and out[0]["snippet"] == "snippet one"
+    assert w.search("brake pads fn3", n=5) == out and len(calls) == 1  # cached
+
+
+def test_websearch_fetch_caps_and_rejects_binary(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMOLAGENT_HOME", str(tmp_path))
+    w = app.WebSearch(lambda url, **kw: _FakeResp("x" * 400_000))
+    assert len(w.fetch("https://example.com")) == 300 * 1024
+    w2 = app.WebSearch(lambda url, **kw: _FakeResp("nope", headers={"Content-Type": "image/png"}))
+    assert w2.fetch("https://example.com") == ""
+
+
+def test_web_endpoint_respects_switches(server):
+    srv, base, core = server
+    h = _h(srv)
+    srv.web = app.WebSearch(lambda url, **kw: _FakeResp(
+        '<a class="result__a" href="https://x.com">R</a><a class="result__snippet">s</a>'))
+    core.set_settings(app.replace(core.get_settings(), web_tips=True, web_exp=True))
+    got = requests.get(base + "/api/web/search", params={"q": "brake pads", "t": srv.token}, headers=h, timeout=10).json()
+    assert got["off"] is False and got["results"][0]["title"] == "R"
+    core.set_settings(app.replace(core.get_settings(), web_tips=False, web_exp=False))
+    got = requests.get(base + "/api/web/search", params={"q": "brake pads", "t": srv.token}, headers=h, timeout=10).json()
+    assert got["off"] is True and got["results"] == []
+
+
+# ---- Stage 13: library screen ----
+@pytest.fixture
+def lib_server(tmp_path, monkeypatch, embedder, _sample_pdf):
+    import shutil
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(_sample_pdf, folder / "sample.pdf")
+    home = tmp_path / "h3"
+    monkeypatch.setenv("SMOLAGENT_HOME", str(home))
+    core = app.Core(home=home)
+    core.library = app.Library(home, embedder)
+    core.library.index_folder(folder)
+    s = core.get_settings()
+    s.pdf_folder = str(folder)
+    core.set_settings(s)
+    srv = app.Server(core, app.ui_dir())
+    base = srv.start().split("/?")[0]
+    yield srv, base
+    srv.stop()
+    core.library.close()
+
+
+def test_library_and_pick_folder_endpoints(lib_server):
+    srv, base = lib_server
+    h = {app.TOKEN_HEADER: srv.token}
+    lib = requests.get(base + "/api/library", headers=h, timeout=10).json()
+    assert set(lib["manuals"]) == {"sample.pdf"} and "stats" in lib
+    srv.pick_folder = lambda: None
+    assert requests.post(base + "/api/pick-folder", json={}, headers=h, timeout=5).json()["folder"] is None
+    srv.pick_folder = lambda: "D:\\Manuals"
+    got = requests.post(base + "/api/pick-folder", json={}, headers=h, timeout=5).json()["folder"]
+    assert got == "D:\\Manuals" and srv.core.get_settings().pdf_folder == "D:\\Manuals"
+
+
+def test_reindex_streams_done(lib_server):
+    srv, base = lib_server
+    h = {app.TOKEN_HEADER: srv.token}
+    r = requests.get(base + "/api/library/index", params={"t": srv.token}, headers=h, stream=True, timeout=60)
+    kinds = []
+    for line in r.iter_lines(decode_unicode=True):
+        if line.startswith("data: "):
+            ev = json.loads(line[6:])
+            kinds.append(ev["kind"])
+            if ev["kind"] in ("done", "error"):
+                break
+    assert "done" in kinds

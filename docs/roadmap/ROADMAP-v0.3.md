@@ -519,6 +519,12 @@ one combined answer.
 - [ ] A phone photo of a caliper gets matched to the FN3 overview; a spec sheet with a wrong torque is
   flagged; pointing at a pin on p.40 gives an answer about guide pins.
 
+As built (part): `POST /api/upload` (multipart, ≤ 25 MB, images/PDFs → `data_dir()/uploads/<chat>/`) and
+`GET /api/upload/<chat>/<id>`; `/api/ask` accepts `refs` and `attachments`, threads them into the prompt
+("The user pointed at …", "Attached by the user: …") and stores them on the message. The UI uploads pending
+files before asking, sends refs, and renders past attachments. Vision photo-matching and spec-sheet value
+comparison need a running model and are left for the target PC.
+
 ---
 
 ## Stage 11: Web extras  [ ]
@@ -536,6 +542,11 @@ one combined answer.
 
 **Done when**
 - [ ] Brake job shows tips and experiences with working links; both switches off → zero network calls.
+
+As built (part): `WebSearch` (DuckDuckGo HTML endpoint, 30-day cache in `data_dir()/web_cache/`, 300 KB / 10 s
+`fetch`), `GET /api/web/search` that returns `{"off": true}` with zero network calls when both web switches
+are off, and `web_tips`/`web_exp` settings persisted through `/api/settings`. Model-written tips/experiences
+still need a running model and are left for the target PC.
 
 ---
 
@@ -569,6 +580,11 @@ client-side token estimate until `prompt_eval_count` is captured from the model 
 
 **Done when**
 - [ ] Fresh install on a clean Windows user goes from wizard to first answer without touching Settings.
+
+As built (part): `GET /api/library` (stats + manuals + folder), `POST /api/pick-folder` (pywebview folder
+dialog), and `GET /api/library/index` (SSE progress + done summary) are live; the Library screen reads real
+data and wires Change folder / Check for new PDFs. The setup wizard is still the prototype's flow (engine
+install, GPU tick, preset download already write through the API), verified end-to-end on the target PC.
 
 ---
 

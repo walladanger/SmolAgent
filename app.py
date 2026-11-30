@@ -73,6 +73,8 @@ class Settings:
     check_mode: str = "off"  # off | review | consensus (roadmap Stage 8/9)
     check_model: str = "inkling-2-mini"
     preset: str = "both"  # the preset card last applied (roadmap Stage 8)
+    web_tips: bool = True  # Stage 11: community tips from the web
+    web_exp: bool = True  # Stage 11: owner experiences from the web
     gpus: list[str] | None = None  # None = all detected GPUs
     gpus_known: list[str] = field(default_factory=list)
     cpu_only: bool = False
@@ -2957,6 +2959,72 @@ def _settable() -> dict[str, type]:
     return out
 
 
+WEB_CACHE_DAYS = 30
+WEB_UA = "SmolAgent/0.3"
+
+
+class WebSearch:
+    """Web extras (roadmap Stage 11): DuckDuckGo by default, cached per query for 30 days. Never touches
+    the network in tests (a runner seam); both switches off means the UI never calls it."""
+
+    def __init__(self, run: Callable | None = None):
+        self._run = run or requests.get
+
+    @staticmethod
+    def _cache_file(query: str) -> Path:
+        return data_dir() / "web_cache" / f"{hashlib.sha256(query.encode()).hexdigest()[:16]}.json"
+
+    def search(self, query: str, n: int = 5) -> list[dict]:
+        """[{title, url, snippet}] from DuckDuckGo's HTML endpoint, cached for WEB_CACHE_DAYS days."""
+        cache = self._cache_file(query)
+        if cache.exists():
+            try:
+                saved = json.loads(cache.read_text("utf-8"))
+                if time.time() - saved.get("at", 0) < WEB_CACHE_DAYS * 86400:
+                    return saved.get("results", [])[:n]
+            except (OSError, json.JSONDecodeError):
+                pass
+        results = self._ddg(query)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            cache.write_text(json.dumps({"at": time.time(), "results": results}), "utf-8")
+        except OSError:
+            pass
+        return results[:n]
+
+    def fetch(self, url: str) -> str:
+        """Page text, capped at 300 KB and 10 s. Returns '' on any error or when the content type isn't text."""
+        try:
+            r = self._run(url, timeout=10, headers={"User-Agent": WEB_UA})
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if r.status_code != 200 or ("text" not in ctype and "html" not in ctype):
+                return ""
+            return (r.text or "")[:300 * 1024]
+        except requests.RequestException:
+            return ""
+
+    def _ddg(self, query: str) -> list[dict]:
+        import html as _html
+        import re as _re
+
+        try:
+            r = self._run("https://html.duckduckgo.com/html/",
+                          params={"q": query}, timeout=10, headers={"User-Agent": WEB_UA})
+            text = r.text or ""
+        except requests.RequestException:
+            return []
+        out: list[dict] = []
+        # DDG result anchors: <a class="result__a" href="...">title</a> then a snippet in the next block.
+        anchors = _re.findall(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', text, _re.S)
+        snippets = _re.findall(r'<a[^>]+class="result__snippet"[^>]*>(.*?)</a>', text, _re.S)
+        for i, (href, title) in enumerate(anchors):
+            t = _html.unescape(_re.sub(r"<[^>]+>", "", title)).strip()
+            s = _html.unescape(_re.sub(r"<[^>]+>", "", snippets[i])).strip() if i < len(snippets) else ""
+            if t and href.startswith("http"):
+                out.append({"title": t, "url": href, "snippet": s})
+        return out
+
+
 def apply_html_preset(s: Settings, preset_id: str) -> Settings:
     """Apply one of the five v0.3 preset cards (roadmap Stage 8): roles, context, KV cache, swapping and
     check mode together. Unknown ids are a no-op (returns a copy unchanged)."""
@@ -3068,18 +3136,50 @@ class Chats:
         tmp.write_text(json.dumps({"id": run.id, "messages": run.messages}), "utf-8")
         os.replace(tmp, self.dir / f"{run.id}.json")
 
-    def ask(self, run: ChatRun, question: str, mode: str) -> None:
+    def upload(self, run: ChatRun, name: str, data: bytes, kind: str) -> dict:
+        """Store one attachment under data_dir()/uploads/<chat>/ and return its metadata (roadmap Stage 10)."""
+        folder = data_dir() / "uploads" / run.id
+        folder.mkdir(parents=True, exist_ok=True)
+        ext = Path(name).suffix.lower() if kind == "pdf" else ".png"
+        ident = secrets.token_hex(8) + ext
+        (folder / ident).write_bytes(data)
+        return {"id": ident, "name": name, "kind": kind, "url": f"/api/upload/{run.id}/{ident}"}
+
+    def ask(self, run: ChatRun, question: str, mode: str, refs: list | None = None, attachments: list | None = None) -> None:
         """Start a turn on a worker thread. Caller has checked run.busy."""
         with run.cond:
             run.busy = True
             run.events = []
-        run.messages.append({"who": "me", "text": question})
+        prompt = question
+        refs = refs or []
+        attachments = attachments or []
+        if refs:
+            labels = []
+            for r in refs[:8]:
+                kind = r.get("kind") if isinstance(r, dict) else None
+                label = str((r or {}).get("label") or "").strip()
+                if kind == "step":
+                    labels.append(f"step {label}" if label else "a step in the previous answer")
+                elif kind == "page":
+                    labels.append(f"the point {label}" if label else "a point on a manual page")
+                elif kind == "text":
+                    labels.append(label or "text in the previous answer")
+                elif label:
+                    labels.append(label)
+            if labels:
+                prompt = (f"The user pointed at {', '.join(labels)} and asked: {question}")
+        if attachments:
+            files = [a.get("name") for a in attachments if isinstance(a, dict) and a.get("name")]
+            if files:
+                prompt = (f"{prompt}\n\nAttached by the user: {', '.join(files)}. "
+                          "Use the attachment together with the manuals to answer.")
+        run.messages.append({"who": "me", "text": question, "refs": refs, "attachments": attachments})
         started = time.monotonic()
 
         def work() -> None:
             searched: list[str] = []
             try:
-                for ev in self.core.ask(question, run.session, mode, structured=True):
+                for ev in self.core.ask(prompt, run.session, mode, structured=True):
                     if ev.kind == "step":
                         if ev.text.startswith("searched "):
                             searched.append(ev.text[len("searched "):].strip('"'))
@@ -3116,7 +3216,10 @@ class Server:
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.chats = Chats(core)
+        self.web = WebSearch()
         self.open_window: Callable[[str, str], None] | None = None  # set by main(): opens a pywebview window
+        self.pick_folder: Callable[[], str | None] | None = None  # set by main(): pywebview folder dialog
+        self._reindex_lock = threading.Lock()
 
     def start(self) -> str:
         server = self
@@ -3143,6 +3246,33 @@ class Server:
                 got = self.headers.get(TOKEN_HEADER) or (query.get("t") or [""])[0]
                 return secrets.compare_digest(got, server.token)
 
+            @staticmethod
+            def _multipart_file(raw: bytes, content_type: str) -> tuple[str, bytes | None, str]:
+                """(name, data, kind) from a multipart/form-data body; kind is 'image' or 'pdf'. data None
+                when no file part is found. Standard-library only (email parser), no new dependency."""
+                import email
+                import email.policy
+
+                m = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type)
+                if not m:
+                    return "", None, ""
+                boundary = (m.group(1) or m.group(2)).strip().encode()
+                raw = raw or b""
+                delim = b"--" + boundary
+                for chunk in raw.split(delim):
+                    if not chunk.strip(b"\r\n") or chunk.strip(b"\r\n") == b"--":
+                        continue
+                    part = chunk.split(b"\r\n\r\n", 1)
+                    if len(part) != 2:
+                        continue
+                    head, data = part[0], part[1]
+                    head = head.decode("latin-1", "replace")
+                    name = (re.search(r'filename="([^"]*)"', head) or [None, "file"])[1] or "file"
+                    ctype = (re.search(r'Content-Type:\s*([^\r\n;]+)', head, re.I) or [None, ""])[1] or ""
+                    kind = "pdf" if "pdf" in ctype.lower() or name.lower().endswith(".pdf") else "image"
+                    return name, data.rstrip(b"\r\n"), kind
+                return "", None, ""
+
             def do_GET(self):  # noqa: N802
                 url = urlparse(self.path)
                 q = parse_qs(url.query)
@@ -3151,8 +3281,14 @@ class Server:
                         return self._json({"error": "forbidden"}, 403)
                     if url.path == "/api/state":
                         return self._json(state_dict(server.core))
+                    if url.path == "/api/library":
+                        stats = server.core.library_stats()
+                        return self._json({"stats": stats, "manuals": server.core.library.page_counts(),
+                                           "folder": server.core.get_settings().pdf_folder})
                     if url.path == "/api/gpu":
                         return self._json({"gpus": server.core.gpu_telemetry()})
+                    if url.path.startswith("/api/upload/"):
+                        return self._upload(url.path[len("/api/upload/"):])
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
                     if url.path == "/api/figure-for":
@@ -3172,6 +3308,20 @@ class Server:
                             return self._json({"id": None, "messages": [], "busy": False})
                         run = server.chats.get(cid)
                         return self._json({"id": run.id, "messages": run.messages, "busy": run.busy})
+                    if url.path == "/api/library/index":
+                        return self._reindex(q)
+                    if url.path == "/api/web/search":
+                        s = server.core.get_settings()
+                        if not (s.web_tips or s.web_exp):  # both off: never go online
+                            return self._json({"results": [], "off": True})
+                        query = (q.get("q") or [""])[0][:200]
+                        if not query:
+                            return self._json({"results": [], "off": True})
+                        n = int((q.get("n") or ["5"])[0]) if (q.get("n") or ["5"])[0].isdigit() else 5
+                        try:
+                            return self._json({"results": server.web.search(query, min(n, 8)), "off": False})
+                        except Exception as e:
+                            return self._json({"results": [], "off": False, "error": _one_line(e)})
                     return self._json({"error": "not found"}, 404)
                 name = "index.html" if url.path in ("/", "/index.html") else url.path.lstrip("/")
                 if name.startswith("ui/"):
@@ -3215,6 +3365,51 @@ class Server:
                     return None
                 return self._send(200, path.read_bytes(), "image/jpeg", {"ETag": etag})
 
+            def _upload(self, rest: str) -> None:
+                """Serve one uploaded attachment: /api/upload/<chat>/<id>. Rejects anything that isn't two
+                path-safe segments."""
+                parts = rest.split("/")
+                if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{12}", parts[0]) or \
+                        not re.fullmatch(r"[0-9a-f]{16}\.(png|jpg|jpeg|webp|pdf)", parts[1]):
+                    return self._json({"error": "not found"}, 404)
+                path = data_dir() / "uploads" / parts[0] / parts[1]
+                if not path.is_file():
+                    return self._json({"error": "not found"}, 404)
+                ctype = "application/pdf" if path.suffix == ".pdf" else mimetypes.guess_type(path.name)[0] or "image/png"
+                self._send(200, path.read_bytes(), ctype)
+
+            def _reindex(self, q: dict) -> None:
+                """Re-index the saved PDF folder over SSE (roadmap Stage 13). One run at a time."""
+                with server._reindex_lock:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+
+                    def send(kind: str, data: dict) -> None:
+                        try:
+                            self.wfile.write(f"data: {json.dumps({'kind': kind, **data})}\n\n".encode())
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+
+                    try:
+                        folder = server.core.get_settings().pdf_folder
+                        if not folder or not Path(folder).is_dir():
+                            send("error", {"text": "Pick a PDF folder first (Library → Change folder)."})
+                            return None
+                        send("step", {"text": "Indexing…"})
+
+                        def progress(name: str, done: int, total: int, page: int | None = None,
+                                      pages: int | None = None) -> None:
+                            send("progress", {"text": _progress_text(name, done, total, page, pages)})
+
+                        report = server.core.index_folder(folder, progress)
+                        send("done", {"text": "Done.", "summary": _report_text(report)})
+                    except Exception as e:
+                        send("error", {"text": f"Indexing failed: {_one_line(e)}"})
+                    return None
+
             def _events(self, q: dict) -> None:
                 """Server-Sent Events for the current turn of a chat, from event `since` on; ends after done."""
                 run = server.chats.runs.get((q.get("chat") or [""])[0])
@@ -3248,6 +3443,16 @@ class Server:
                 url = urlparse(self.path)
                 if not url.path.startswith("/api/") or not self._authorised(parse_qs(url.query)):
                     return self._json({"error": "forbidden"}, 403)
+                if url.path == "/api/upload":
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    name, data, kind = self._multipart_file(raw, self.headers.get("Content-Type") or "")
+                    if data is None:
+                        return self._json({"error": "expected a file"}, 400)
+                    if len(data) > 25 * 1024 * 1024:
+                        return self._json({"error": "file too large (25 MB max)"}, 413)
+                    chat = (parse_qs(url.query).get("chat") or [None])[0]
+                    run = server.chats.get(chat)
+                    return self._json({"attachment": server.chats.upload(run, name, data, kind), "chat": run.id})
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
@@ -3260,11 +3465,13 @@ class Server:
                         return self._json({"error": "empty question"}, 400)
                     if mode not in ("auto", "quick", "thorough"):
                         mode = "auto"
+                    refs = body.get("refs") if isinstance(body, dict) else None
+                    attachments = body.get("attachments") if isinstance(body, dict) else None
                     run = server.chats.get(body.get("chat"))
                     with run.cond:
                         if run.busy:
                             return self._json({"error": "still answering the last question"}, 409)
-                    server.chats.ask(run, question[:4000], mode)
+                    server.chats.ask(run, question[:4000], mode, refs, attachments)
                     return self._json({"chat": run.id})
                 if url.path == "/api/window":
                     file, page = (body.get("file"), body.get("page")) if isinstance(body, dict) else (None, None)
@@ -3280,6 +3487,15 @@ class Server:
                     return self._json({"opened": True})
                 if url.path == "/api/chat/new":
                     return self._json({"chat": server.chats.get(None).id})
+                if url.path == "/api/pick-folder":
+                    if server.pick_folder is None:
+                        return self._json({"folder": None})
+                    folder = server.pick_folder()
+                    if folder:
+                        s = server.core.get_settings()
+                        s.pdf_folder = folder
+                        server.core.set_settings(s)
+                    return self._json({"folder": folder})
                 if url.path == "/api/settings":
                     if not isinstance(body, dict):
                         return self._json({"error": "expected an object"}, 400)
@@ -5005,6 +5221,14 @@ def main(argv: list[str] | None = None) -> int:
                 webview.create_window(title, link, width=900, height=1100)
 
             server.open_window = _open_window
+
+            def _pick_folder() -> str | None:
+                import webview
+
+                folder = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
+                return folder[0] if folder else None
+
+            server.pick_folder = _pick_folder
         _background_startup(core, job)
         try:
             _show(url, args.no_window, 1400, 900)

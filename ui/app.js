@@ -131,7 +131,13 @@ if(S.sec==='web')h=`<div class="sec"><header><h2>Web extras</h2><p>Extra context
 if(S.sec==='display')h=`<div class="sec"><header><h2>Display</h2><p>How the chat looks.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Glass chat bar</b><small>The message box floats over the chat with a frosted, see-through background, and the chat scrolls under it. Turn off for a solid bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="glassT" ${S.glass?'checked':''}>${S.glass?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Fade at the top of the chat</b><small>Messages blur out as they scroll under the title bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="fadeT" ${S.fade?'checked':''}>${S.fade?'On':'Off'}</label></div></div></div></div>`;
 $('#cfgBox').innerHTML=h};
 const LIB=[['Body_Exterior.pdf',412,96],['Body_Interior.pdf',388,71],['Engine_Mechanical.pdf',521,130],['Engine_Electrical.pdf',466,88],['Fuel_Injection_Ignition.pdf',302,64],['Brakes.pdf',244,57],['Suspension_Steering.pdf',318,79],['Wiring_Diagrams.pdf',890,860]];
-const renderLib=()=>{$('#libBox').innerHTML=`<header><h2>Library</h2><p style="color:var(--mute);margin:4px 0 0">8 manuals · 3,541 pages · 1,445 diagram pages read with OCR</p></header>
+const renderLib=async()=>{if(!DEMO){let lib;try{lib=await api('/api/library')}catch(e){$('#libBox').innerHTML=`<header><h2>Library</h2><p>Couldn't reach the server.</p></header>`;return}
+  const manuals=Object.entries(lib.manuals||{}).map(([n,p])=>[n,p,(lib.stats&&lib.stats.diagrams&&lib.stats.diagrams[n])||0]);
+  const total=manuals.reduce((a,m)=>a+m[1],0),diags=manuals.reduce((a,m)=>a+m[2],0);
+  $('#libBox').innerHTML=`<header><h2>Library</h2><p style="color:var(--mute);margin:4px 0 0">${manuals.length} manuals · ${total} pages · ${diags} diagram pages read with OCR</p></header>
+<div class="box ctl" style="justify-content:space-between"><span><b>Folder</b> <code>${esc(lib.folder||'No folder set')}</code></span><span class="ctl"><button type="button" id="pickF">Change folder</button><button type="button" id="reidx">${S.lib?'Indexing…':'Check for new PDFs'}</button></span></div>
+<div class="box" style="overflow-x:auto"><table class="lib stack"><thead><tr><th>Manual</th><th>Pages</th><th>Diagram pages</th><th>Status</th></tr></thead><tbody>${manuals.length?manuals.map(([n,p,d])=>`<tr><td data-l="Manual"><b>${esc(n)}</b></td><td class="n" data-l="Pages">${p}</td><td class="n" data-l="Diagram pages">${d}</td><td data-l="Status"><span class="tag ok">Indexed</span></td></tr>`).join(''):`<tr><td colspan="4" style="color:var(--mute)">No manuals indexed yet. Choose your PDF folder, then check for new PDFs.</td></tr>`}</tbody></table></div>`;return}
+$('#libBox').innerHTML=`<header><h2>Library</h2><p style="color:var(--mute);margin:4px 0 0">8 manuals · 3,541 pages · 1,445 diagram pages read with OCR</p></header>
 <div class="box ctl" style="justify-content:space-between"><span><b>Folder</b> <code>D:\\Manuals\\VW CC 2014</code></span><span class="ctl"><button type="button" data-t="Choose a folder: opens Windows' folder picker">Change folder</button><button type="button" id="reidx">${S.lib?'Indexing…':'Check for new PDFs'}</button></span></div>
 <div class="box" style="overflow-x:auto"><table class="lib stack"><thead><tr><th>Manual</th><th>Pages</th><th>Diagram pages</th><th>Status</th></tr></thead><tbody>${LIB.map(([n,p,d])=>`<tr><td data-l="Manual"><b>${n}</b></td><td class="n" data-l="Pages">${p}</td><td class="n" data-l="Diagram pages">${d}</td><td data-l="Status"><span class="tag ok">Indexed</span></td></tr>`).join('')}</tbody></table></div>`};
 const WSTEPS=['Engine','GPUs','Models','Download','Ready'];
@@ -221,7 +227,8 @@ if(d.test){const k=d.test,v=$(`[data-key=${k}]`).value.trim();if(!v){toast('Past
 if(d.t){toast(d.t);return}
 if(t.id==='pullBtn'){const v=$('#pullName').value.trim();if(v){download(v);renderCfg()}else toast('Type a model name first');return}
 if(t.id==='urlT'){toast('Connected to your Ollama: 6 models');return}
-if(t.id==='reidx'){S.lib=true;renderLib();setTimeout(()=>{S.lib=false;renderLib();toast('No new PDFs')},1400);return}
+if(t.id==='reidx'){if(!DEMO){S.lib=true;renderLib();const es=new EventSource(`/api/library/index?t=${encodeURIComponent(TOKEN)}`);es.onmessage=ev=>{const e=JSON.parse(ev.data);if(e.kind==='error'){toast(e.text)}else if(e.kind==='done'){toast(e.summary||'Indexed')}else if(e.kind==='progress'){S.libText=e.text;renderLib()}};es.onerror=()=>{es.close();S.lib=false;renderLib()};const fin=()=>{es.close();S.lib=false;renderLib()};es.addEventListener('done',fin);return}S.lib=true;renderLib();setTimeout(()=>{S.lib=false;renderLib();toast('No new PDFs')},1400);return}
+if(t.id==='pickF'){if(!DEMO){api('/api/pick-folder',{method:'POST',body:'{}'}).then(r=>{if(r.folder){toast('Folder set');renderLib()}else toast('No folder chosen')}).catch(e=>toast(e.message));return}toast('Choose a folder: opens Windows\' folder picker');return}
 if(t.id==='vIn'){zoomAt(1.25,stage.clientWidth/2,stage.clientHeight/2);return}
 if(t.id==='vOut'){zoomAt(.8,stage.clientWidth/2,stage.clientHeight/2);return}
 if(t.id==='vFit'){fit();return}
@@ -242,8 +249,8 @@ if(d.gpu&&!DEMO){const on=S.gpus.filter(g=>g.id===d.gpu?t.checked:g.on).map(g=>g
 if(d.gpu){S.gpus.find(g=>g.id===d.gpu).on=t.checked;if(!S.gpus.some(g=>g.on)){S.cpu=true;toast('No GPU ticked, so CPU only is on')}S.view==='setup'?renderWiz():renderCfg();return}
 if(t.id==='cpuOnly'){S.cpu=t.checked;S.view==='setup'?renderWiz():renderCfg();return}
 if(t.id==='swapT'){S.swap=t.checked;if(!DEMO)patch({swapping:S.swap});renderCfg();return}
-if(t.id==='wTips'){S.webTips=t.checked;renderCfg();renderMsgs();return}
-if(t.id==='wExp'){S.webExp=t.checked;renderCfg();renderMsgs();return}
+if(t.id==='wTips'){S.webTips=t.checked;if(!DEMO)patch({web_tips:S.webTips});renderCfg();renderMsgs();return}
+if(t.id==='wExp'){S.webExp=t.checked;if(!DEMO)patch({web_exp:S.webExp});renderCfg();renderMsgs();return}
 if(t.id==='glassT'){S.glass=t.checked;applyLook();renderCfg();return}
 if(t.id==='fadeT'){S.fade=t.checked;applyLook();renderCfg();return}
 if(d.rprov){const R=S.roles[d.rprov];R.prov=t.value;R.model=t.value==='local'?S.models[0].n:'';S.preset='custom';renderCfg();return}
@@ -300,7 +307,7 @@ document.addEventListener('click',e=>{if(!e.target.closest('.modew'))modeOpen(fa
 document.addEventListener('keydown',e=>{if(e.key==='Escape')modeOpen(false)});
 setModeL();
 const renderAtt=()=>{$('#attL').innerHTML=S.att.map((f,i)=>`<div class="attc">${f.url?`<img src="${f.url}" alt="">`:'<span class="fi">PDF</span>'}<span title="${esc(f.name)}">${esc(f.name)}</span><button type="button" class="ghost" data-attx="${i}" aria-label="Remove ${esc(f.name)}">${ic('x')}</button></div>`).join('')};
-const addFiles=fs=>{[...fs].forEach(f=>{if(!/^image\//.test(f.type)&&!/\.pdf$/i.test(f.name))return;S.att.push({name:f.name||'Pasted image',url:/^image\//.test(f.type)?URL.createObjectURL(f):null})});renderAtt();$('#q').focus()};
+const addFiles=fs=>{[...fs].forEach(f=>{if(!/^image\//.test(f.type)&&!/\.pdf$/i.test(f.name))return;S.att.push({name:f.name||'Pasted image',url:/^image\//.test(f.type)?URL.createObjectURL(f):null,file:f})});renderAtt();$('#q').focus()};
 $('#attB').addEventListener('click',()=>$('#attF').click());
 $('#attF').addEventListener('change',e=>{addFiles(e.target.files);e.target.value=''});
 $('#attL').addEventListener('click',e=>{const b=e.target.closest('[data-attx]');if(b){S.att.splice(+b.dataset.attx,1);renderAtt()}});
@@ -325,13 +332,14 @@ const ro=new ResizeObserver(()=>{if(S.vfig&&S.vf&&S.vf[0]===S.z&&S.vf[1]===S.tx&
 addEventListener('hashchange',()=>setView(location.hash.slice(1)));
 const TOKEN=new URLSearchParams(location.search).get('t');
 const DEMO=!TOKEN||new URLSearchParams(location.search).has('demo');
-const api=async(path,opt={})=>{const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json','X-SmolAgent-Token':TOKEN||'',...(opt.headers||{})}});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j};
+const api=async(path,opt={})=>{const headers={'X-SmolAgent-Token':TOKEN||'',...(opt.headers||{})};if(!(opt.body instanceof FormData))headers['Content-Type']='application/json';const r=await fetch(path,{...opt,headers});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j};
 const PRESET_IDS={both:'both',swap:'swap',long:'one',card:'card',xchk:'xchk'};
 const applyState=st=>{const s=st.settings;S.real=st;
 if(st.status)S.status=st.status;
 S.gpus=st.gpus.map(g=>({id:g.uuid,name:g.name,vram:g.vram_gb,pcie:g.pcie,disp:g.display,on:g.on}));S.cpu=s.cpu_only;
 S.ctx=s.num_ctx;S.kv=s.kv_cache;S.swap=s.swapping;S.engine=s.provider==='engine'?'builtin':'own';S.url=s.ollama_url;
 S.check={mode:s.check_mode||'off',model:s.check_model||S.check.model};S.preset=PRESET_IDS[s.preset]||s.preset||'both';
+S.webTips=!!s.web_tips;S.webExp=!!s.web_exp;
 S.roles.thorough={...S.roles.thorough,prov:s.thorough_provider,model:s.thorough_model,think:s.thorough_think};
 S.roles.quick={...S.roles.quick,prov:s.quick_provider,model:s.quick_model,think:s.quick_think};
 S.notices=st.notices;Object.keys(st.keys||{}).forEach(k=>S.keys[k]=st.keys[k]?'••••••••':'')};
@@ -385,11 +393,14 @@ const fromData=async(m)=>{const d=m.data||{},[role,model]=(m.header||'Thorough �
   return {...base,items,kit}};
 let CHAT=null;
 const realNav=async d=>{if(!S.v||S.v.kind!=='pg')return;const p=PAGES[S.v.id];const n=(S.real&&S.real.manuals||{})[p.doc]||0;const to=p.pg+d;if(!p.doc||to<1||(n&&to>n))return;openV('pg:'+await pageKey(p.doc,to),null)};
-const showChat=async(msgs)=>{S.msgs=[];S.done.clear();try{JSON.parse(localStorage.getItem('smolagent.done.'+CHAT)||'[]').forEach(x=>S.done.add(x))}catch(e){}for(const m of msgs){if(m.who==='me')S.msgs.push({who:'me',text:m.text});else if(m.who==='error')S.msgs.push({who:'error',text:m.text});else if(m.who==='bot')S.msgs.push({who:'bot',a:await fromData(m)})}renderMsgs();$('#msgs').scrollTop=1e9};
-const realAsk=async q=>{q=q.trim();if(S.busy||!q)return;const mode=$('input[name=mode]:checked').value;
-  S.msgs.push({who:'me',text:q});const w={who:'work',role:mode==='quick'?'Quick':mode==='thorough'?'Thorough':'Auto',model:'',t:0,lines:['Sent to SmolAgent']};S.msgs.push(w);S.busy='Answering…';pill();renderMsgs();$('#msgs').scrollTop=1e9;
+const showChat=async(msgs)=>{S.msgs=[];S.done.clear();try{JSON.parse(localStorage.getItem('smolagent.done.'+CHAT)||'[]').forEach(x=>S.done.add(x))}catch(e){}for(const m of msgs){if(m.who==='me')S.msgs.push({who:'me',text:m.text,refs:m.refs,att:(m.attachments||[]).map(a=>({name:a.name,url:a.kind==='image'?`/api/upload/${CHAT}/${a.id}?t=${encodeURIComponent(TOKEN)}`:null}))});else if(m.who==='error')S.msgs.push({who:'error',text:m.text});else if(m.who==='bot')S.msgs.push({who:'bot',a:await fromData(m)})}renderMsgs();$('#msgs').scrollTop=1e9};
+const realAsk=async q=>{q=q.trim();if(S.busy||(!q&&!S.att.length&&!S.refs.length))return;const mode=$('input[name=mode]:checked').value;
+  const att=S.att;S.att=[];renderAtt();const refs=S.refs;S.refs=[];renderRefs();
+  let attachments=[];if(att.length){try{for(const f of att){const fd=new FormData();fd.append('file',f.blob||f.file,f.name);const r=await api(`/api/upload?chat=${CHAT||''}`,{method:'POST',body:fd,headers:{'Content-Type':''}});attachments.push(r.attachment)}CHAT=attachments.length?((await api('/api/chat/'+CHAT)).id||CHAT):CHAT}catch(e){toast('Upload failed: '+e.message)}}
+  const me={who:'me',text:q||(refs.length?'Explain this':att.length?'What is this?':'')};
+  S.msgs.push(me);const w={who:'work',role:mode==='quick'?'Quick':mode==='thorough'?'Thorough':'Auto',model:'',t:0,lines:['Sent to SmolAgent']};S.msgs.push(w);S.busy='Answering…';pill();renderMsgs();$('#msgs').scrollTop=1e9;
   const t0=Date.now(),tk=setInterval(()=>{w.t=Math.round((Date.now()-t0)/1000);renderMsgs()},1000);
-  let r;try{r=await api('/api/ask',{method:'POST',body:JSON.stringify({question:q,mode,chat:CHAT})})}catch(e){clearInterval(tk);S.msgs.splice(S.msgs.indexOf(w),1,{who:'error',text:e.message});S.busy=false;pill();renderMsgs();return}
+  let r;try{r=await api('/api/ask',{method:'POST',body:JSON.stringify({question:q,mode,chat:CHAT,refs,attachments})})}catch(e){clearInterval(tk);S.msgs.splice(S.msgs.indexOf(w),1,{who:'error',text:e.message});S.busy=false;pill();renderMsgs();return}
   CHAT=r.chat;try{localStorage.setItem('smolagent.chat',CHAT)}catch(e){}
   const es=new EventSource(`/api/events?chat=${CHAT}&since=0&t=${encodeURIComponent(TOKEN)}`);
   let chain=Promise.resolve();es.onmessage=ev=>{chain=chain.then(()=>handle(JSON.parse(ev.data))).catch(err=>console.error(err))};
