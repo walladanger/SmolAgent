@@ -162,7 +162,7 @@ That is expected test behaviour, not a bug.
 | 2 Page service | done | 25e4f38 | `render_page_jpeg`, `figure_boxes` (+OCR code), `parse_legend`, `page_meta`, `/api/page` |
 | 3 Structured answers | done | c3ffbcc | `STRUCTURED_PROMPT`, `parse_answer`, `Core.ask(structured=True)`, `Event.data` |
 | 4 Chat screen | done | 826cfdd | `/api/ask`, SSE `/api/events`, `/api/chat`, chat storage, real-mode chat UI |
-| 5 Viewer | done | see log | text-line framing, real page nav, `/api/window` |
+| 5 Viewer | done | 048bb6e | text-line framing, real page nav, `/api/window` |
 | **6 AI diagrams** | **half done** | see §6 | backend `find_figure` + `/api/figure-for` done and tested; **UI wiring not done** |
 | 7–15 | not started | | see roadmap |
 

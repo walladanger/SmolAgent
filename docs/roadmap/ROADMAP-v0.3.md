@@ -604,4 +604,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 3 | c3ffbcc | STRUCTURED_PROMPT, parse_answer, Core.ask(structured=True), Event.data, 5 tests. Real-model check pending on target PC. |
 | 2026-11-30 | 4 | 826cfdd | /api/ask + SSE + chat storage, real-mode chat UI, New chat, 4 server tests; browser check with scripted model. |
 | 2026-11-30 | 5 | 048bb6e | text-line framing, real page navigation, /api/window, 2 tests; browser-checked. |
-| 2026-11-30 | 6 (part) | (see git log: feat(figures)) | find_figure (variant-aware), /api/figure-for, 3 tests; UI wiring left. HANDOFF.md written. |
+| 2026-11-30 | 6 (part) | 404d7f6 | find_figure (variant-aware), /api/figure-for, 3 tests; UI wiring left. HANDOFF.md written. |
