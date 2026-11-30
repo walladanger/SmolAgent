@@ -1025,6 +1025,52 @@ def build_agent(library: "Library", model: Model, structured: bool = False) -> T
                              verbosity_level=LogLevel.OFF)  # a desktop app: no console output
 
 
+def _step_key(step: dict) -> tuple[str | None, int | None, str]:
+    """(file, page, title) used to align steps across two models."""
+    pg = step.get("page")
+    file = (pg or {}).get("file") if isinstance(pg, dict) else None
+    page = (pg or {}).get("page") if isinstance(pg, dict) else None
+    return file, page, (step.get("title") or "").strip().lower()
+
+
+def merge_answers(a: dict, b: dict, a_header: str, b_header: str) -> dict:
+    """Combine two structured answers (roadmap Stage 9). The lead model's steps are kept; the partner's
+    matching steps are noted as agreed and its extra steps are appended and flagged `from_b`. A plain
+    `agree` list summarises what the two models read and where they differed."""
+    steps_a = [s for s in a.get("steps") or []]
+    steps_b = [s for s in b.get("steps") or []]
+    used: set[int] = set()
+    for sb in steps_b:
+        kb = _step_key(sb)
+        for i, sa in enumerate(steps_a):
+            if i in used:
+                continue
+            ka = _step_key(sa)
+            if ka[2] and ka[2] == kb[2]:
+                used.add(i)
+                break
+    extras = [s for i, s in enumerate(steps_b) if i not in used]
+    for s in extras:
+        s = dict(s)
+        s["from_b"] = True
+        steps_a.append(s)
+    pages_a = sorted({f"{p.get('file')} p.{p.get('page')}" for p in a.get("sources") or [] if isinstance(p, dict)})
+    pages_b = sorted({f"{p.get('file')} p.{p.get('page')}" for p in b.get("sources") or [] if isinstance(p, dict)})
+    agree = [
+        f"Both searched and answered on their own. {a_header} read {len(pages_a)} page(s); {b_header} read {len(pages_b)}.",
+        f"Agreed on {len(steps_a) - len(extras)} of {len(steps_a)} steps, and the pages back them.",
+    ]
+    if extras:
+        agree.append(f"{len(extras)} step(s) only {b_header} listed; they are shown with their evidence for you to judge.")
+    if b.get("value") and a.get("value") and str(b["value"]).strip() != str(a["value"]).strip():
+        agree.append(f"The two models differed on the value: {a_header} said {a['value']}, {b_header} said {b['value']}.")
+    out = dict(a)
+    out["steps"] = steps_a
+    out["agree"] = agree
+    out["consensus"] = True
+    return out
+
+
 _PAGE_REF = r"(?:pages?|pp?)\.?\s*(\d+)(?:\s*[-–—]\s*\d+)?"  # p.12 / p 12 / pp. 12-13 / page 12 (first page)
 _MORE_PAGES = re.compile(r"\s*[,;]\s*" + _PAGE_REF, re.IGNORECASE)  # "; p.15" after a page reference
 
@@ -2831,8 +2877,13 @@ class Core:
     def _prepare(self, role_name: str) -> tuple[Model, str]:
         """(model, answer header) for a role, with its model loaded. Raises EngineError / CloudError /
         ModelError / requests errors; ask() turns them into one error event."""
+        return self._prepare_model(role_name)
+
+    def _prepare_model(self, role_name: str, model_name: str | None = None) -> tuple[Model, str]:
         s = self.settings
         provider, model, think = role(s, role_name)
+        if model_name is not None:
+            model = model_name
         if provider in CLOUD_IDS:
             if not cloud_key(provider):
                 raise CloudError(f"No {CLOUD_PROVIDERS[provider].label} API key set. Add an API key in Settings.")
@@ -2889,6 +2940,9 @@ class Core:
         if not self.library.page_counts():
             yield Event("error", EMPTY_LIBRARY_TEXT)
             return
+        if structured and self.settings.check_mode == "consensus":
+            yield from self._ask_consensus(question, session, mode)
+            return
         role_name = route(question, mode)
         try:
             model, header = self._prepare(role_name)
@@ -2931,6 +2985,69 @@ class Core:
                 return
             answer = str(answer)
             yield Event("answer", answer, self._pages_for(answer), header)
+        except Exception as e:
+            yield Event("error", self._answer_error(role_name, e))
+
+    def _run_agent_turn(self, model: Model, question: str, header: str, yield_steps: bool) -> Iterator[Event]:
+        """One agent turn on its own (fresh) agent. Yields step events when `yield_steps` (the lead model),
+        and ends with a single answer event carrying the parsed dict in `data`."""
+        counts = self.library.page_counts()
+        read: set[tuple[str, int]] = set()
+        agent = build_agent(self.library, model, structured=True)
+        answer = None
+        for item in agent.run(question, stream=True, reset=False):
+            if isinstance(item, ToolCall):
+                if yield_steps:
+                    text = self._step_text(item)
+                    if text:
+                        yield Event("step", text)
+                args = item.arguments if isinstance(item.arguments, dict) else {}
+                if item.name == "read_page":
+                    ref = _page_ref(args, counts)
+                    if ref:
+                        read.add((ref["file"], ref["page"]))
+            elif isinstance(item, FinalAnswerStep):
+                answer = item.output
+        if answer is None:
+            raise RuntimeError("the model gave no answer")
+        data = parse_answer(answer, counts, read)
+        yield Event("answer", data["intro"] or data["title"], [], header, data)
+
+    def _check_model(self) -> tuple[Model, str]:
+        """The consensus partner model (roadmap Stage 9): a second, different local model, or the injected
+        test seam."""
+        if self._injected.get("check") is not None:
+            return self._injected["check"], "Check · scripted"
+        model, _ = self._prepare_model("thorough", self.settings.check_model)
+        return model, f"Check · {self.settings.check_model}"
+
+    def _ask_consensus(self, question: str, session: ChatSession, mode: str) -> Iterator[Event]:
+        role_name = route(question, mode)
+        try:
+            a_model, a_header = self._prepare(role_name)
+            b_model, b_header = self._check_model()
+        except (EngineError, CloudError, ModelError, requests.RequestException) as e:
+            yield Event("error", str(e))
+            return
+        except Exception as e:
+            yield Event("error", self._answer_error(role_name, e))
+            return
+        yield Event("step", f"Two-model consensus: {a_header} and {b_header}")
+        try:
+            a_data: dict | None = None
+            b_data: dict | None = None
+            for ev in self._run_agent_turn(a_model, question, a_header, yield_steps=True):
+                if ev.kind == "step":
+                    yield ev
+                elif ev.kind == "answer":
+                    a_data = ev.data
+            for ev in self._run_agent_turn(b_model, question, b_header, yield_steps=False):
+                if ev.kind == "answer":
+                    b_data = ev.data
+            if a_data is None or b_data is None:
+                raise RuntimeError("a model gave no answer")
+            merged = merge_answers(a_data, b_data, a_header, b_header)
+            yield Event("answer", merged["intro"] or merged["title"], [], a_header, merged)
         except Exception as e:
             yield Event("error", self._answer_error(role_name, e))
 

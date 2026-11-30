@@ -74,3 +74,40 @@ def test_ask_prose_mode_unchanged(tmp_home, lib_with_sample):
     core.library = lib_with_sample
     final = list(core.ask("how do I remove the brake caliper", core.new_session()))[-1]
     assert final.kind == "answer" and final.data is None and "guide bolts" in final.text
+
+
+# ---- Stage 9: consensus ----
+def test_merge_answers_aligns_and_flags():
+    a = {"kind": "howto", "title": "Brakes", "intro": "hi", "value": "30 Nm",
+         "steps": [{"title": "Undo pins", "text": "A", "page": {"file": "sample.pdf", "page": 1}},
+                   {"title": "Refit", "text": "B", "page": {"file": "sample.pdf", "page": 2}}],
+         "sources": [{"file": "sample.pdf", "page": 1}]}
+    b = {"kind": "howto", "title": "Brakes", "intro": "hi", "value": "35 Nm",
+         "steps": [{"title": "undo pins", "text": "A", "page": {"file": "sample.pdf", "page": 1}},
+                   {"title": "Bleed", "text": "C", "page": {"file": "sample.pdf", "page": 3}}],
+         "sources": [{"file": "sample.pdf", "page": 3}]}
+    m = app.merge_answers(a, b, "Thorough · qwen", "Check · inkling")
+    assert m["consensus"] and len(m["agree"]) >= 3
+    assert [s["title"] for s in m["steps"]] == ["Undo pins", "Refit", "Bleed"]
+    assert m["steps"][2]["from_b"] is True
+    assert any("35 Nm" in line for line in m["agree"])  # the value difference is recorded
+
+
+def test_ask_consensus_end_to_end(tmp_home, lib_with_sample):
+    a = json.dumps({"kind": "howto", "title": "Brakes", "intro": "Steps.",
+                    "steps": [{"title": "Undo pins", "text": "A", "page": {"file": "sample.pdf", "page": 1}}]})
+    b = json.dumps({"kind": "howto", "title": "Brakes", "intro": "Steps.",
+                    "steps": [{"title": "Undo pins", "text": "A", "page": {"file": "sample.pdf", "page": 1}},
+                              {"title": "Bleed", "text": "C", "page": {"file": "sample.pdf", "page": 2}}]})
+    lead = ScriptedModel(a)
+    lead.script = [("read_page", {"file": "sample.pdf", "page": 1}), ("final_answer", {"answer": a})]
+    check = ScriptedModel(b)
+    check.script = [("read_page", {"file": "sample.pdf", "page": 1}),
+                    ("read_page", {"file": "sample.pdf", "page": 2}), ("final_answer", {"answer": b})]
+    core = app.Core(home=tmp_home, model=lead, models_by_role={"check": check})
+    core.library = lib_with_sample
+    core.set_settings(app.replace(core.get_settings(), check_mode="consensus"))
+    events = list(core.ask("how do I do the brakes", core.new_session(), structured=True))
+    final = [e for e in events if e.kind == "answer"][-1]
+    assert final.data["consensus"] is True
+    assert [s["title"] for s in final.data["steps"]] == ["Undo pins", "Bleed"]

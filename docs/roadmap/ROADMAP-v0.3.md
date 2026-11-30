@@ -504,6 +504,12 @@ one combined answer.
   one shows both versions.
 - [ ] On the target PC the preset runs Qwen on card 1 and Inkling on card 2 (check with nvidia-smi).
 
+As built (part): `Core.ask` runs both models when `check_mode == "consensus"` (the thorough role plus the
+check model, each on its own agent), merges with `merge_answers()` (lead steps kept, partner extras flagged
+`from_b`, an `agree` narrative), and the UI's existing consensus meta line / "How the two models agreed"
+block render it. The page-cited debate rounds (KEEP/CHANGE, up to 3) are not implemented yet — differences
+are shown with the lead value and recorded in `agree` — and GPU placement needs the target PC.
+
 ---
 
 ## Stage 10: Attachments and point-and-ask  [ ]
