@@ -2264,7 +2264,7 @@ ROLE_PROVIDERS = [("Local", "local")] + [(CLOUD_PROVIDERS[c].label, c) for c in 
 CHAT_MODES = ["Auto", "Quick", "Thorough"]
 EXPERIMENTAL = " (experimental)"
 SLOW_LOAD_S = 20
-SETTINGS_KEYS = ("backend", "port", "models_dir", "ollama_url", "num_ctx", "kv_cache", "gpus", "cpu_only",
+SAVE_KEYS = ("backend", "port", "models_dir", "ollama_url", "num_ctx", "kv_cache", "gpus", "cpu_only",
                  "thorough_provider", "thorough_model", "thorough_think",
                  "quick_provider", "quick_model", "quick_think",
                  "swapping", "theme", "anthropic_key", "openai_key", "gemini_key")
@@ -2703,7 +2703,7 @@ def cloud_test(core: Core, provider: str, key: str) -> tuple[str, list[str]]:
 
 
 def save_ui_settings(core: Core, v: dict) -> str:
-    """Save the Settings form. `v` holds SETTINGS_KEYS; a missing key leaves that setting alone and a
+    """Save the Settings form. `v` holds SAVE_KEYS; a missing key leaves that setting alone and a
     blank API key keeps the stored one. Returns the message to show."""
     s = core.get_settings()
     old = core.get_settings()
@@ -2827,6 +2827,259 @@ def engine_action(core: Core, action: str) -> Iterator[str]:
             yield str(payload)
 
 
+# ---- settings help ----
+SETTINGS_KEYS = SAVE_KEYS + ("presets", "pull", "engine_actions")
+
+
+def _help(short: str, hover: str, what: str, when: str, trade: str) -> tuple[str, str, str]:
+    return short, hover, f"**What it does**\n\n{what}\n\n**When to change it**\n\n{when}\n\n**Trade-offs**\n\n{trade}"
+
+
+HELP: dict[str, tuple[str, str, str]] = {
+    "backend": _help(
+        "Which Ollama answers questions: SmolAgent's own engine, or one you already run.",
+        "Built-in engine is SmolAgent's own private copy of Ollama. It needs no setup and never touches a normal "
+        "Ollama install. External Ollama uses a server you already run, at the address in External Ollama below.",
+        "Chooses where the AI models run. **Built-in engine** is a private Ollama that SmolAgent installs and starts "
+        "by itself. **External Ollama** talks to an Ollama you run yourself.",
+        "Leave it on Built-in engine unless you already keep an Ollama server running and want to share its models.",
+        "The built-in engine needs a one-time download of about 1.5 GB and keeps its models in its own folder. "
+        "External Ollama saves disk space if you already have models, but SmolAgent cannot choose its GPUs, "
+        "context or KV cache; those are set on that server."),
+    "port": _help(
+        "Network port for the built-in engine. 11435 is the default; never 11434.",
+        "The door number the built-in engine listens on, on this PC only. Default 11435. SmolAgent never uses "
+        "11434, which a normal Ollama install owns. Change it only if another program already uses 11435.",
+        "Sets the local network port the built-in engine listens on. It is only reachable from this PC.",
+        "Only if another program already uses 11435, or the engine says the port is busy. Pick a number "
+        "between 11435 and 11460, then Save and restart the app.",
+        "Nothing else changes. Do not use 11434: that is the normal Ollama port, and SmolAgent stays away "
+        "from it so both can run side by side."),
+    "models_dir": _help(
+        MODELS_DIR_NOTE,
+        "Where the downloaded AI models live on disk. Blank uses SmolAgent's own folder. Models are large "
+        "(many GB each), so put this on a fast drive with plenty of free space. Pointing it at your normal "
+        "Ollama folder shares models, and deleting here deletes there.",
+        "Chooses the folder the built-in engine keeps its models in. Each model is several GB, up to tens of GB.",
+        "When your system drive is short of space, or to put models on a fast NVMe or SSD drive. "
+        "Save, then restart the engine.",
+        "A fast SSD loads models in seconds; a slow disk can take minutes and makes model swapping painful. "
+        "Pointing it at your normal Ollama folder shares models, but deleting a model here then deletes it there too. "
+        "Models already downloaded are not moved for you."),
+    "ollama_url": _help(
+        "Address of an Ollama you run yourself. Only used with External Ollama.",
+        "The web address of your own Ollama server, for example http://127.0.0.1:11434. Only used when Local "
+        "backend is External Ollama. The built-in engine ignores it.",
+        "Tells SmolAgent where your own Ollama server is. It is used only when Local backend is **External Ollama**.",
+        "Only if your Ollama runs on a different port or on another PC on your network.",
+        "A server on another PC sends your questions across the network. GPU, context and KV cache settings in "
+        "this window do not reach an external server."),
+    "num_ctx": _help(
+        "How much text the AI can read at once, in tokens. 32768 is the default.",
+        "How much the AI can hold in its head at once: your question, the manual pages it found and its own "
+        "notes. 32768 (about 24,000 words) is the default. Bigger needs more GPU memory. Lower it if answers "
+        "are slow or the model will not fit.",
+        "Sets the size of the model's working memory, counted in tokens (a token is about three quarters of a "
+        "word). Manual pages pulled in by the search all have to fit in it.",
+        "Lower it (16384) if answers are slow, especially on CPU, or the model no longer fits in GPU memory. "
+        "Raise it only if long searches get cut off.",
+        "More context lets the AI read more manual pages at once, but uses more GPU memory and makes every answer "
+        "slower. Too small and it forgets the pages it just found. Changing it reloads the models."),
+    "kv_cache": _help(
+        "How the model's working memory is stored. f16 is normal; q8_0 uses about half the memory.",
+        "f16 is the normal, most accurate setting. q8_0 shrinks the model's working memory to about half so "
+        "bigger context fits, with a tiny drop in accuracy. It also turns on flash attention.",
+        "The KV cache is the model's working memory while it reads. **f16** stores it at full detail. "
+        "**q8_0** stores it compressed, using about half the GPU memory.",
+        "Leave it on f16. Switch to q8_0 only when a model or the context size does not fit in GPU memory, "
+        "and you would rather compress than shrink them.",
+        "q8_0 frees GPU memory but can very slightly reduce answer quality. It also turns on Ollama's flash "
+        "attention. Changing it restarts the engine."),
+    "gpus": _help(
+        "Tick the GPUs the engine may use. A GPU marked with a screen drives a display.",
+        "Models run only on the ticked graphics cards. Unticked cards are hidden from the engine. A 🖥 mark means "
+        "the card drives a monitor. Leaving a small display card unticked keeps your screen smooth.",
+        "Lists every NVIDIA graphics card found on this PC (name, memory in GB, PCIe speed). "
+        "Models run only on the ticked cards. A model that fits on one card uses one; a bigger one spreads "
+        "across the ticked cards.",
+        "Untick a card that drives your monitors or is too small to help, so the engine leaves it alone. "
+        "Untick everything to run on the CPU only.",
+        "More ticked cards means room for bigger models, but a slow PCIe link (x1 or x4) or a small card "
+        "can drag a spread-out model down. Changing the ticks restarts the engine."),
+    "cpu_only": _help(
+        "Ignore all GPUs and run on the CPU. Much slower.",
+        "Runs the models on the processor and ignores every graphics card. Much slower. Use it only to test, or when a GPU is missing or misbehaving.",
+        "Hides every GPU from the engine so the models run on the CPU and in normal RAM.",
+        "Only when there is no usable NVIDIA GPU, or the GPU driver is giving errors and you need answers anyway.",
+        "Works anywhere but is much slower, and big models need many GB of RAM. Use a small model "
+        "(8B) and a smaller context when running on the CPU."),
+    "thorough_provider": _help(
+        "Where the Thorough role runs: this PC, or a cloud service.",
+        "Thorough is the careful model used for diagnosis and why-questions. Local runs it on this PC with no "
+        "internet. Anthropic, OpenAI or Google Gemini run it in the cloud and need an API key below.",
+        "Picks who answers Thorough questions: **Local** (the engine on this PC) or a cloud provider "
+        "(Anthropic, OpenAI, Google Gemini).",
+        "Switch to a cloud provider when your PC cannot run a big model well. Add that provider's API key "
+        "under Cloud first, press Test, then choose a model.",
+        "Local keeps your questions and manual text on this PC and costs nothing per answer. "
+        "Cloud answers can be better but send your question and the manual pages found to that company, "
+        "and cost money per answer."),
+    "thorough_model": _help(
+        "The model for Thorough questions. Bigger is slower but more careful.",
+        "The AI model used for diagnosis, fault codes and why-questions. Bigger models reason better but are "
+        "slower and need more GPU memory. A preset button above fills this in for you.",
+        "Names the model that answers Thorough questions. Local models are the ones you have downloaded; "
+        "for a cloud provider, press Test on its key to list its models.",
+        "Use a preset button for a sensible pick. Change by hand to try another model you have downloaded.",
+        "A 27B model gives the best local answers but needs about 22 GB of GPU memory or more (q4) and "
+        "more for q8. A smaller model like qwen3:8b is quick but misses more. A model with no tool support "
+        "cannot search your manuals."),
+    "thorough_think": _help(
+        "Let the Thorough model think before answering. Better answers, slower.",
+        "When on, the model reasons step by step before it answers: slower, but better for diagnosis. "
+        "Default is on for Thorough. Only local models have this switch.",
+        "Turns the model's \"thinking\" mode on or off. With it on, the model works through the problem "
+        "before replying.",
+        "Leave on for Thorough. Turn it off if answers take too long and the questions are simple.",
+        "Thinking adds seconds, sometimes a minute, before the first words appear and uses more context. "
+        "Models without thinking support ignore the switch."),
+    "quick_provider": _help(
+        "Where the Quick role runs: this PC, or a cloud service.",
+        "Quick is the fast model used for look-ups like torque specs, capacities and fuse locations. Local runs "
+        "it on this PC. Cloud providers need an API key below.",
+        "Picks who answers Quick questions: **Local** or a cloud provider (Anthropic, OpenAI, Google Gemini).",
+        "Leave it on Local for quick look-ups. Use a cloud provider only if your PC is too slow.",
+        "Local is private and free per answer. Cloud sends your question and the manual pages to that company "
+        "and costs money per answer."),
+    "quick_model": _help(
+        "The model for Quick look-ups. A small or fast model is fine here.",
+        "The AI model used for short facts: torque values, part numbers, capacities. A small model (qwen3:8b) "
+        "is fast. A preset button fills this in for you.",
+        "Names the model that answers Quick questions, such as where something is or what torque to use.",
+        "Use a preset button. Pick the same model as Thorough if you want only one model loaded at a time.",
+        "A small model answers in seconds and leaves GPU memory free. Sharing the Thorough model avoids "
+        "reloading but is slower than a small one."),
+    "quick_think": _help(
+        "Let the Quick model think before answering. Off by default for speed.",
+        "When on, the model reasons before it answers. Off by default for Quick so look-ups come back fast. "
+        "Only local models have this switch.",
+        "Turns thinking on or off for Quick answers.",
+        "Leave off for fast look-ups. Turn on if Quick answers are often wrong.",
+        "Thinking adds seconds to each answer. Quick questions are usually simple facts, so it rarely helps."),
+    "swapping": _help(
+        "Unload one model to load the other when both don't fit in GPU memory.",
+        "When on, the engine unloads one model to load the other when they do not both fit in GPU memory. "
+        "Turn it off if models sit on a slow drive such as SATA, where each load takes too long.",
+        "Lets the two roles share GPU memory by taking turns. Before loading the other role's model, SmolAgent "
+        "unloads the current one, so nothing is half loaded onto the CPU.",
+        "Turn it off if loads take more than 20 seconds (a slow SATA disk). The load times shown below tell "
+        "you. Also leave it off when both models fit at once.",
+        "On: bigger models fit, but switching roles reloads a model, which is quick on NVMe and slow on "
+        "SATA. Off: no reloads, but both models must fit together, and Preset B is unavailable."),
+    "theme": _help(
+        "Colour theme of the window. Applies after you restart SmolAgent.",
+        "Changes the look of the SmolAgent window. It takes effect the next time you start the app.",
+        "Chooses the colour scheme: Soft, Default, Ocean or Monochrome.",
+        "Whenever you like. Save, then close and reopen SmolAgent.",
+        "Looks only; nothing about answers or speed changes."),
+    "anthropic_key": _help(
+        "Anthropic (Claude) API key. Kept in the Windows keyring, never in the config file.",
+        "Paste your Anthropic API key here, then press Test. It is stored in the Windows keyring, never in "
+        "the config file. Leave blank to keep the saved key. Needed only if a role uses Anthropic.",
+        "Holds the key SmolAgent uses to call Claude models. It is saved in the system keyring "
+        "(Windows Credential Manager), not in the config file. The box clears after saving; blank keeps the stored key.",
+        "Only when you want a role to use Anthropic. Press Test: it checks the key and lists the models.",
+        "Each cloud answer is billed to your account and sends your question and the manual pages found "
+        "to Anthropic. Local roles never need a key."),
+    "openai_key": _help(
+        "OpenAI API key. Kept in the Windows keyring, never in the config file.",
+        "Paste your OpenAI API key here, then press Test. It is stored in the Windows keyring, never in the "
+        "config file. Leave blank to keep the saved key. Needed only if a role uses OpenAI.",
+        "Holds the key SmolAgent uses to call OpenAI models. It is saved in the system keyring "
+        "(Windows Credential Manager), not in the config file. The box clears after saving; blank keeps the stored key.",
+        "Only when you want a role to use OpenAI. Press Test: it checks the key and lists the models.",
+        "Each cloud answer is billed to your account and sends your question and the manual pages found "
+        "to OpenAI. Local roles never need a key."),
+    "gemini_key": _help(
+        "Google Gemini API key. Kept in the Windows keyring, never in the config file.",
+        "Paste your Google Gemini API key here, then press Test. It is stored in the Windows keyring, never in "
+        "the config file. Leave blank to keep the saved key. Needed only if a role uses Gemini.",
+        "Holds the key SmolAgent uses to call Google Gemini models. It is saved in the system keyring "
+        "(Windows Credential Manager), not in the config file. The box clears after saving; blank keeps the stored key.",
+        "Only when you want a role to use Gemini. Press Test: it checks the key and lists the models.",
+        "Each cloud answer may be billed to your account and sends your question and the manual pages found "
+        "to Google. Local roles never need a key."),
+    "presets": _help(
+        "One click to fill both roles with a tested pair of models.",
+        "A: Thorough 27B q8 plus a small Quick 8B. B: Thorough 27B q8 plus Quick 27B q4, swapping needed. "
+        "C: the one 27B q8 for both roles. All three use local models, with Thorough thinking on and Quick off.",
+        "Fills in both roles at once. **A**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3:8b` (both stay loaded). "
+        "**B**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3.8:27b-q4_K_M` (18 GB; one loaded at a time, needs "
+        "Model swapping). **C**: `qwen3.8:27b-q8_0` for both roles (never reloads).",
+        "A for two big GPUs (about 44 GB or more). C or a q4 pair for one 24 GB GPU. "
+        "Press Save afterwards; a preset only fills the boxes.",
+        "A answers Quick questions fastest and never reloads, but needs the most GPU memory. B saves memory "
+        "but reloads on every role switch. C is simplest, but Quick uses the big model too. "
+        "Models are never downloaded until you click Pull."),
+    "pull": _help(
+        "See, search, download and delete models. Nothing downloads without a click.",
+        "Lists models on this PC, finds more on ollama.com and downloads one when you click Pull. Models are "
+        "several GB each. Use for Thorough or Use for Quick puts an installed model into that role.",
+        "Manages models: the **Installed** list (sizes in GB), a search of tool-capable models from ollama.com, "
+        "and Pull by name. Select an installed model, then use it for a role or delete it.",
+        "When a preset needs a model you do not have, or you want to try a different one. Pick a size that "
+        "fits your GPU memory.",
+        "Downloads are large and use disk space and internet. SmolAgent never pulls a model without a click. "
+        "Deleting a model removes it from disk; pull it again to get it back. Models without tool support "
+        "cannot search your manuals."),
+    "engine_actions": _help(
+        "Install, start or update the built-in engine.",
+        "Install downloads the built-in Ollama engine (about 1.5 GB). Start launches it. Update fetches the "
+        "tested version. Each runs in the background; progress shows underneath.",
+        "**Install engine** downloads the built-in Ollama (about 1.5 GB). **Start engine** launches it. "
+        "**Update engine** replaces it with the version SmolAgent was tested with.",
+        "Install on first run. Start if status says the engine is stopped. Update when SmolAgent asks for it "
+        "or a model will not load.",
+        "Install and update need internet and some minutes."),
+}
+
+
+def _visible_vram_gb(core: Core) -> float:
+    detected = core.gpus()
+    vis = set((resolve_gpus(core.get_settings(), detected).visible or "").split(","))
+    return sum(g.vram_mb for g in detected if g.uuid in vis) / 1024
+
+
+def help_md(core: Core, key: str) -> str:
+    """Full help for one control, plus a line about this PC for gpus, presets and num_ctx."""
+    full = HELP[key][2]
+    if key == "gpus":
+        labels = [label for label, _ in gpu_choices(core)]
+        full += "\n\n**On this PC:** " + ("; ".join(labels) if labels else "no NVIDIA GPU detected yet.")
+    elif key == "presets":
+        gb = _visible_vram_gb(core)
+        pick = default_roles(gb)
+        name = ("A" if pick == PRESETS["A"] else
+                "27B Q4 one model" if pick == (_Q4, _Q4) else "8B one model")
+        full += f"\n\n**On this PC:** {gb:.0f} GB of GPU memory in use. Recommended: {name}."
+    elif key == "num_ctx":
+        full += f"\n\n**On this PC:** {core.get_settings().num_ctx} (default 32768). Lower it if answers are slow on CPU."
+    return full
+
+
+def help_head() -> str:
+    """A <script> for demo.launch(head=...): sets each control's and ⓘ button's hover `title`."""
+    titles = {}
+    for key, (_, hover, _) in HELP.items():
+        titles[f"set-{key}"] = hover
+        titles[f"help-{key}"] = hover
+    return ("<script>\n(function () {\n  const T = " + json.dumps(titles) + ";\n"
+            "  function apply() {\n    for (const id in T) {\n      const el = document.getElementById(id);\n"
+            "      if (el && el.title !== T[id]) el.title = T[id];\n    }\n  }\n"
+            "  new MutationObserver(apply).observe(document.documentElement, {childList: true, subtree: true});\n"
+            "  document.addEventListener('DOMContentLoaded', apply);\n  apply();\n})();\n</script>")
+
+
 def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
     s0 = core.get_settings()
     pulls = PullManager(core)
@@ -2836,6 +3089,12 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
 
     with gr.Blocks(title="SmolAgent", analytics_enabled=False) as demo:
         chat_state = gr.State(None)
+        help_btns: dict[str, gr.Button] = {}
+
+        def hbtn(key: str) -> gr.Button:
+            """The small ⓘ button next to a Settings control; click shows its full help in the side panel."""
+            help_btns[key] = gr.Button("ⓘ", elem_id=f"help-{key}", scale=0, min_width=36, size="sm")
+            return help_btns[key]
 
         with gr.Tabs(selected=selected_tab(job)) as tabs:
             with gr.Tab("Chat", id="chat"):
@@ -2858,96 +3117,135 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
                 index_log = gr.Textbox(label="Log", lines=8, interactive=False)
 
             with gr.Tab("Settings", id="settings"):
-                backend = gr.Radio(list(PROVIDER_LABELS), value=backend_label, label="Local backend")
-                with gr.Accordion("GPUs", open=True):
-                    gpu_note = gr.Markdown(gpu_note_text)
-                    gpus = gr.CheckboxGroup(choices=gpu_choice_list, value=gpu_ticked, label="GPUs",
-                                            info="Models run on the ticked GPUs. 🖥 marks a GPU that drives a display.")
-                    cpu_only = gr.Checkbox(label="CPU only", value=s0.cpu_only,
-                                           info="Ignore all GPUs and run on the CPU. Much slower.")
-                with gr.Accordion("Models", open=True):
-                    gr.Markdown(GPU_NOTE)
-                    with gr.Row():
-                        preset_a = gr.Button("Preset A")
-                        preset_b = gr.Button("Preset B", interactive=preset_b_interactive(s0.swapping))
-                        preset_c = gr.Button("Preset C")
-                    gr.Markdown("A: Thorough " + f"`{PRESETS['A'][0]}`, Quick `{PRESETS['A'][1]}` · "
-                                f"B: Thorough `{PRESETS['B'][0]}`, Quick `{PRESETS['B'][1]}` (needs swapping) · "
-                                f"C: both `{PRESETS['C'][0]}`")
-                    role_ui: dict[str, dict] = {}
-                    for r in ROLES:
-                        prov, mdl, think = role(s0, r)
-                        name = r.capitalize()
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=3):
                         with gr.Row():
-                            role_ui[r] = dict(
-                                provider=gr.Dropdown(ROLE_PROVIDERS, value=prov, label=f"{name} provider",
-                                                     scale=2),
-                                model=gr.Dropdown([mdl] if mdl else [], value=mdl or None, label=f"{name} model",
-                                                  allow_custom_value=True, scale=4),
-                                think=gr.Checkbox(label=f"{name} thinking", value=think, visible=prov == "local",
-                                                  scale=1))
-                    swapping = gr.Checkbox(label="Model swapping", value=s0.swapping,
-                                           info="Unload one role's model to load the other when both don't fit in VRAM.")
-                    load_md = gr.Markdown(load_times_md(core))
-                    with gr.Row():
-                        num_ctx = gr.Number(label="Context (tokens)", value=s0.num_ctx, precision=0)
-                        kv_cache = gr.Radio([("f16 (default)", "f16"), ("q8_0 (half the memory)", "q8_0")],
-                                            value=s0.kv_cache, label="KV cache")
-                    gr.Markdown("**Installed**")
-                    inst_df = gr.Dataframe(headers=["Name", "Size (GB)", "Tools"], value=[], interactive=False,
-                                           show_label=False)
-                    inst_pick = gr.Textbox(label="Selected installed model", interactive=False)
-                    with gr.Row():
-                        use_t_btn = gr.Button("Use for Thorough")
-                        use_q_btn = gr.Button("Use for Quick")
-                        del_btn = gr.Button("Delete", variant="stop")
-                    gr.Markdown("**Find a model** (tool-capable models from ollama.com)")
-                    with gr.Row():
-                        search_box = gr.Textbox(label="Search", placeholder="qwen", scale=4)
-                        search_btn = gr.Button("Search", scale=1)
-                    search_df = gr.Dataframe(headers=["Name", "Sizes", "Description"], value=[], interactive=False,
-                                             show_label=False)
-                    with gr.Row():
-                        size_dd = gr.Dropdown(label="Size", choices=[], allow_custom_value=True)
-                        pull_pick_btn = gr.Button("Pull")
-                    search_pick = gr.Textbox(label="Selected search result", interactive=False)
-                    with gr.Row():
-                        name_box = gr.Textbox(label="Pull by name",
-                                              placeholder="qwen3:8b or hf.co/unsloth/Qwen3.8-27B-GGUF:Q8_0", scale=4)
-                        pull_name_btn = gr.Button("Pull", scale=1)
-                    pull_html = gr.HTML("")
-                    cancel_btn = gr.Button("Cancel")
-                    models_msg = gr.Markdown("")
-                with gr.Accordion("Cloud", open=False):
-                    gr.Markdown("Keys are stored in the system keyring and never saved to the config file. "
-                                "Leave a box blank to keep the stored key. Then pick the provider for a role above.")
-                    cloud_ui: dict[str, dict] = {}
-                    for pid in CLOUD_IDS:
-                        label = CLOUD_PROVIDERS[pid].label
+                            backend = gr.Radio(list(PROVIDER_LABELS), value=backend_label, label="Local backend",
+                                               info=HELP["backend"][0], elem_id="set-backend", scale=20)
+                            hbtn("backend")
+                        with gr.Accordion("GPUs", open=True):
+                            gpu_note = gr.Markdown(gpu_note_text)
+                            with gr.Row():
+                                gpus = gr.CheckboxGroup(choices=gpu_choice_list, value=gpu_ticked, label="GPUs",
+                                                        info=HELP["gpus"][0], elem_id="set-gpus", scale=20)
+                                hbtn("gpus")
+                            with gr.Row():
+                                cpu_only = gr.Checkbox(label="CPU only", value=s0.cpu_only,
+                                                       info=HELP["cpu_only"][0], elem_id="set-cpu_only", scale=20)
+                                hbtn("cpu_only")
+                        with gr.Accordion("Models", open=True):
+                            gr.Markdown(GPU_NOTE)
+                            with gr.Row(elem_id="set-presets"):
+                                preset_a = gr.Button("Preset A")
+                                preset_b = gr.Button("Preset B", interactive=preset_b_interactive(s0.swapping))
+                                preset_c = gr.Button("Preset C")
+                                hbtn("presets")
+                            gr.Markdown("A: Thorough " + f"`{PRESETS['A'][0]}`, Quick `{PRESETS['A'][1]}` · "
+                                        f"B: Thorough `{PRESETS['B'][0]}`, Quick `{PRESETS['B'][1]}` (needs swapping) · "
+                                        f"C: both `{PRESETS['C'][0]}`")
+                            role_ui: dict[str, dict] = {}
+                            for r in ROLES:
+                                prov, mdl, think = role(s0, r)
+                                name = r.capitalize()
+                                with gr.Row():
+                                    role_ui[r] = {}
+                                    role_ui[r]["provider"] = gr.Dropdown(ROLE_PROVIDERS, value=prov, label=f"{name} provider",
+                                                                         info=HELP[f"{r}_provider"][0], elem_id=f"set-{r}_provider",
+                                                                         scale=4)
+                                    hbtn(f"{r}_provider")
+                                    role_ui[r]["model"] = gr.Dropdown([mdl] if mdl else [], value=mdl or None, label=f"{name} model",
+                                                                      allow_custom_value=True, info=HELP[f"{r}_model"][0],
+                                                                      elem_id=f"set-{r}_model", scale=8)
+                                    hbtn(f"{r}_model")
+                                    role_ui[r]["think"] = gr.Checkbox(label=f"{name} thinking", value=think, visible=prov == "local",
+                                                                      info=HELP[f"{r}_think"][0], elem_id=f"set-{r}_think", scale=3)
+                                    hbtn(f"{r}_think")
+                            with gr.Row():
+                                swapping = gr.Checkbox(label="Model swapping", value=s0.swapping,
+                                                       info=HELP["swapping"][0], elem_id="set-swapping", scale=20)
+                                hbtn("swapping")
+                            load_md = gr.Markdown(load_times_md(core))
+                            with gr.Row():
+                                num_ctx = gr.Number(label="Context (tokens)", value=s0.num_ctx, precision=0,
+                                                    info=HELP["num_ctx"][0], elem_id="set-num_ctx", scale=10)
+                                hbtn("num_ctx")
+                                kv_cache = gr.Radio([("f16 (default)", "f16"), ("q8_0 (half the memory)", "q8_0")],
+                                                    value=s0.kv_cache, label="KV cache", info=HELP["kv_cache"][0],
+                                                    elem_id="set-kv_cache", scale=10)
+                                hbtn("kv_cache")
+                            with gr.Row(elem_id="set-pull"):
+                                gr.Markdown("**Installed** models, and find or pull more below")
+                                hbtn("pull")
+                            inst_df = gr.Dataframe(headers=["Name", "Size (GB)", "Tools"], value=[], interactive=False,
+                                                   show_label=False)
+                            inst_pick = gr.Textbox(label="Selected installed model", interactive=False)
+                            with gr.Row():
+                                use_t_btn = gr.Button("Use for Thorough")
+                                use_q_btn = gr.Button("Use for Quick")
+                                del_btn = gr.Button("Delete", variant="stop")
+                            gr.Markdown("**Find a model** (tool-capable models from ollama.com)")
+                            with gr.Row():
+                                search_box = gr.Textbox(label="Search", placeholder="qwen", scale=4)
+                                search_btn = gr.Button("Search", scale=1)
+                            search_df = gr.Dataframe(headers=["Name", "Sizes", "Description"], value=[], interactive=False,
+                                                     show_label=False)
+                            with gr.Row():
+                                size_dd = gr.Dropdown(label="Size", choices=[], allow_custom_value=True)
+                                pull_pick_btn = gr.Button("Pull")
+                            search_pick = gr.Textbox(label="Selected search result", interactive=False)
+                            with gr.Row():
+                                name_box = gr.Textbox(label="Pull by name",
+                                                      placeholder="qwen3:8b or hf.co/unsloth/Qwen3.8-27B-GGUF:Q8_0", scale=4)
+                                pull_name_btn = gr.Button("Pull", scale=1)
+                            pull_html = gr.HTML("")
+                            cancel_btn = gr.Button("Cancel")
+                            models_msg = gr.Markdown("")
+                        with gr.Accordion("Cloud", open=False):
+                            gr.Markdown("Keys are stored in the system keyring and never saved to the config file. "
+                                        "Leave a box blank to keep the stored key. Then pick the provider for a role above.")
+                            cloud_ui: dict[str, dict] = {}
+                            for pid in CLOUD_IDS:
+                                label = CLOUD_PROVIDERS[pid].label
+                                with gr.Row():
+                                    key_box = gr.Textbox(label=f"{label} API key", type="password", value="",
+                                                         info=HELP[f"{pid}_key"][0], elem_id=f"set-{pid}_key", scale=4)
+                                    hbtn(f"{pid}_key")
+                                    test_cloud_btn = gr.Button("Test", scale=1)
+                                cloud_msg = gr.Markdown("")
+                                cloud_ui[pid] = dict(key=key_box, test=test_cloud_btn, msg=cloud_msg)
+                        with gr.Accordion("Engine", open=True):
+                            eng_info = gr.Markdown(engine_info(core))
+                            with gr.Row():
+                                port = gr.Number(label="Port", value=s0.engine_port, precision=0,
+                                                 info=HELP["port"][0], elem_id="set-port", scale=2)
+                                hbtn("port")
+                                models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
+                                                        placeholder=str(data_dir() / "models"),
+                                                        info=HELP["models_dir"][0], elem_id="set-models_dir", scale=6)
+                                hbtn("models_dir")
+                            with gr.Row(elem_id="set-engine_actions"):
+                                install_btn = gr.Button("Install engine")
+                                start_btn = gr.Button("Start engine")
+                                update_btn = gr.Button("Update engine")
+                                hbtn("engine_actions")
+                            eng_status = gr.Markdown("")
+                        with gr.Accordion("External Ollama", open=False):
+                            with gr.Row():
+                                ollama_url = gr.Textbox(label="URL", value=s0.ollama_url, info=HELP["ollama_url"][0],
+                                                        elem_id="set-ollama_url", scale=20)
+                                hbtn("ollama_url")
                         with gr.Row():
-                            key_box = gr.Textbox(label=f"{label} API key", type="password", value="", scale=4)
-                            test_cloud_btn = gr.Button("Test", scale=1)
-                        cloud_msg = gr.Markdown("")
-                        cloud_ui[pid] = dict(key=key_box, test=test_cloud_btn, msg=cloud_msg)
-                with gr.Accordion("Engine", open=True):
-                    eng_info = gr.Markdown(engine_info(core))
-                    with gr.Row():
-                        port = gr.Number(label="Port", value=s0.engine_port, precision=0)
-                        models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
-                                                placeholder=str(data_dir() / "models"), info=MODELS_DIR_NOTE)
-                    with gr.Row():
-                        install_btn = gr.Button("Install engine")
-                        start_btn = gr.Button("Start engine")
-                        update_btn = gr.Button("Update engine")
-                    eng_status = gr.Markdown("")
-                with gr.Accordion("External Ollama", open=False):
-                    ollama_url = gr.Textbox(label="URL", value=s0.ollama_url)
-                theme = gr.Dropdown(list(THEMES), value=s0.theme if s0.theme in THEMES else "Soft",
-                                    label="Theme (applies on restart)")
-                with gr.Row():
-                    save_btn = gr.Button("Save", variant="primary")
-                    test_btn = gr.Button("Test connection")
-                settings_msg = gr.Markdown("")
+                            theme = gr.Dropdown(list(THEMES), value=s0.theme if s0.theme in THEMES else "Soft",
+                                                label="Theme (applies on restart)", info=HELP["theme"][0],
+                                                elem_id="set-theme", scale=20)
+                            hbtn("theme")
+                        with gr.Row():
+                            save_btn = gr.Button("Save", variant="primary")
+                            test_btn = gr.Button("Test connection")
+                        settings_msg = gr.Markdown("")
+                    with gr.Column(scale=2, visible=False, elem_id="help-panel") as help_panel:
+                        help_text = gr.Markdown("")
+                        help_close = gr.Button("Close", size="sm")
 
         status_timer = gr.Timer(STATUS_FAST)
         index_timer = gr.Timer(1)
@@ -3103,16 +3401,26 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
             btn.click(engine_handler(action), outputs=[eng_status]).then(
                 lambda: engine_info(core), outputs=[eng_info]).then(refresh_gpus, outputs=[gpus, gpu_note])
 
+        # -- help panel
+        def show_help(key):
+            def show_help_panel():
+                return gr.Column(visible=True), help_md(core, key)
+            return show_help_panel
+
+        for key, btn in help_btns.items():
+            btn.click(show_help(key), outputs=[help_panel, help_text])
+        help_close.click(lambda: gr.Column(visible=False), outputs=[help_panel])
+
         # -- settings
         parts = dict(backend=backend, port=port, models_dir=models_dir, ollama_url=ollama_url, num_ctx=num_ctx,
                      kv_cache=kv_cache, gpus=gpus, cpu_only=cpu_only, swapping=swapping, theme=theme,
                      **{f"{r}_{f}": role_ui[r][f] for r in ROLES for f in ("provider", "model", "think")},
                      **{f"{pid}_key": ui["key"] for pid, ui in cloud_ui.items()})
-        form = [parts[k] for k in SETTINGS_KEYS]
+        form = [parts[k] for k in SAVE_KEYS]
         key_boxes = [cloud_ui[pid]["key"] for pid in CLOUD_IDS]
 
         def save_handler(*vals):
-            return (save_ui_settings(core, dict(zip(SETTINGS_KEYS, vals))), *[""] * len(CLOUD_IDS))
+            return (save_ui_settings(core, dict(zip(SAVE_KEYS, vals))), *[""] * len(CLOUD_IDS))
 
         save_btn.click(save_handler, inputs=form, outputs=[settings_msg, *key_boxes])
 
@@ -3457,7 +3765,7 @@ def main(argv: list[str] | None = None) -> int:
     demo = build_ui(core, job)
     port = _free_port()
     _, url, _ = demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
-                            ssr_mode=False, theme=_theme(core.get_settings().theme),
+                            ssr_mode=False, theme=_theme(core.get_settings().theme), head=help_head(),
                             allowed_paths=[str(data_dir())], footer_links=[])
     _background_startup(core, job)
     try:

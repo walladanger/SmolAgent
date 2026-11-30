@@ -949,3 +949,59 @@ def test_use_for_reports_success_from_settings_not_message_text(tmp_home):
     core = app.Core(home=tmp_home)
     msg = use_model(core, "x:1", "quick")
     assert app.role(core.get_settings(), "quick")[:2] == ("local", "x:1") and msg
+
+
+# ---- settings help (Task 7) ----
+HELP_HEADINGS = ("**What it does**", "**When to change it**", "**Trade-offs**")
+
+
+def _two_24gb_core(tmp_home):
+    gpus = [app.GpuInfo("GPU-A", "NVIDIA GeForce RTX 3090", 24576, "4", "8", False),
+            app.GpuInfo("GPU-B", "NVIDIA GeForce RTX 3090 Ti", 24576, "4", "8", False)]
+    core = app.Core(home=tmp_home, detect=lambda: gpus)
+    core._apply_gpus()
+    return core
+
+
+def test_settings_keys_extend_save_keys():
+    assert app.SETTINGS_KEYS == app.SAVE_KEYS + ("presets", "pull", "engine_actions")
+
+
+def test_help_covers_every_setting():
+    assert set(app.HELP) == set(app.SETTINGS_KEYS)
+    for key, (short, hover, full) in app.HELP.items():
+        assert 0 < len(short) <= 90, key
+        assert 0 < len(hover) <= 300, key
+        assert all(h in full for h in HELP_HEADINGS), key
+
+
+def test_help_md_this_pc(tmp_home):
+    core = _two_24gb_core(tmp_home)
+    presets = app.help_md(core, "presets")
+    assert "**On this PC:**" in presets and "A" in presets.split("**On this PC:**")[1]
+    gpus = app.help_md(core, "gpus")
+    for label, _ in gpu_choices(core):
+        assert label in gpus
+    ctx = app.help_md(core, "num_ctx")
+    assert "**On this PC:**" in ctx and "32768" in ctx
+    assert "**On this PC:**" not in app.help_md(core, "theme")
+
+
+def test_help_head_has_every_hover():
+    head = app.help_head()
+    assert head.lstrip().startswith("<script")
+    for key, (_, hover, _) in app.HELP.items():
+        assert json.dumps(hover) in head, key
+        assert f"help-{key}" in head, key
+
+
+def test_build_ui_has_help_buttons(core_with_sample):
+    demo = build_ui(core_with_sample)
+    ids = {getattr(b, "elem_id", None) for b in demo.blocks.values()}
+    for key in app.SETTINGS_KEYS:
+        assert f"help-{key}" in ids, key
+        assert f"set-{key}" in ids, key
+    for key in app.SAVE_KEYS:
+        ctl = next(b for b in demo.blocks.values() if getattr(b, "elem_id", None) == f"set-{key}")
+        if hasattr(ctl, "info"):
+            assert ctl.info == app.HELP[key][0], key
