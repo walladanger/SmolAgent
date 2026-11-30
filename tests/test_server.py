@@ -154,3 +154,47 @@ def test_new_chat(ask_server):
     a = requests.post(base + "/api/chat/new", json={}, headers={app.TOKEN_HEADER: srv.token}, timeout=5).json()["chat"]
     b = requests.post(base + "/api/chat/new", json={}, headers={app.TOKEN_HEADER: srv.token}, timeout=5).json()["chat"]
     assert a != b and len(a) == 12
+
+
+# ---- Stage 12: GPU telemetry ----
+def test_gpu_endpoint_empty_when_cpu_only(server):
+    srv, base, core = server
+    core.set_settings(app.replace(core.get_settings(), cpu_only=True, gpus=[]))
+    got = requests.get(base + "/api/gpu", headers=_h(srv), timeout=5).json()["gpus"]
+    assert got == []
+
+
+def test_gpu_telemetry_filters_and_caches(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMOLAGENT_HOME", str(tmp_path))
+    core = app.Core(home=tmp_path)
+    core._gpus = [app.GpuInfo("u1", "GPU A", 24576, "4", "8", False),
+                  app.GpuInfo("u2", "GPU B", 24576, "4", "8", False),
+                  app.GpuInfo("u3", "GPU C", 12282, "4", "1", True)]
+    core.set_settings(app.replace(core.get_settings(), cpu_only=False, gpus=["u1", "u2"]))
+
+    class FakeRun:
+        def __init__(self, stdout):
+            self.stdout, self.returncode = stdout, 0
+
+    calls = []
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return FakeRun("u1, 18000, 24576, 88, 70\nu2, 9000, 24576, 12, 40\nu3, 1000, 12282, 5, 35\n")
+
+    got = core.gpu_telemetry(run)
+    assert [g["uuid"] for g in got] == ["u1", "u2"]  # only ticked GPUs, in detection order
+    assert got[0]["used_mb"] == 18000 and got[0]["util"] == 88 and got[0]["temp"] == 70
+    assert core.gpu_telemetry(run) == got and len(calls) == 1  # cached for 1 s
+
+
+def test_gpu_telemetry_bad_run_returns_empty(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMOLAGENT_HOME", str(tmp_path))
+    core = app.Core(home=tmp_path)
+    core._gpus = [app.GpuInfo("u1", "GPU A", 24576, "4", "8", False)]
+    core.set_settings(app.replace(core.get_settings(), cpu_only=False, gpus=["u1"]))
+
+    class Bad:
+        returncode = 1
+        stdout = ""
+
+    assert core.gpu_telemetry(lambda cmd, **kw: Bad()) == []

@@ -2219,6 +2219,8 @@ class Core:
         self.engine = engine or Engine(self.home, self.settings)
         self._detect = detect  # test seam; only called from start_engine
         self._gpus: list[GpuInfo] = []
+        self._gpu_telemetry_cache: list[dict] | None = None
+        self._gpu_telemetry_at: float = 0.0
         self.gpu_notices: list[str] = []  # one-time GPU notices (detection), kept for the session
         self.load_notices: list[str] = []  # fit / load notices: each preload replaces them
         # (base url, tagged model) -> "engine" | "ollama": models this session pinned (keep_alive -1)
@@ -2369,6 +2371,45 @@ class Core:
     def gpus(self) -> list[GpuInfo]:
         """The GPUs found by the last detection (empty before the engine first starts)."""
         return list(self._gpus)
+
+    def gpu_telemetry(self, run: Callable = subprocess.run) -> list[dict]:
+        """Live VRAM / utilisation / temperature for the GPUs the engine may use (roadmap Stage 12).
+
+        Reads nvidia-smi once per second at most (cached). Returns [] when CPU-only, when there is no
+        NVIDIA GPU, or when nvidia-smi is missing. ``run`` is a test seam, like ``detect_gpus``."""
+        s = self.settings
+        if s.cpu_only or not self._gpus:
+            return []
+        ticked = set(s.gpus) if s.gpus is not None else {g.uuid for g in self._gpus}
+        uuids = [g.uuid for g in self._gpus if g.uuid in ticked]
+        if not uuids:
+            return []
+        now = time.monotonic()
+        if self._gpu_telemetry_cache is not None and now - self._gpu_telemetry_at < 1.0:
+            return self._gpu_telemetry_cache
+        query = ["nvidia-smi", "--query-gpu=uuid,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                 "--format=csv,noheader,nounits"]
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            r = run(query, capture_output=True, text=True, timeout=5, creationflags=flags)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if r.returncode != 0:
+            return []
+        rows: dict[str, dict] = {}
+        for line in (r.stdout or "").splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) < 5 or not parts[0]:
+                continue
+            rows[parts[0]] = {"uuid": parts[0]}
+            try:
+                rows[parts[0]].update(used_mb=int(float(parts[1])), total_mb=int(float(parts[2])),
+                                      util=int(float(parts[3])), temp=int(float(parts[4])))
+            except ValueError:
+                rows.pop(parts[0], None)
+        out = [rows[u] for u in uuids if u in rows]
+        self._gpu_telemetry_cache, self._gpu_telemetry_at = out, now
+        return out
 
     def _apply_gpus(self) -> None:
         """Detect GPUs, resolve which the engine may use, apply first-run role defaults, tell the engine."""
@@ -3092,6 +3133,8 @@ class Server:
                         return self._json({"error": "forbidden"}, 403)
                     if url.path == "/api/state":
                         return self._json(state_dict(server.core))
+                    if url.path == "/api/gpu":
+                        return self._json({"gpus": server.core.gpu_telemetry()})
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
                     if url.path == "/api/figure-for":

@@ -544,6 +544,11 @@ one combined answer.
 **Done when**
 - [ ] Meter matches Ollama's counts; GPU readout matches nvidia-smi on the target PC.
 
+As built (part): `Core.gpu_telemetry()` runs the roadmap's `nvidia-smi` query, cached ≤ 1 call/s, filters to
+the ticked GPUs (CPU-only → `[]`), and `GET /api/gpu` returns it. The UI's `renderGpu()` fetches it every
+1.5 s in real mode (demo mode keeps the prototype's simulated readout). The context meter stays the
+client-side token estimate until `prompt_eval_count` is captured from the model call (needs a running engine).
+
 ---
 
 ## Stage 13: Library screen and setup wizard  [ ]
