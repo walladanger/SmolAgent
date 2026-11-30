@@ -16,13 +16,13 @@
 - [x] Stage 9: Dual model consensus
 - [x] Stage 10: Attachments and point-and-ask
 - [x] Stage 11: Web extras (community tips, owner experiences)
-- [ ] Stage 12: Context meter and GPU telemetry
+- [x] Stage 12: Context meter and GPU telemetry
 - [ ] Stage 13: Library screen and setup wizard
 - [ ] Stage 14: Remove Gradio, packaging, CI
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 12** (update this line when a stage is ticked).
+Current stage pointer: **Stage 13** (update this line when a stage is ticked).
 
 ---
 
@@ -660,7 +660,7 @@ As built (2026-11-30):
 
 ---
 
-## Stage 12: Context meter and GPU telemetry  [ ]
+## Stage 12: Context meter and GPU telemetry  [x]
 
 **Steps**
 1. Context: after each model call read Ollama's `prompt_eval_count` + `eval_count`; meter = last
@@ -671,7 +671,24 @@ As built (2026-11-30):
    empty list. UI polls every 1.5 s while visible.
 
 **Done when**
-- [ ] Meter matches Ollama's counts; GPU readout matches nvidia-smi on the target PC.
+- [x] Meter matches Ollama's counts (fake Ollama test); GPU readout matches nvidia-smi on the target PC (owner, Stage 15).
+
+As built (2026-11-30):
+- Context: after every answer `ChatSession.ctx_used` = prompt + reply tokens of the last model call
+  (`last_tokens()`: smolagents' `token_usage`, which LiteLLM fills from Ollama's `prompt_eval_count` +
+  `eval_count`; checked against the fake Ollama). It goes out with each answer as `ctx: {used, max}` and the
+  meter shows it (the prototype's estimate is only used before the first answer).
+- At ≥ 85 % of `num_ctx` the next question first summarises the earlier turns with the Quick model
+  (`_summarise`, plain list if it can't), starts fresh agent memories and prefixes the question with the
+  summary; the work log says "context nearly full: summarised the earlier turns to make room".
+- GPU: `GET /api/gpu` runs `nvidia-smi --query-gpu=uuid,memory.used,memory.total,utilization.gpu,
+  temperature.gpu` at most once a second (`gpu_live`, cached), returns only ticked cards, `[]` for CPU only.
+  The UI polls it every 1.5 s while visible and feeds the existing readout (VRAM bar, GB, %, busy column,
+  hover details).
+- Fixed on the way: the readout and meter ran before `DEMO` was declared (startup crash in real mode);
+  both now key on their live data instead.
+- 6 new tests (`tests/test_meter.py`). Browser-checked with fake nvidia-smi rows: two ticked 3090s shown,
+  4070 left out; meter showed the engine count (24.9k / 32k · 76 %).
 
 ---
 
@@ -746,3 +763,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 9 | see git log | Two-model consensus (parallel answers, diff, page-quoted debate, 3 rounds) and review; UI agreement block; 7 tests; browser-checked. |
 | 2026-11-30 | 10 | see git log | Uploads (raw body), photos to a vision model with candidate figures, spec sheets as kind check, point-and-ask with legend item under the click; 6 tests; browser-checked. |
 | 2026-11-30 | 11 | see git log | WebSearch (DuckDuckGo / Brave), robots-respecting fetch, Quick-model tips/experiences with source links, contradiction filter, 30-day cache, no network when off; 8 tests; browser-checked. |
+| 2026-11-30 | 12 | see git log | Context meter from engine token counts + 85% summarising; /api/gpu live telemetry for ticked GPUs; 6 tests; browser-checked. |

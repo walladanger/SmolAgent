@@ -264,8 +264,8 @@ if(t.name==='mode'){S.mode=t.value;return}});
 const applyLook=()=>{const c=document.querySelector('.chat');c.classList.toggle('glass',!!S.glass);c.classList.toggle('fade',!!S.fade)};
 new ResizeObserver(()=>{const c=document.querySelector('.chat'),f=$('#composer'),r=f.querySelector('.crow');c.style.setProperty('--ch',f.offsetHeight+'px');f.style.setProperty('--solid',(f.offsetHeight-r.offsetTop+10)+'px')}).observe($('#composer'));
 applyLook();
-const estTok=()=>1400+S.msgs.reduce((t,m)=>t+(m.who==='me'?Math.ceil((m.text||'').length/4)+(m.att?m.att.length*900:0)+(m.refs?m.refs.length*500:0):m.who==='bot'&&m.a?600+(m.a.sources||[]).length*1500+(m.a.items||[]).length*120:0),0);
-const renderCtx=()=>{const el=$('#ctxm');if(!el)return;const max=S.ctx||32768,t=estTok(),r=Math.min(1,t/max),f=$('#ctxfill');if(f){f.style.width=(r*100).toFixed(1)+'%';f.style.backgroundSize=r>0?(100/r).toFixed(0)+'% 100%':'100% 100%';const c=r>=.85?'255,50,50':r>=.6?'245,166,35':'46,204,113',g=(3+r*r*22).toFixed(1),a=(.35+r*.6).toFixed(2);f.style.boxShadow=`0 0 ${g}px rgba(${c},${a}),0 0 ${(g/2).toFixed(1)}px rgba(${c},${a})`;f.classList.toggle('hot',r>=.85)}el.innerHTML=`<span class="ctxl">Context</span><b class="ctxn ${r>=.85?'r':r>=.6?'a':''}">${(t/1000).toFixed(1)}k <span>/ ${Math.round(max/1024)}k · ${Math.round(r*100)}%</span></b>`;el.title=`About ${t.toLocaleString()} of ${max.toLocaleString()} tokens used in this chat. Older turns are summarised when it fills.`};
+const estTok=()=>S.ctxReal!=null?S.ctxReal:1400+S.msgs.reduce((t,m)=>t+(m.who==='me'?Math.ceil((m.text||'').length/4)+(m.att?m.att.length*900:0)+(m.refs?m.refs.length*500:0):m.who==='bot'&&m.a?600+(m.a.sources||[]).length*1500+(m.a.items||[]).length*120:0),0);
+const renderCtx=()=>{const el=$('#ctxm');if(!el)return;const max=S.ctx||32768,t=estTok(),r=Math.min(1,t/max),f=$('#ctxfill');if(f){f.style.width=(r*100).toFixed(1)+'%';f.style.backgroundSize=r>0?(100/r).toFixed(0)+'% 100%':'100% 100%';const c=r>=.85?'255,50,50':r>=.6?'245,166,35':'46,204,113',g=(3+r*r*22).toFixed(1),a=(.35+r*.6).toFixed(2);f.style.boxShadow=`0 0 ${g}px rgba(${c},${a}),0 0 ${(g/2).toFixed(1)}px rgba(${c},${a})`;f.classList.toggle('hot',r>=.85)}el.innerHTML=`<span class="ctxl">Context</span><b class="ctxn ${r>=.85?'r':r>=.6?'a':''}">${(t/1000).toFixed(1)}k <span>/ ${Math.round(max/1024)}k · ${Math.round(r*100)}%</span></b>`;el.title=`${S.ctxReal!=null?'':'About '}${t.toLocaleString()} of ${max.toLocaleString()} tokens used by the last model call${S.ctxReal!=null?' (from the engine)':''}. At 85% the older turns are summarised to make room.`};
 const setPoint=on=>{S.pointing=on;document.body.classList.toggle('pointing',on);$('#ptB').setAttribute('aria-pressed',on);$('#ptHint').hidden=!on};
 const renderRefs=()=>{$('#refL').innerHTML=S.refs.map((r,i)=>`<div class="refc"><span class="pinn">${i+1}</span><span title="${esc(r.label)}">${esc(r.label)}</span><button type="button" class="ghost" data-refx="${i}" aria-label="Remove">${ic('x')}</button></div>`).join('');drawPins()};
 const drawPins=()=>{sheet.querySelectorAll('.pin').forEach(p=>p.remove());if(!S.v||S.v.kind!=='pg')return;const p=PAGES[S.v.id];if(!p||!p.img)return;S.refs.forEach((r,i)=>{if(r.kind==='page'&&r.pg===S.v.id){const d=document.createElement('div');d.className='pin';d.textContent=i+1;d.style.left=r.x/p.w*100+'%';d.style.top=r.y/p.h*100+'%';sheet.appendChild(d)}})};
@@ -288,7 +288,9 @@ const hp=$('#hintp');let hT=null;
 const showHint=(b,now)=>{clearTimeout(hT);hT=setTimeout(()=>{const H=HINTS[b.dataset.hint],[t,d,l]=typeof H==='function'?H():H;hp.innerHTML=`<b>${t}</b>${d}<ul>${l.map(x=>`<li>${x}</li>`).join('')}</ul><span class="k">Right-click the button to show this again</span>`;const r=b.getBoundingClientRect();hp.style.left=Math.max(8,Math.min(innerWidth-316,r.left))+'px';hp.classList.add('on');hp.style.top=(r.top-hp.offsetHeight-10)+'px'},now?0:450)};
 const hideHint=()=>{clearTimeout(hT);hp.classList.remove('on')};
 document.querySelectorAll('[data-hint]').forEach(b=>{b.addEventListener('mouseenter',()=>showHint(b));b.addEventListener('mouseleave',hideHint);b.addEventListener('focus',()=>showHint(b));b.addEventListener('blur',hideHint);b.addEventListener('click',hideHint);b.addEventListener('contextmenu',e=>{e.preventDefault();showHint(b,true);setTimeout(hideHint,6000)})});
-const gpuLoad=()=>{const on=S.gpus.filter(g=>g.on);const sz=n=>(mdl(n)||{}).gb||0;const t=S.roles.thorough.model,q=S.roles.quick.model,ctxGb=(S.ctx||32768)/32768*2.2;
+const gpuLoad=()=>{if(S.gpuLive){  // set only in real mode, by /api/gpu polling
+const by=Object.fromEntries(S.gpus.map(g=>[g.id,g]));return S.gpuLive.map((x,i)=>({g:by[x.uuid]||{name:'GPU',vram:x.total_mb/1024},i,used:x.used_mb/1024,util:x.util,temp:x.temp}))}
+const on=S.gpus.filter(g=>g.on);const sz=n=>(mdl(n)||{}).gb||0;const t=S.roles.thorough.model,q=S.roles.quick.model,ctxGb=(S.ctx||32768)/32768*2.2;
 let use=on.map(()=>0.6);if(S.cpu||!on.length)return [];
 if(on.length===1){use[0]+=sz(t)+(q!==t?sz(q):0)+ctxGb}else if(S.preset==='both'||S.check.mode==='consensus'){use[0]+=sz(t)+ctxGb;use[1]+=(S.check.mode==='consensus'?sz(S.check.model):sz(q))+ctxGb*.7}else{const tot=sz(t)+(q!==t&&!S.swap?sz(q):0)+ctxGb;use=use.map(u=>u+tot/on.length)}
 return on.map((g,i)=>({g,i,used:Math.min(g.vram,use[i]),util:S.busy?(i===0||S.check.mode==='consensus'?88+Math.random()*10:6+Math.random()*8):1+Math.random()*4,temp:S.busy?66+Math.random()*6:38+Math.random()*4}))};
@@ -473,7 +475,7 @@ const fromData=async(m)=>{const d=m.data||{},[role,model]=(m.header||'Thorough �
   return {...base,items,kit}};
 let CHAT=null;
 const realNav=async d=>{if(!S.v||S.v.kind!=='pg')return;const p=PAGES[S.v.id];const n=(S.real&&S.real.manuals||{})[p.doc]||0;const to=p.pg+d;if(!p.doc||to<1||(n&&to>n))return;openV('pg:'+await pageKey(p.doc,to),null)};
-const showChat=async(msgs)=>{S.msgs=[];S.done.clear();try{JSON.parse(localStorage.getItem('smolagent.done.'+CHAT)||'[]').forEach(x=>S.done.add(x))}catch(e){}for(const m of msgs){if(m.who==='me')S.msgs.push({who:'me',text:m.text,att:(m.att||[]).map(a=>({name:a.name,url:a.kind==='image'?`/api/upload/${CHAT}/${a.id}?t=${encodeURIComponent(TOKEN)}`:null})),refs:m.refs||[]});else if(m.who==='error')S.msgs.push({who:'error',text:m.text});else if(m.who==='bot')S.msgs.push({who:'bot',a:await fromData(m)})}renderMsgs();$('#msgs').scrollTop=1e9};
+const showChat=async(msgs)=>{S.msgs=[];S.done.clear();try{JSON.parse(localStorage.getItem('smolagent.done.'+CHAT)||'[]').forEach(x=>S.done.add(x))}catch(e){}for(const m of msgs){if(m.who==='me')S.msgs.push({who:'me',text:m.text,att:(m.att||[]).map(a=>({name:a.name,url:a.kind==='image'?`/api/upload/${CHAT}/${a.id}?t=${encodeURIComponent(TOKEN)}`:null})),refs:m.refs||[]});else if(m.who==='error')S.msgs.push({who:'error',text:m.text});else if(m.who==='bot'){S.msgs.push({who:'bot',a:await fromData(m)});if(m.ctx&&m.ctx.used)S.ctxReal=m.ctx.used}}renderMsgs();$('#msgs').scrollTop=1e9};
 const refOut=r=>{if(r.kind==='page'){const p=PAGES[r.pg];return {kind:'page',file:p.doc,page:p.pg,x:r.x,y:r.y,label:r.label}}
   if(r.kind==='step'){const it=findItem(r.sid),p=it&&(PAGES[it.pg]||(it.sk&&PAGES[SKETCH[it.sk].src]));return {kind:'step',label:r.label,text:it?(it.d||''):'',page:p?{file:p.doc,page:p.pg}:null}}
   return {kind:'text',label:r.label}};
@@ -490,7 +492,7 @@ const realAsk=async q=>{q=q.trim();if(S.busy||(!q&&!S.att.length&&!S.refs.length
   let chain=Promise.resolve();es.onmessage=ev=>{chain=chain.then(()=>handle(JSON.parse(ev.data))).catch(err=>console.error(err))};
   const handle=async e=>{
     if(e.kind==='step'){w.lines.push(e.text[0].toUpperCase()+e.text.slice(1));renderMsgs()}
-    else if(e.kind==='answer'){const a=await fromData(e);const mi=S.msgs.indexOf(w);S.msgs[mi]={who:'bot',a};renderMsgs();
+    else if(e.kind==='answer'){const a=await fromData(e);const mi=S.msgs.indexOf(w);S.msgs[mi]={who:'bot',a};if(e.ctx&&e.ctx.used)S.ctxReal=e.ctx.used;renderMsgs();
       if(e.focus&&e.focus.file){const pid=await pageKey(e.focus.file,e.focus.page),p=PAGES[pid],x=+e.focus.x,y=+e.focus.y;openV('pg:'+pid,{cx:x,cy:y,rx:46,ry:46,label:'You pointed here',lx:Math.max(20,x-300),ly:y,fs:12,wrap:40,fig:[Math.max(0,x-320),Math.max(0,y-200),600,400]});return}
       const first=a.kind==='look'?a:(a.items.find(x=>x.pg||x.sk)||a.items[0]);if(first&&(first.pg||first.sk)){S.sel=mi+'-'+(a.kind==='look'?0:a.items.indexOf(first));renderMsgs();openV(first.sk?'sk:'+first.sk:'pg:'+first.pg,first.mk)}}
     else if(e.kind==='extras'){const bot=S.msgs.filter(x=>x.who==='bot').pop();if(bot&&bot.a.items){applyExtras(bot.a.items,e.extras);renderMsgs();const n=Object.values(e.extras.tips||{}).flat().length+Object.values(e.extras.exp||{}).flat().length;
@@ -498,7 +500,7 @@ const realAsk=async q=>{q=q.trim();if(S.busy||(!q&&!S.att.length&&!S.refs.length
     else if(e.kind==='error'){const mi=S.msgs.indexOf(w);if(mi>=0)S.msgs[mi]={who:'error',text:e.text};else S.msgs.push({who:'error',text:e.text});renderMsgs()}
     else if(e.kind==='done'){es.close();clearInterval(tk);const mi=S.msgs.indexOf(w);if(mi>=0)S.msgs.splice(mi,1);S.busy=false;pill();renderMsgs()}};
   es.onerror=()=>{if(es.readyState===2){clearInterval(tk);S.busy=false;pill()}}};
-const newChat=async()=>{if(S.busy)return;CHAT=(await api('/api/chat/new',{method:'POST',body:'{}'})).chat;try{localStorage.setItem('smolagent.chat',CHAT)}catch(e){}S.msgs=[];S.done.clear();renderMsgs();$('#v-chat').classList.add('nov')};
+const newChat=async()=>{if(S.busy)return;S.ctxReal=null;CHAT=(await api('/api/chat/new',{method:'POST',body:'{}'})).chat;try{localStorage.setItem('smolagent.chat',CHAT)}catch(e){}S.msgs=[];S.done.clear();renderMsgs();$('#v-chat').classList.add('nov')};
 window.SmolAPI={api,patch};
 if(DEMO){
 S.msgs=[{who:'me',text:'How do I replace the front brake pads?'},{who:'bot',a:JSON.parse(JSON.stringify(ANS.pads))}];S.done.add('1-0');S.sel='1-1';
@@ -511,7 +513,7 @@ let cid=null;try{cid=localStorage.getItem('smolagent.chat')}catch(e){}
 api('/api/chat'+(cid?'?id='+cid:'')).then(c=>{CHAT=c.id;return showChat(c.messages)}).catch(()=>{});
 $('#newChat')?.addEventListener('click',newChat);
 const refresh=()=>api('/api/state').then(st=>{applyState(st);pill();if(!busyInput()){if(S.view==='config')renderCfg();if(S.view==='setup')renderWiz()}}).catch(e=>{S.status={ok:false,text:'SmolAgent server not reachable: '+e.message};pill()});
-refresh();loadModels();let tickN=0;setInterval(()=>{if(document.hidden)return;tickN++;const fast=Object.keys(S.dl).length||(S.real&&S.real.engine&&S.real.engine.job);if(fast||tickN%4===0)refresh();if((S.view==='config'||S.view==='setup')&&tickN%8===0)loadModels()},1000);
+refresh();loadModels();let tickN=0;const gpuPoll=()=>api('/api/gpu').then(r=>{S.gpuLive=r.gpus;renderGpu()}).catch(()=>{});gpuPoll();setInterval(()=>{if(!document.hidden)gpuPoll()},1500);setInterval(()=>{if(document.hidden)return;tickN++;const fast=Object.keys(S.dl).length||(S.real&&S.real.engine&&S.real.engine.job);if(fast||tickN%4===0)refresh();if((S.view==='config'||S.view==='setup')&&tickN%8===0)loadModels()},1000);
 addEventListener('hashchange',()=>{if(location.hash==='#config'||location.hash==='#setup')loadModels()});
 }
 }

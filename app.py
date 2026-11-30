@@ -1228,6 +1228,33 @@ def detect_gpus(run: Callable = subprocess.run) -> list[GpuInfo]:
     return out
 
 
+GPU_LIVE_QUERY = ["nvidia-smi", "--query-gpu=uuid,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                  "--format=csv,noheader,nounits"]
+_gpu_live_cache: dict = {"t": 0.0, "rows": []}
+
+
+def gpu_live(run: Callable = subprocess.run, now: Callable[[], float] = time.monotonic) -> list[dict]:
+    """Live VRAM / load / temperature per NVIDIA GPU (roadmap Stage 12); nvidia-smi at most once a second."""
+    if now() - _gpu_live_cache["t"] < 1.0:
+        return _gpu_live_cache["rows"]
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    rows: list[dict] = []
+    try:
+        r = run(GPU_LIVE_QUERY, capture_output=True, text=True, timeout=5, creationflags=flags)
+        if r.returncode == 0:
+            for line in (r.stdout or "").splitlines():
+                p = [x.strip() for x in line.split(",")]
+                if len(p) < 5 or not p[0]:
+                    continue
+                num = lambda v: float(v) if re.fullmatch(r"\d+(\.\d+)?", v) else 0.0  # noqa: E731
+                rows.append({"uuid": p[0], "used_mb": num(p[1]), "total_mb": num(p[2]), "util": num(p[3]),
+                             "temp": num(p[4])})
+    except (OSError, subprocess.SubprocessError):
+        rows = []
+    _gpu_live_cache.update(t=now(), rows=rows)
+    return rows
+
+
 @dataclass
 class GpuChoice:
     visible: str | None  # CUDA_VISIBLE_DEVICES value; None = leave to the engine
@@ -3044,6 +3071,21 @@ def _model_text(m: Model, prompt: str) -> str:
     return getattr(msg, "content", "") or ""
 
 
+CTX_SUMMARISE_AT = 0.85
+SUMMARY_PROMPT = """Summarise this repair chat so far in at most 8 short lines: the car, the jobs asked about, the
+answers given (with page numbers and values), and anything the user said about their car. Plain text only.
+{turns}"""
+
+
+def last_tokens(agent) -> int:
+    """Prompt + reply tokens of the agent's last model call (Ollama's prompt_eval_count + eval_count)."""
+    for step in reversed(getattr(getattr(agent, "memory", None), "steps", []) or []):
+        tu = getattr(step, "token_usage", None)
+        if tu is not None:
+            return int(tu.input_tokens or 0) + int(tu.output_tokens or 0)
+    return 0
+
+
 class ChatSession:
     """One conversation: holds one agent (and so its memory) for the model it was built with."""
 
@@ -3052,6 +3094,9 @@ class ChatSession:
         self.model: Model | None = None
         self.structured = False  # the agent was built for the HTML UI's JSON answers
         self.agent_b: ToolCallingAgent | None = None  # the second model's agent (two-model consensus)
+        self.ctx_used = 0  # prompt + reply tokens of the last model call (roadmap Stage 12)
+        self.history: list[tuple[str, str]] = []  # (question, answer summary) per turn, for summarising
+        self.summary = ""  # earlier turns, summarised when the context filled up
 
 
 class Core:
@@ -3745,6 +3790,13 @@ class Core:
         if not self.library.page_counts():
             yield Event("error", EMPTY_LIBRARY_TEXT)
             return
+        if session.ctx_used >= CTX_SUMMARISE_AT * self.settings.num_ctx and session.history:
+            yield Event("step", "context nearly full: summarised the earlier turns to make room")
+            session.summary = self._summarise(session)
+            session.agent = session.agent_b = None  # fresh memories, seeded with the summary below
+            session.ctx_used = 0
+        if session.summary and session.agent is None:
+            question = f"Earlier in this chat (summary):\n{session.summary}\n\nNew question: {question}"
         images: list = []
         if attachments or refs:
             try:
@@ -3809,8 +3861,10 @@ class Core:
                     answer = item.output
             if answer is None:
                 raise RuntimeError("the model gave no answer")
+            session.ctx_used = last_tokens(session.agent)
             if structured:
                 data = parse_answer(answer, counts, read)
+                session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
                 yield Event("answer", data["intro"] or data["title"], [], header, data)
                 return
             answer = str(answer)
@@ -3849,6 +3903,17 @@ class Core:
         return out
 
     # ---- two-model check (roadmap Stage 9) ----
+    def _summarise(self, session: "ChatSession") -> str:
+        """Earlier turns in a few lines, written by the Quick model (plain list if it can't)."""
+        turns = "\n".join(f"Q: {q}\nA: {a}" for q, a in session.history[-12:])
+        plain = "\n".join(f"- {q[:120]} → {a[:160]}" for q, a in session.history[-8:])
+        try:
+            model, _ = self._prepare("quick")
+            text = _model_text(model, SUMMARY_PROMPT.format(turns=turns)).strip()
+        except Exception:  # noqa: BLE001
+            text = ""
+        return (text or plain)[:2000]
+
     def web_extras(self, data: dict, search: "WebSearch | None" = None) -> dict | None:
         """Tips and owner experiences for an answer, when a Web extras switch is on (else no network at all)."""
         s = self.settings
@@ -3985,6 +4050,8 @@ class Core:
                         yield ev
                     else:
                         data = ev
+                session.ctx_used = max(last_tokens(session.agent), last_tokens(session.agent_b))
+                session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
                 yield Event("answer", data["intro"] or data["title"], [], f"Consensus · {a_name} + {b_name}", data)
                 return
             # review: model A answers; model B checks every value against the cited pages
@@ -4011,6 +4078,8 @@ class Core:
             data = parse_answer(raw, counts, read)
             yield Event("step", f"[{b_name}] checking the answer against the pages")
             data = self._review(question, data, b, b_name)
+            session.ctx_used = last_tokens(session.agent)
+            session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
             yield Event("answer", data["intro"] or data["title"], [], f"{header} · checked by {b_name}", data)
         except Exception as e:
             yield Event("error", self._answer_error(role_name, e))
@@ -4293,7 +4362,8 @@ class Chats:
                         run.push({"kind": "step", "text": ev.text})
                     elif ev.kind == "answer":
                         msg = {"who": "bot", "header": ev.header, "data": ev.data,
-                               "secs": round(time.monotonic() - started), "searched": searched}
+                               "secs": round(time.monotonic() - started), "searched": searched,
+                               "ctx": {"used": run.session.ctx_used, "max": self.core.settings.num_ctx}}
                         if focus:
                             msg["focus"] = focus
                         if refs or attachments:
@@ -4443,6 +4513,13 @@ class Server:
                                            "pulls": server.pulls})
                     if url.path == "/api/models":
                         return self._json(models_dict(server.core))
+                    if url.path == "/api/gpu":
+                        st = server.core.get_settings()
+                        if st.cpu_only:
+                            return self._json({"gpus": []})
+                        known = {g.uuid for g in server.core.gpus()}
+                        ticked = set(st.gpus) if st.gpus is not None else known
+                        return self._json({"gpus": [g for g in gpu_live() if g["uuid"] in ticked or not known]})
                     if url.path.startswith("/api/upload/"):
                         parts = url.path.split("/")[3:]
                         path = upload_path(*parts) if len(parts) == 2 else None
