@@ -549,4 +549,4 @@ Checklist for the owner (Warwick) on his PC:
 |---|---|---|---|
 | 2026-11-30 | 0 | 93f5e86 | Roadmap, prototype (`docs/prototype/index.html`), page script, branch `build/v0.3`. |
 | 2026-11-30 | 1 | 1248821 | Server class, /api/state, /api/settings, token auth, `--ui html|gradio`, selftest server-roundtrip, ui/ split from prototype, 16 new tests. |
-| 2026-11-30 | 2 | (see git log: feat(pages)) | render_page_jpeg, figure_boxes (+OCR codes), parse_legend, page_meta, /api/page endpoints, 12 tests. |
+| 2026-11-30 | 2 | 25e4f38 | render_page_jpeg, figure_boxes (+OCR codes), parse_legend, page_meta, /api/page endpoints, 12 tests. |
