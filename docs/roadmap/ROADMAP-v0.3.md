@@ -10,7 +10,7 @@
 - [x] Stage 3: Structured answers (steps, pages, kit)
 - [x] Stage 4: Chat screen (real answers in the new UI)
 - [x] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
-- [ ] Stage 6: AI diagrams (derived from manual figures)
+- [x] Stage 6: AI diagrams (derived from manual figures)
 - [ ] Stage 7: Markup placement (where the orange ring goes)
 - [ ] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
 - [ ] Stage 9: Dual model consensus
@@ -22,7 +22,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 6, half done** (backend done; UI wiring left: see `docs/HANDOFF.md` §6) (update this line when a stage is ticked).
+Current stage pointer: **Stage 7** (update this line when a stage is ticked).
 
 ---
 
@@ -396,7 +396,7 @@ As built:
 
 ---
 
-## Stage 6: AI diagrams (derived from manual figures)  [ ] (backend done, UI wiring left)
+## Stage 6: AI diagrams (derived from manual figures)  [x]
 
 **Goal:** when a step has no figure on its own page, show an "AI diagram" built from the closest real
 figure, never invented art.
@@ -412,7 +412,13 @@ figure, never invented art.
    the AI." (prototype `imgSketchSVG`).
 
 **Done when**
-- [ ] The caliper-off step in the brake job shows the N46-10100 crop with the six-item legend.
+- [x] The caliper-off step in the brake job shows the N46-10100 crop with the six-item legend.
+
+As built: the real-mode `fromData()` runs `/api/figure-for` in parallel for every step whose own page has no
+figure (or that has no page at all) and whose `part`/title is non-empty, and turns a hit into a SKETCH entry
+(crop with 5 % margin, the matched item first in the legend, `mk: null`). `imgSketchSVG` is null-safe on `mk`
+(no ellipse/tag). The step-card "AI diagram" badge now shows when `it.sk` is set (the Source button still opens
+the step's own instruction page via `it.pg`).
 
 ---
 
