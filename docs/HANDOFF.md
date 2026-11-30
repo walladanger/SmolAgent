@@ -163,8 +163,8 @@ That is expected test behaviour, not a bug.
 | 3 Structured answers | done | c3ffbcc | `STRUCTURED_PROMPT`, `parse_answer`, `Core.ask(structured=True)`, `Event.data` |
 | 4 Chat screen | done | 826cfdd | `/api/ask`, SSE `/api/events`, `/api/chat`, chat storage, real-mode chat UI |
 | 5 Viewer | done | 048bb6e | text-line framing, real page nav, `/api/window` |
-| **6 AI diagrams** | **half done** | see §6 | backend `find_figure` + `/api/figure-for` done and tested; **UI wiring not done** |
-| 7–15 | not started | | see roadmap |
+| 6 AI diagrams | done | 404d7f6 + Stage 6 UI commit | backend `find_figure` + `/api/figure-for`; UI `aiFigure()` in app.js; browser-checked |
+| **7–15** | **not started** | | next: Stage 7 (markup placement), after the owner's review of Stage 6 |
 
 Owner checks still open (need his PC/GPU): Stage 3 "Qwen 27B returns 6–10 steps with pages and a kit
 with VAG 1331 and T10145"; Stage 5 "60 fps"; Windows CI after Stage 1 is green but re-run it after
@@ -172,7 +172,9 @@ your changes.
 
 ---
 
-## 6. Exactly where to pick up: finish Stage 6
+## 6. Stage 6 (done): what was built
+
+Next pickup point: **Stage 7** (see §7 and the roadmap). The notes below record how Stage 6 was done.
 
 ### Done (backend)
 

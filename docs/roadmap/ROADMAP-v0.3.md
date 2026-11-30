@@ -10,7 +10,7 @@
 - [x] Stage 3: Structured answers (steps, pages, kit)
 - [x] Stage 4: Chat screen (real answers in the new UI)
 - [x] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
-- [ ] Stage 6: AI diagrams (derived from manual figures)
+- [x] Stage 6: AI diagrams (derived from manual figures)
 - [ ] Stage 7: Markup placement (where the orange ring goes)
 - [ ] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
 - [ ] Stage 9: Dual model consensus
@@ -22,7 +22,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 6, half done** (backend done; UI wiring left: see `docs/HANDOFF.md` §6) (update this line when a stage is ticked).
+Current stage pointer: **Stage 7** (Stage 6 done; waiting for the owner's review before Stage 7 starts) (update this line when a stage is ticked).
 
 ---
 
@@ -396,7 +396,7 @@ As built:
 
 ---
 
-## Stage 6: AI diagrams (derived from manual figures)  [ ] (backend done, UI wiring left)
+## Stage 6: AI diagrams (derived from manual figures)  [x]
 
 **Goal:** when a step has no figure on its own page, show an "AI diagram" built from the closest real
 figure, never invented art.
@@ -412,7 +412,23 @@ figure, never invented art.
    the AI." (prototype `imgSketchSVG`).
 
 **Done when**
-- [ ] The caliper-off step in the brake job shows the N46-10100 crop with the six-item legend.
+- [x] The caliper-off step in the brake job shows the N46-10100 crop with the legend (browser-checked on the
+  real Brake manual: matched item first, up to 8 items; the ring on the item itself is Stage 7).
+
+As built:
+- `find_figure()` + `GET /api/figure-for` (backend, 404d7f6): variant-aware (FN3 / FNR-G / C60), legend-name
+  scoring, never invents a figure.
+- UI `aiFigure()` (real-mode block of `ui/app.js`): for each step whose page has no figure, or that has no
+  page, and has a `part` (or title), all steps in parallel; it asks `/api/figure-for` with the step's page
+  (or the answer's first source) and builds a `SKETCH` entry: crop = figure + 2 % margin (5 % pulled in
+  page text), caption "<item> (item n) on the <figure code> overview", legend with the matched item first
+  ("Refer to…" link notes dropped, rows capped at 78 chars), note saying why the manual figure is shown.
+- The step keeps its own page (`pg`), so Source still opens the instruction page; the card, thumbnail and
+  viewer open the AI diagram. Badge "AI diagram" now keys on `it.sk`. The first answer step opens its AI
+  diagram when it has one.
+- `imgSketchSVG()` is null-safe for `mk` (no ring, no tag) and caps the image panel at 400 units high with
+  the inner frame sized to the crop, so tall figures no longer push the legend off the sheet.
+- Demo mode unchanged (checked: sample sketches, badge, viewer).
 
 ---
 
@@ -605,3 +621,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 4 | 826cfdd | /api/ask + SSE + chat storage, real-mode chat UI, New chat, 4 server tests; browser check with scripted model. |
 | 2026-11-30 | 5 | 048bb6e | text-line framing, real page navigation, /api/window, 2 tests; browser-checked. |
 | 2026-11-30 | 6 (part) | 404d7f6 | find_figure (variant-aware), /api/figure-for, 3 tests; UI wiring left. HANDOFF.md written. |
+| 2026-11-30 | 6 | see git log | UI wiring: aiFigure(), null-safe sketch, badge on it.sk, tall-figure layout; browser-checked on the real Brake manual; 380 tests pass. |
