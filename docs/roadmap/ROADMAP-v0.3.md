@@ -137,14 +137,16 @@ Settled with the owner (do not reopen):
     means SmolAgent never goes online.
 15. GPU readout per ticked GPU: VRAM bar, GB used and %, busy column; hover for full details; click
     opens GPU settings. Real numbers from nvidia-smi.
+17. Web search (Stage 11): DuckDuckGo by default (no key); if a Brave Search API key is saved in
+    Settings → Web extras, Brave is used instead. Pluggable `WebSearch` interface; the local model writes
+    the tips/experiences with source links; cached per job. (Owner, 2026-11-30.)
+18. Pace: stop after each stage for the owner's review before starting the next. (Owner, 2026-11-30.)
 16. Never involve the RTX 4070 by default on the target PC (it drives the monitors), but detection is
     generic, not hard-coded.
 
 Open (defaults chosen so work can proceed; confirm with the owner when you reach the stage):
 
-- D1 (Stage 11) Web search provider. Default: **DuckDuckGo HTML endpoint** (no key) with a pluggable
-  `WebSearch` interface; optional Brave Search API key in Settings → Web extras. Results are fetched,
-  then the local Thorough model writes the tips/experiences with source links, cached per job.
+
 - D2 (Stage 7) Markup placement. Default: figure-level highlight (ring around the whole figure plus the
   note) when no vision model is loaded; with a vision model (Inkling-2-mini, or any model whose Ollama
   `capabilities` include `vision`) ask it for the part's box inside the figure.
