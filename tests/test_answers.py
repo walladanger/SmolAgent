@@ -93,6 +93,21 @@ def test_merge_answers_aligns_and_flags():
     assert any("35 Nm" in line for line in m["agree"])  # the value difference is recorded
 
 
+def test_merge_answers_extra_not_at_index_zero():
+    """The partner's matching step isn't always first: the extra-step detection must track b's own indices."""
+    a = {"kind": "howto", "title": "Brakes", "intro": "hi",
+         "steps": [{"title": "Undo pins", "text": "A", "page": {"file": "sample.pdf", "page": 1}}],
+         "sources": [{"file": "sample.pdf", "page": 1}]}
+    b = {"kind": "howto", "title": "Brakes", "intro": "hi",
+         "steps": [{"title": "Bleed", "text": "C", "page": {"file": "sample.pdf", "page": 3}},
+                   {"title": "undo pins", "text": "A", "page": {"file": "sample.pdf", "page": 1}}],
+         "sources": [{"file": "sample.pdf", "page": 3}]}
+    m = app.merge_answers(a, b, "Thorough · qwen", "Check · inkling")
+    # "Bleed" (b index 0) is the extra; "undo pins" (b index 1) matched the lead's step
+    assert [s["title"] for s in m["steps"]] == ["Undo pins", "Bleed"]
+    assert m["steps"][1]["from_b"] is True
+
+
 def test_ask_consensus_end_to_end(tmp_home, lib_with_sample):
     a = json.dumps({"kind": "howto", "title": "Brakes", "intro": "Steps.",
                     "steps": [{"title": "Undo pins", "text": "A", "page": {"file": "sample.pdf", "page": 1}}]})

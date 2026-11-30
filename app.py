@@ -1039,26 +1039,29 @@ def merge_answers(a: dict, b: dict, a_header: str, b_header: str) -> dict:
     `agree` list summarises what the two models read and where they differed."""
     steps_a = [s for s in a.get("steps") or []]
     steps_b = [s for s in b.get("steps") or []]
-    used: set[int] = set()
-    for sb in steps_b:
+    used_a: set[int] = set()
+    matched_b: set[int] = set()
+    for bi, sb in enumerate(steps_b):
         kb = _step_key(sb)
-        for i, sa in enumerate(steps_a):
-            if i in used:
+        for ai, sa in enumerate(steps_a):
+            if ai in used_a:
                 continue
             ka = _step_key(sa)
             if ka[2] and ka[2] == kb[2]:
-                used.add(i)
+                used_a.add(ai)
+                matched_b.add(bi)
                 break
-    extras = [s for i, s in enumerate(steps_b) if i not in used]
+    extras = [s for bi, s in enumerate(steps_b) if bi not in matched_b]
     for s in extras:
         s = dict(s)
         s["from_b"] = True
         steps_a.append(s)
     pages_a = sorted({f"{p.get('file')} p.{p.get('page')}" for p in a.get("sources") or [] if isinstance(p, dict)})
     pages_b = sorted({f"{p.get('file')} p.{p.get('page')}" for p in b.get("sources") or [] if isinstance(p, dict)})
+    lead = len(a.get("steps") or [])
     agree = [
         f"Both searched and answered on their own. {a_header} read {len(pages_a)} page(s); {b_header} read {len(pages_b)}.",
-        f"Agreed on {len(steps_a) - len(extras)} of {len(steps_a)} steps, and the pages back them.",
+        f"Agreed on {lead - len(extras)} of {lead} steps, and the pages back them.",
     ]
     if extras:
         agree.append(f"{len(extras)} step(s) only {b_header} listed; they are shown with their evidence for you to judge.")
@@ -2507,12 +2510,15 @@ class Core:
             parts = [x.strip() for x in line.split(",")]
             if len(parts) < 5 or not parts[0]:
                 continue
-            rows[parts[0]] = {"uuid": parts[0]}
             try:
-                rows[parts[0]].update(used_mb=int(float(parts[1])), total_mb=int(float(parts[2])),
-                                      util=int(float(parts[3])), temp=int(float(parts[4])))
+                used, total, util = int(float(parts[1])), int(float(parts[2])), int(float(parts[3]))
             except ValueError:
-                rows.pop(parts[0], None)
+                continue  # a line we can't parse shouldn't hide the other GPUs
+            try:
+                temp = int(float(parts[4]))
+            except ValueError:
+                temp = 0  # nvidia-smi reports "[N/A]" when a sensor is missing; don't drop the card for it
+            rows[parts[0]] = {"uuid": parts[0], "used_mb": used, "total_mb": total, "util": util, "temp": temp}
         out = [rows[u] for u in uuids if u in rows]
         self._gpu_telemetry_cache, self._gpu_telemetry_at = out, now
         return out
@@ -3343,7 +3349,10 @@ class WebSearch:
         return results[:n]
 
     def fetch(self, url: str) -> str:
-        """Page text, capped at 300 KB and 10 s. Returns '' on any error or when the content type isn't text."""
+        """Page text, capped at 300 KB and 10 s. Returns '' on any error, a non-http(s) scheme, or when the
+        content type isn't text. The scheme guard blocks file:// and other SSRF-friendly schemes."""
+        if not url.lower().startswith(("http://", "https://")):
+            return ""
         try:
             r = self._run(url, timeout=10, headers={"User-Agent": WEB_UA})
             ctype = (r.headers.get("Content-Type") or "").lower()
@@ -3490,7 +3499,12 @@ class Chats:
         """Store one attachment under data_dir()/uploads/<chat>/ and return its metadata (roadmap Stage 10)."""
         folder = data_dir() / "uploads" / run.id
         folder.mkdir(parents=True, exist_ok=True)
-        ext = Path(name).suffix.lower() if kind == "pdf" else ".png"
+        if kind == "pdf":
+            ext = ".pdf"  # whitelist: kind decides the extension, never the user's filename
+        else:
+            ext = Path(name).suffix.lower()
+            if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                ext = ".png"
         ident = secrets.token_hex(8) + ext
         (folder / ident).write_bytes(data)
         return {"id": ident, "name": name, "kind": kind, "url": f"/api/upload/{run.id}/{ident}"}
@@ -3509,7 +3523,7 @@ class Chats:
                 kind = r.get("kind") if isinstance(r, dict) else None
                 label = str((r or {}).get("label") or "").strip()
                 if kind == "step":
-                    labels.append(f"step {label}" if label else "a step in the previous answer")
+                    labels.append(label or "a step in the previous answer")  # label already says "Step N · …"
                 elif kind == "page":
                     labels.append(f"the point {label}" if label else "a point on a manual page")
                 elif kind == "text":
@@ -3720,7 +3734,7 @@ class Server:
                 path-safe segments."""
                 parts = rest.split("/")
                 if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{12}", parts[0]) or \
-                        not re.fullmatch(r"[0-9a-f]{16}\.(png|jpg|jpeg|webp|pdf)", parts[1]):
+                        not re.fullmatch(r"[0-9a-f]{16}\.(png|jpg|jpeg|webp|gif|pdf)", parts[1]):
                     return self._json({"error": "not found"}, 404)
                 path = data_dir() / "uploads" / parts[0] / parts[1]
                 if not path.is_file():

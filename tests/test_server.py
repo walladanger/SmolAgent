@@ -301,6 +301,10 @@ def test_websearch_fetch_caps_and_rejects_binary(tmp_path, monkeypatch):
     assert len(w.fetch("https://example.com")) == 300 * 1024
     w2 = app.WebSearch(lambda url, **kw: _FakeResp("nope", headers={"Content-Type": "image/png"}))
     assert w2.fetch("https://example.com") == ""
+    # non-http(s) schemes are refused (no SSRF to file://, gopher://, etc.)
+    w3 = app.WebSearch(lambda url, **kw: _FakeResp("secret"))
+    assert w3.fetch("file:///etc/passwd") == ""
+    assert w3.fetch("gopher://127.0.0.1") == ""
 
 
 def test_web_endpoint_respects_switches(server):
