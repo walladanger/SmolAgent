@@ -1159,10 +1159,13 @@ def test_background_startup_skips_the_engine_when_no_role_is_local(tmp_home, mon
 def test_selftest_checks_cloud_provider_imports(tmp_home, monkeypatch):
     import os
     monkeypatch.setenv("NO_PROXY", "corp.example")
-    monkeypatch.delenv("no_proxy", raising=False)
+    if os.name != "nt":  # Windows env names are case-insensitive: "no_proxy" would remove "NO_PROXY" too
+        monkeypatch.delenv("no_proxy", raising=False)
     assert main(["--selftest"]) == 0
     assert "selftest step cloud-imports OK" in (tmp_home / "logs" / "selftest.log").read_text()
-    assert os.environ["NO_PROXY"] == "corp.example" and "no_proxy" not in os.environ
+    assert os.environ.get("NO_PROXY") == "corp.example"
+    if os.name != "nt":
+        assert "no_proxy" not in os.environ
 
 
 @pytest.mark.parametrize("exc", [ModuleNotFoundError("No module named 'httpx_aiohttp'"),

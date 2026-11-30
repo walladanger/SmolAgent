@@ -1635,7 +1635,7 @@ class Models:
 
     def load(self, name: str, num_ctx: int) -> float:
         """Load `name` and pin it (keep_alive -1). Returns the load time in seconds."""
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         r = requests.post(f"{self.base}/api/generate",
                           json={"model": name, "keep_alive": -1, "options": {"num_ctx": num_ctx}},
                           timeout=(10, 600))
@@ -1643,7 +1643,7 @@ class Models:
         ns = d.get("load_duration")
         if isinstance(ns, (int, float)) and ns > 0:
             return float(ns) / 1e9
-        return time.monotonic() - t0  # Ollama may omit load_duration for an empty-prompt load
+        return time.perf_counter() - t0  # Ollama may omit load_duration for an empty-prompt load
 
     def unload(self, name: str) -> None:
         r = requests.post(f"{self.base}/api/generate", json={"model": name, "keep_alive": 0},
