@@ -6,7 +6,7 @@
 - [x] Stage 1: Local web server and API skeleton
 - [x] Stage 2: Page service (rendering, figure boxes, legends)
 - [x] Stage 3: Structured answers (steps, pages, kit)
-- [ ] Stage 4: Chat screen (real answers in the new UI)
+- [x] Stage 4: Chat screen (real answers in the new UI)
 - [ ] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
 - [ ] Stage 6: AI diagrams (derived from manual figures)
 - [ ] Stage 7: Markup placement (where the orange ring goes)
@@ -20,7 +20,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 4** (waiting for the owner's review of Stage 3) (update this line when a stage is ticked).
+Current stage pointer: **Stage 5** (waiting for the owner's review of Stage 4) (update this line when a stage is ticked).
 
 ---
 
@@ -324,7 +324,7 @@ As built:
 
 ---
 
-## Stage 4: Chat screen (real answers in the new UI)  [ ]
+## Stage 4: Chat screen (real answers in the new UI)  [x]
 
 **Goal:** ask in the HTML UI, watch the live work log, get step cards exactly like the prototype.
 
@@ -343,9 +343,23 @@ As built:
 6. Mode button (Auto/Quick/Thorough menu) sends `mode`; hidden in consensus.
 
 **Done when**
-- [ ] A real question renders as step cards with real thumbnails; Done ticks and Expand work; reload
-  keeps the chat.
-- [ ] Errors (engine down, no PDFs) show as readable bubbles.
+- [x] A real question renders as step cards with real thumbnails; Done ticks and Expand work; reload
+  keeps the chat. (Verified in a browser with a scripted model and real Brake_System pages.)
+- [x] Errors (engine down, no PDFs) show as readable bubbles ("Couldn't answer" + the Core message).
+
+As built:
+- Server: `Chats`/`ChatRun` (in memory + `data_dir()/chats/<id>.json`), `POST /api/ask {question, mode,
+  chat}` → `{chat}` (400 empty, 409 busy), `GET /api/events?chat=&since=&t=` SSE (`step`, `answer`
+  {header, data, secs, searched}, `error`, `done`; keep-alive every 15 s), `GET /api/chat[?id=]` (latest
+  when no id), `POST /api/chat/new`.
+- UI (`ui/app.js`, "real mode" block): `realAsk()` streams the work log, converts the answer dict into the
+  prototype's answer shape (`fromData()`), registers each cited page as a viewer page (`pageKey()` →
+  `/api/page/.../meta` + image URL), and opens the viewer on the first step's figure. Events are handled
+  strictly in order (promise chain), which fixed answers vanishing when `done` overtook `answer`.
+- Markup is a ring around the step's figure with the step's part/title/text as the note (placeholder until
+  Stages 6 and 7). Steps whose page the AI never opened get a chip "Page not opened by the AI: check it".
+- "New chat" button in the header. Done ticks persist per chat in localStorage; the last chat reopens.
+- Not yet: Expand detail only shows when the model supplies `detail` lines; web extras are Stage 11.
 
 ---
 
@@ -575,3 +589,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 1 | 1248821 | Server class, /api/state, /api/settings, token auth, `--ui html|gradio`, selftest server-roundtrip, ui/ split from prototype, 16 new tests. |
 | 2026-11-30 | 2 | 25e4f38 | render_page_jpeg, figure_boxes (+OCR codes), parse_legend, page_meta, /api/page endpoints, 12 tests. |
 | 2026-11-30 | 3 | c3ffbcc | STRUCTURED_PROMPT, parse_answer, Core.ask(structured=True), Event.data, 5 tests. Real-model check pending on target PC. |
+| 2026-11-30 | 4 | 826cfdd | /api/ask + SSE + chat storage, real-mode chat UI, New chat, 4 server tests; browser check with scripted model. |
