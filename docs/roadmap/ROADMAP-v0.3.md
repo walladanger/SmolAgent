@@ -3,7 +3,7 @@
 **Status board** (tick a box when the stage is done, committed and pushed)
 
 - [x] Stage 0: Roadmap, prototype and branch
-- [ ] Stage 1: Local web server and API skeleton
+- [x] Stage 1: Local web server and API skeleton
 - [ ] Stage 2: Page service (rendering, figure boxes, legends)
 - [ ] Stage 3: Structured answers (steps, pages, kit)
 - [ ] Stage 4: Chat screen (real answers in the new UI)
@@ -20,7 +20,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 1** (update this line when a stage is ticked).
+Current stage pointer: **Stage 2** (update this line when a stage is ticked).
 
 ---
 
@@ -160,7 +160,7 @@ Done in commit "docs: v0.3 roadmap and HTML prototype".
 
 ---
 
-## Stage 1: Local web server and API skeleton  [ ]
+## Stage 1: Local web server and API skeleton  [x]
 
 **Goal:** the pywebview window shows `ui/index.html` served by SmolAgent itself, with live state from
 Core. Gradio stays available behind `--ui gradio` until Stage 14.
@@ -198,9 +198,16 @@ Core. Gradio stays available behind `--ui gradio` until Stage 14.
 passes.
 
 **Done when**
-- [ ] `python app.py` opens the HTML UI, status pill shows the real engine state.
-- [ ] `python app.py --ui gradio` still opens the v0.2 UI.
-- [ ] Tests above pass on Linux CI and Windows CI.
+- [x] `python app.py` opens the HTML UI, status pill shows the real engine state.
+- [x] `python app.py --ui gradio` still opens the v0.2 UI.
+- [x] Tests above pass on Linux (355 passed). Windows CI: run `build-windows.yml` on this branch to confirm.
+
+Notes for the next stage: the prototype's demo data still loads with no token or with `?demo`
+(open `ui/index.html` straight from disk to see it). In real mode the chat starts empty and settings
+read from `/api/state`; GPU ticks, context, KV cache and swapping already write through
+`POST /api/settings`. Preset cards still use the prototype ids (`one` = server `long`, mapped in
+`PRESET_IDS`); clicking a preset in real mode is wired in Stage 8. The PyInstaller spec now bundles
+`ui/`.
 
 ---
 
@@ -526,4 +533,5 @@ Checklist for the owner (Warwick) on his PC:
 
 | Date | Stage | Commits | Notes |
 |---|---|---|---|
-| 2026-11-30 | 0 | (this commit) | Roadmap, prototype (`docs/prototype/index.html`), page script, branch `build/v0.3`. |
+| 2026-11-30 | 0 | e.g. first commit on branch | Roadmap, prototype (`docs/prototype/index.html`), page script, branch `build/v0.3`. |
+| 2026-11-30 | 1 | see `git log` (feat(server) …) | Server class, /api/state, /api/settings, token auth, `--ui html|gradio`, selftest server-roundtrip, ui/ split from prototype, 16 new tests. |

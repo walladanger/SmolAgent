@@ -2467,6 +2467,194 @@ class Core:
         return out
 
 
+# ===== SERVER =====
+# The HTML UI (ui/index.html, app.css, app.js) talks to Core through this small local HTTP API.
+# Bound to 127.0.0.1 only; every /api/ call must carry the per-run token (header or ?t=).
+
+import mimetypes  # noqa: E402
+import secrets  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+from urllib.parse import parse_qs, urlparse  # noqa: E402
+
+UI_FILES = {"index.html", "app.css", "app.js", "icons.svg"}
+TOKEN_HEADER = "X-SmolAgent-Token"
+
+# v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
+HTML_PRESETS = [
+    {"id": "both", "name": "Large + small model, two GPUs", "consensus": False, "need_gb": 27,
+     "desc": "Each card runs its own model, nothing is split, so both run at full speed.",
+     "thorough": _Q4, "quick": "qwen3:8b-q8_0", "ctx": 32768, "kv": "f16", "swap": False,
+     "gpus": "27B Q4 (18 GB) on card 1, 8B Q8 (9 GB) on card 2"},
+    {"id": "swap", "name": "Swap models, two GPUs", "consensus": False, "need_gb": 34,
+     "desc": "Only one model is in memory at a time. A diagnosis question loads the big 27B Q8. A quick "
+             "lookup unloads it and loads the 27B Q4 instead. Each switch takes a few seconds, longer on "
+             "a SATA drive.",
+     "thorough": _Q8, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": True,
+     "gpus": "Split over both cards, one model at a time"},
+    {"id": "long", "name": "Long context, two GPUs", "consensus": False, "need_gb": 46,
+     "desc": "Same 27B Q8 model, no small model. The freed memory lets it read about 4× more manual pages "
+             "at once.",
+     "thorough": _Q8, "quick": _Q8, "ctx": 131072, "kv": "q8_0", "swap": False,
+     "gpus": "27B Q8 (30 GB) + 128k context, over both cards"},
+    {"id": "card", "name": "One model, one GPU", "consensus": False, "need_gb": 22,
+     "desc": "Smaller 27B for a single 3090 or 4090.",
+     "thorough": _Q4, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": False, "gpus": "One card"},
+    {"id": "xchk", "name": "Dual model consensus, two GPUs", "consensus": True, "need_gb": 40,
+     "desc": "Two different models, one per card. Both research and answer, then debate any difference "
+             "until they agree.",
+     "thorough": _Q4, "quick": _Q4, "partner": "inkling-2-mini", "ctx": 32768, "kv": "f16", "swap": False,
+     "gpus": "Qwen 27B Q4 (18 GB) on card 1, Inkling (16 GB) on card 2"},
+]
+
+def _settable() -> dict[str, type]:
+    out: dict[str, type] = {}
+    for f in fields(Settings):
+        if f.name in ("config_version", "gpus_known", "roles_set"):
+            continue
+        default = getattr(Settings(), f.name)
+        out[f.name] = type(default) if default is not None else list
+    return out
+
+
+def state_dict(core: "Core", with_status: bool = True) -> dict:
+    """Everything the HTML UI needs to draw itself. Never contains API keys (keys live in keyring)."""
+    s = core.get_settings()
+    gpus = core.gpus()
+    ticked = set(s.gpus) if s.gpus is not None else {g.uuid for g in gpus}
+    vram = 0.0 if s.cpu_only else sum(g.vram_mb for g in gpus if g.uuid in ticked) / 1024
+    out = {
+        "settings": asdict(s),
+        "presets": [{**p, "fits": vram >= p["need_gb"]} for p in HTML_PRESETS],
+        "gpus": [{"uuid": g.uuid, "name": g.name, "vram_gb": round(g.vram_mb / 1024, 1),
+                  "pcie": f"{g.pcie_gen}.0 x{g.pcie_width}" if g.pcie_gen else "",
+                  "display": g.display, "on": (g.uuid in ticked) and not s.cpu_only} for g in gpus],
+        "vram_gb": round(vram, 1),
+        "notices": core.notices,
+        "library": core.library_stats(),
+        "keys": {p: bool(cloud_key(p)) for p in CLOUD_IDS},
+    }
+    if with_status:
+        st = core.status()
+        out["status"] = {"ok": st.ok, "text": st.text}
+    return out
+
+
+def apply_settings_patch(s: Settings, patch: dict) -> Settings:
+    """Validated partial update. Raises ValueError for unknown keys or wrong types."""
+    allowed = _settable()
+    changes = {}
+    for k, v in patch.items():
+        if k not in allowed:
+            raise ValueError(f"unknown setting: {k}")
+        want = allowed[k]
+        if want is bool and not isinstance(v, bool):
+            raise ValueError(f"{k} must be true or false")
+        if want is int and (isinstance(v, bool) or not isinstance(v, int)):
+            raise ValueError(f"{k} must be a whole number")
+        if want is str and not isinstance(v, str):
+            raise ValueError(f"{k} must be text")
+        if want is list and v is not None and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+            raise ValueError(f"{k} must be a list of names")
+        changes[k] = v
+    return replace(s, **changes)
+
+
+class Server:
+    """Serves ui/ and the JSON API on 127.0.0.1. start() returns the URL to open (it carries the token)."""
+
+    def __init__(self, core: "Core", ui_dir: Path, port: int = 0):
+        self.core, self.ui_dir, self.port = core, Path(ui_dir), port
+        self.token = secrets.token_urlsafe(32)
+        self.httpd: ThreadingHTTPServer | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> str:
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # quiet: the UI shows errors itself
+                pass
+
+            def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _json(self, obj, code: int = 200) -> None:
+                self._send(code, json.dumps(obj).encode(), "application/json; charset=utf-8")
+
+            def _authorised(self, query: dict) -> bool:
+                got = self.headers.get(TOKEN_HEADER) or (query.get("t") or [""])[0]
+                return secrets.compare_digest(got, server.token)
+
+            def do_GET(self):  # noqa: N802
+                url = urlparse(self.path)
+                q = parse_qs(url.query)
+                if url.path.startswith("/api/"):
+                    if not self._authorised(q):
+                        return self._json({"error": "forbidden"}, 403)
+                    if url.path == "/api/state":
+                        return self._json(state_dict(server.core))
+                    return self._json({"error": "not found"}, 404)
+                name = "index.html" if url.path in ("/", "/index.html") else url.path.lstrip("/")
+                if name.startswith("ui/"):
+                    name = name[3:]
+                if name not in UI_FILES:
+                    return self._send(404, b"not found", "text/plain")
+                path = server.ui_dir / name
+                if not path.is_file():
+                    return self._send(404, b"not found", "text/plain")
+                ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype.endswith("javascript"):
+                    ctype += "; charset=utf-8"
+                self._send(200, path.read_bytes(), ctype)
+
+            def do_POST(self):  # noqa: N802
+                url = urlparse(self.path)
+                if not url.path.startswith("/api/") or not self._authorised(parse_qs(url.query)):
+                    return self._json({"error": "forbidden"}, 403)
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                except (ValueError, json.JSONDecodeError):
+                    return self._json({"error": "bad json"}, 400)
+                if url.path == "/api/settings":
+                    if not isinstance(body, dict):
+                        return self._json({"error": "expected an object"}, 400)
+                    try:
+                        new = apply_settings_patch(server.core.get_settings(), body)
+                    except (ValueError, TypeError) as e:
+                        return self._json({"error": str(e)}, 400)
+                    server.core.set_settings(new)
+                    return self._json(state_dict(server.core, with_status=False))
+                return self._json({"error": "not found"}, 404)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, name="smolagent-http", daemon=True)
+        self.thread.start()
+        return f"http://127.0.0.1:{self.port}/?t={self.token}"
+
+    def stop(self) -> None:
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+
+
+def ui_dir() -> Path:
+    """ui/ next to app.py, or inside the PyInstaller bundle."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "ui"
+
+
 # ===== UI =====
 import queue  # noqa: E402
 
@@ -3759,6 +3947,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="install the engine, pull a tiny model, ask a question (needs network)")
     p.add_argument("--model", default=ENGINE_SELFTEST_MODEL, help="model for --engine-selftest")
     p.add_argument("--no-window", action="store_true", help="open in the default browser instead of a window")
+    p.add_argument("--ui", choices=("html", "gradio"), default="html",
+                   help="html: the new interface (default); gradio: the v0.2 interface (removed in Stage 14)")
     return p.parse_args(argv)
 
 
@@ -3935,6 +4125,27 @@ def _selftest_body() -> None:
     _log_result(log, "selftest step agent-roundtrip OK")
     _cloud_imports_check()
     _log_result(log, "selftest step cloud-imports OK")
+    _server_roundtrip()
+    _log_result(log, "selftest step server-roundtrip OK")
+
+
+def _server_roundtrip() -> None:
+    """The HTML UI server starts, serves index.html, refuses the API without the token, answers with it."""
+    with _temp_home():
+        core = Core()
+        server = Server(core, ui_dir())
+        try:
+            url = server.start()
+            base = url.split("/?")[0]
+            r = requests.get(base + "/", timeout=5)
+            assert r.status_code == 200 and "<html" in r.text.lower(), f"index.html: HTTP {r.status_code}"
+            r = requests.get(base + "/api/state", timeout=5)
+            assert r.status_code == 403, f"/api/state without token should be 403, got {r.status_code}"
+            r = requests.get(base + "/api/state", headers={TOKEN_HEADER: server.token}, timeout=10)
+            assert r.status_code == 200 and "settings" in r.json(), f"/api/state: HTTP {r.status_code}"
+        finally:
+            server.stop()
+            core.library.close()
 
 
 def check_engine_selftest(events: list[Event], page_counts: dict[str, int]) -> tuple[list[str], list[str]]:
@@ -4093,6 +4304,23 @@ def _background_startup(core: Core, job: IndexJob) -> None:
         job.start(s.pdf_folder, first_run=not core.library.page_counts())
 
 
+def _show(url: str, no_window: bool, width: int = 1200, height: int = 850) -> None:
+    """Open the UI: a pywebview window, or the default browser with --no-window (blocks until closed)."""
+    if no_window:
+        print(f"SmolAgent is running at {url} (Ctrl+C to quit)", flush=True)
+        webbrowser.open(url)
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        return
+    import webview  # imported here only: tests and selftests never need a GUI toolkit
+
+    webview.create_window("SmolAgent", url, width=width, height=height, min_size=(1000, 640))
+    webview.start()
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_std_streams()
     args = parse_args(argv)
@@ -4105,6 +4333,16 @@ def main(argv: list[str] | None = None) -> int:
 
     core = Core()
     job = IndexJob(core)
+    if args.ui == "html":
+        server = Server(core, ui_dir())
+        url = server.start()
+        _background_startup(core, job)
+        try:
+            _show(url, args.no_window, 1400, 900)
+        finally:
+            core.shutdown()
+            server.stop()
+        return 0
     demo = build_ui(core, job)
     port = _free_port()
     _, url, _ = demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,

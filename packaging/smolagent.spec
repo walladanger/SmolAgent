@@ -15,6 +15,7 @@ for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "rapidocr_onnxrunt
 datas += [
     (str(ROOT / "packaging" / "models"), "models"),
     (str(ROOT / "THIRD_PARTY_NOTICES.txt"), "."),
+    (str(ROOT / "ui"), "ui"),  # the HTML interface (v0.3): ui_dir() finds it under sys._MEIPASS
 ]
 
 hiddenimports = []
