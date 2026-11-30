@@ -2887,6 +2887,97 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
     return replace(s, **changes)
 
 
+class ChatRun:
+    """One chat on the server: its agent session, the stored messages and the events of the current turn."""
+
+    def __init__(self, chat_id: str):
+        self.id = chat_id
+        self.session = ChatSession()
+        self.messages: list[dict] = []
+        self.events: list[dict] = []  # events of the current turn, numbered from 0
+        self.busy = False
+        self.cond = threading.Condition()
+
+    def push(self, ev: dict) -> None:
+        with self.cond:
+            ev["i"] = len(self.events)
+            self.events.append(ev)
+            self.cond.notify_all()
+
+
+class Chats:
+    """Chats kept in memory and saved to data_dir()/chats/<id>.json after every answer."""
+
+    def __init__(self, core: "Core"):
+        self.core = core
+        self.dir = data_dir() / "chats"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.runs: dict[str, ChatRun] = {}
+        self.lock = threading.Lock()
+
+    def get(self, chat_id: str | None) -> ChatRun:
+        with self.lock:
+            if chat_id and chat_id in self.runs:
+                return self.runs[chat_id]
+            if chat_id and re.fullmatch(r"[0-9a-f]{12}", chat_id) and (self.dir / f"{chat_id}.json").exists():
+                run = ChatRun(chat_id)
+                try:
+                    run.messages = json.loads((self.dir / f"{chat_id}.json").read_text("utf-8")).get("messages", [])
+                except (OSError, json.JSONDecodeError):
+                    run.messages = []
+            else:
+                run = ChatRun(secrets.token_hex(6))
+            self.runs[run.id] = run
+            return run
+
+    def latest(self) -> str | None:
+        files = sorted(self.dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return files[0].stem if files else None
+
+    def save(self, run: ChatRun) -> None:
+        tmp = self.dir / f"{run.id}.json.tmp"
+        tmp.write_text(json.dumps({"id": run.id, "messages": run.messages}), "utf-8")
+        os.replace(tmp, self.dir / f"{run.id}.json")
+
+    def ask(self, run: ChatRun, question: str, mode: str) -> None:
+        """Start a turn on a worker thread. Caller has checked run.busy."""
+        with run.cond:
+            run.busy = True
+            run.events = []
+        run.messages.append({"who": "me", "text": question})
+        started = time.monotonic()
+
+        def work() -> None:
+            searched: list[str] = []
+            try:
+                for ev in self.core.ask(question, run.session, mode, structured=True):
+                    if ev.kind == "step":
+                        if ev.text.startswith("searched "):
+                            searched.append(ev.text[len("searched "):].strip('"'))
+                        run.push({"kind": "step", "text": ev.text})
+                    elif ev.kind == "answer":
+                        msg = {"who": "bot", "header": ev.header, "data": ev.data,
+                               "secs": round(time.monotonic() - started), "searched": searched}
+                        run.messages.append(msg)
+                        run.push({"kind": "answer", **msg})
+                    else:
+                        run.messages.append({"who": "error", "text": ev.text})
+                        run.push({"kind": "error", "text": ev.text})
+            except Exception as e:  # never leave the UI waiting
+                run.messages.append({"who": "error", "text": f"Something went wrong: {_one_line(e)}"})
+                run.push({"kind": "error", "text": f"Something went wrong: {_one_line(e)}"})
+            finally:
+                try:
+                    self.save(run)
+                except OSError:
+                    pass
+                with run.cond:
+                    run.busy = False
+                run.push({"kind": "done"})
+
+        threading.Thread(target=work, name=f"chat-{run.id}", daemon=True).start()
+
+
 class Server:
     """Serves ui/ and the JSON API on 127.0.0.1. start() returns the URL to open (it carries the token)."""
 
@@ -2895,6 +2986,7 @@ class Server:
         self.token = secrets.token_urlsafe(32)
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
+        self.chats = Chats(core)
 
     def start(self) -> str:
         server = self
@@ -2931,6 +3023,14 @@ class Server:
                         return self._json(state_dict(server.core))
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
+                    if url.path == "/api/events":
+                        return self._events(q)
+                    if url.path == "/api/chat":
+                        cid = (q.get("id") or [""])[0] or server.chats.latest()
+                        if not cid:
+                            return self._json({"id": None, "messages": [], "busy": False})
+                        run = server.chats.get(cid)
+                        return self._json({"id": run.id, "messages": run.messages, "busy": run.busy})
                     return self._json({"error": "not found"}, 404)
                 name = "index.html" if url.path in ("/", "/index.html") else url.path.lstrip("/")
                 if name.startswith("ui/"):
@@ -2974,6 +3074,35 @@ class Server:
                     return None
                 return self._send(200, path.read_bytes(), "image/jpeg", {"ETag": etag})
 
+            def _events(self, q: dict) -> None:
+                """Server-Sent Events for the current turn of a chat, from event `since` on; ends after done."""
+                run = server.chats.runs.get((q.get("chat") or [""])[0])
+                if run is None:
+                    return self._json({"error": "no such chat"}, 404)
+                since = int((q.get("since") or ["0"])[0]) if (q.get("since") or ["0"])[0].isdigit() else 0
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    while True:
+                        with run.cond:
+                            if since >= len(run.events):
+                                run.cond.wait(timeout=15)
+                            batch = run.events[since:]
+                        if not batch:
+                            self.wfile.write(b": keep-alive\n\n")
+                            self.wfile.flush()
+                            continue
+                        for ev in batch:
+                            self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+                            since = ev["i"] + 1
+                        self.wfile.flush()
+                        if batch[-1]["kind"] == "done":
+                            return None
+                except (BrokenPipeError, ConnectionResetError):
+                    return None
+
             def do_POST(self):  # noqa: N802
                 url = urlparse(self.path)
                 if not url.path.startswith("/api/") or not self._authorised(parse_qs(url.query)):
@@ -2983,6 +3112,21 @@ class Server:
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
                 except (ValueError, json.JSONDecodeError):
                     return self._json({"error": "bad json"}, 400)
+                if url.path == "/api/ask":
+                    question = str(body.get("question") or "").strip() if isinstance(body, dict) else ""
+                    mode = body.get("mode") if isinstance(body, dict) else None
+                    if not question:
+                        return self._json({"error": "empty question"}, 400)
+                    if mode not in ("auto", "quick", "thorough"):
+                        mode = "auto"
+                    run = server.chats.get(body.get("chat"))
+                    with run.cond:
+                        if run.busy:
+                            return self._json({"error": "still answering the last question"}, 409)
+                    server.chats.ask(run, question[:4000], mode)
+                    return self._json({"chat": run.id})
+                if url.path == "/api/chat/new":
+                    return self._json({"chat": server.chats.get(None).id})
                 if url.path == "/api/settings":
                     if not isinstance(body, dict):
                         return self._json({"error": "expected an object"}, 400)

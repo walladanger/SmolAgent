@@ -149,12 +149,12 @@ const kitBox=(k,mi)=>`<details class="kit" ${S.kitMin?'':'open'}><summary><b>Too
 const srcBtn=pg=>pg?`<button type="button" class="srcb" data-open="pg:${pg}" data-raw="1" title="Open the manual page without the AI markup">Source · ${PAGES[pg].doc.replace('.pdf','')} p.${PAGES[pg].pg}</button>`:'';
 const metaLine=a=>`<div class="meta"><span class="tag acc">${a.badge||(a.kind==='howto'?'How-to':a.kind==='diag'?'Diagnosis':'Lookup')}</span>${S.check.mode==='consensus'?`<span class="tag">Two-model consensus</span><code>${esc(S.roles.thorough.model)}</code><span>+</span><code>${esc(S.check.model)}</code>`:`<span class="tag">${a.role}</span><code>${a.model}</code><span>thinking ${a.think?'on':'off'}</span>`}<span>· ${a.secs} s</span>${S.check.mode==='review'?`<span class="tag ok">Checked by ${esc(S.check.model)} · 1 correction</span>`:S.check.mode==='consensus'?'<span class="tag ok">Agreed · 1 difference resolved</span>':''}</div>`;
 const srcs=a=>`${a.kind!=='look'&&S.check.mode==='consensus'?`<details class="how" open><summary>How the two models agreed</summary><ul>${a.agree?a.agree.map(x=>`<li>${esc(x)}</li>`).join('')+'</ul></details>':`<li>Both searched on their own: Qwen read 4 pages, Inkling read 5.</li><li>They agreed on steps 1, 3, 4 and 5, and the pages back them.</li><li>Step 2 differed. Inkling said 3.5 Nm (p.173), Qwen said 2.0 Nm (p.174). Round 1: p.173 covers cars built to 01/2011, p.174 from 01/2011. Both agreed 2.0 Nm for this car.</li></ul></details>`}`:''}<details class="how"><summary>How it found this</summary><ul>${a.searched.map(s=>`<li>Searched "${esc(s)}"</li>`).join('')}<li>Read ${a.sources.length} page${a.sources.length>1?'s':''} and marked up the diagrams</li></ul></details>`;
-const renderAns=(a,mi)=>{if(a.kind==='look')return `<article class="ans">${metaLine(a)}<h3>${esc(a.title)}</h3><div class="big">${a.value}</div><p>${esc(a.d)}</p><ol class="steps"><li class="step${S.sel===mi+'-0'?' sel':''}" data-sid="${mi}-0" data-open="pg:${a.pg}" data-mk="${mi}-0"><span class="num">p</span><span class="stxt"><b>${PAGES[a.pg].title}</b><span class="chips">${srcBtn(a.pg)}</span></span>${thumb(a)}</li></ol>${srcs(a)}</article>`;
+const renderAns=(a,mi)=>{if(a.kind==='look')return `<article class="ans">${metaLine(a)}<h3>${esc(a.title)}</h3><div class="big">${a.value}</div><p>${esc(a.d)}</p>${a.pg?`<ol class="steps"><li class="step${S.sel===mi+'-0'?' sel':''}" data-sid="${mi}-0" data-open="pg:${a.pg}" data-mk="${mi}-0"><span class="num">p</span><span class="stxt"><b>${PAGES[a.pg].title}</b><span class="chips">${srcBtn(a.pg)}</span></span>${thumb(a)}</li></ol>`:''}${srcs(a)}</article>`;
 const n=a.items.length,d=a.items.filter((_,i)=>S.done.has(mi+'-'+i)).length;
 return `<article class="ans">${metaLine(a)}<h3>${esc(a.title)}</h3><p>${esc(a.intro)}</p>${a.kit?kitBox(a.kit,mi):''}<div class="meta" style="margin:0"><span>${d} of ${n} ${a.kind==='diag'?'checked':'done'}</span></div><div class="prog"><i style="width:${n?d/n*100:0}%"></i></div>
 <ol class="steps">${a.items.map((it,i)=>{const id=mi+'-'+i,dn=S.done.has(id);return `<li class="step${S.sel===id?' sel':''}${dn?' done':''}${S.big.has(id)?' xp':''}" data-sid="${id}" data-open="${it.sk?'sk:'+it.sk:'pg:'+it.pg}" data-mk="${id}"><span class="num">${dn?'✓':i+1}</span><span class="stxt">${it.lvl?`<span class="lvl" style="color:var(--${it.cls||'mute'})">${it.lvl}</span>`:''}<b>${esc(it.t)}</b>${esc(it.d)}${S.big.has(id)?(it.det?`<dl class="det">${it.det.map(([h,t])=>`<dt>${esc(h)}</dt><dd>${esc(t)}</dd>`).join('')}</dl>`:it.more?`<span class="more">${esc(it.more)}</span>`:'')+(S.webTips&&it.tips?`<span class="tips"><span class="th">From the community · not in the manual</span><span class="ts">Tips from owners and DIY guides on the web. Unofficial: the manual steps and specs above take priority.</span>${it.tips.map(([t,src,u])=>`<span class="tip"><span>${esc(t)}</span><a href="${u}" target="_blank" rel="noopener">${esc(src)} ↗</a></span>`).join('')}</span>`:'')+(S.webExp&&it.exp?`<span class="tips exp"><span class="th">Owner experiences</span><span class="ts">What people report from doing this job, gathered from forums. Some are from VW-group cars with the same caliper. Read as stories, not instructions.</span>${it.exp.map(([t,src,u])=>`<span class="tip"><span>“${esc(t)}”</span><a href="${u}" target="_blank" rel="noopener">${esc(src)} ↗</a></span>`).join('')}</span>`:''):''}${it.checks?`<ul class="checks">${it.checks.map(c=>`<li>${esc(c)}</li>`).join('')}</ul>`:''}<span class="chips">${srcBtn(it.pg||SKETCH[it.sk].src)}<label class="tick"><input type="checkbox" data-done="${id}" ${dn?'checked':''}>${a.kind==='diag'?'Checked':'Done'}</label>${a.kit?needBtn(a.kit,i+1,id):''}<button type="button" class="needb" data-big="${id}" aria-pressed="${S.big.has(id)}" title="${S.big.has(id)?'Back to the short version':'Show the full instructions for this step'}">${ic('max')}<span>${S.big.has(id)?'Collapse':'Expand'}</span></button>${(it.chips||[]).map(c=>`<span class="tag">${esc(c)}</span>`).join('')}${it.pg?'':'<span class="tag warn">AI diagram</span>'}</span></span>${thumb(it)}</li>`}).join('')}</ol>${srcs(a)}</article>`};
 const renderMsgs=()=>{const box=$('#msgs');const end=box.scrollHeight-box.scrollTop-box.clientHeight<80;
-box.innerHTML=S.msgs.map((m,i)=>m.who==='me'?`<div class="me">${m.refs&&m.refs.length?`<div class="mrefs">${m.refs.map((r,i)=>`<span>📍 ${esc(r.label)}</span>`).join('')}</div>`:''}${m.att&&m.att.length?`<div class="matt">${m.att.map(f=>f.url?`<img src="${f.url}" alt="${esc(f.name)}">`:`<span class="fi">📄 ${esc(f.name)}</span>`).join('')}</div>`:''}${esc(m.text)}</div>`:m.who==='work'?`<div class="work"><b>${m.role} · <code>${m.model}</code> · ${m.t} s</b><ul>${m.lines.map(l=>`<li>${esc(l)}</li>`).join('')}</ul></div>`:renderAns(m.a,i)).join('');
+box.innerHTML=S.msgs.map((m,i)=>m.who==='me'?`<div class="me">${m.refs&&m.refs.length?`<div class="mrefs">${m.refs.map((r,i)=>`<span>📍 ${esc(r.label)}</span>`).join('')}</div>`:''}${m.att&&m.att.length?`<div class="matt">${m.att.map(f=>f.url?`<img src="${f.url}" alt="${esc(f.name)}">`:`<span class="fi">📄 ${esc(f.name)}</span>`).join('')}</div>`:''}${esc(m.text)}</div>`:m.who==='work'?`<div class="work"><b>${m.role} · <code>${m.model}</code> · ${m.t} s</b><ul>${m.lines.map(l=>`<li>${esc(l)}</li>`).join('')}</ul></div>`:m.who==='error'?`<div class="work err"><b>Couldn't answer</b><p>${esc(m.text)}</p></div>`:renderAns(m.a,i)).join('');
 if(end)box.scrollTop=box.scrollHeight;
 window.__ctx&&__ctx()};
 const findItem=id=>{const [mi,ii]=id.split('-').map(Number);const a=S.msgs[mi]&&S.msgs[mi].a;if(!a)return null;return a.kind==='look'?a:a.items[ii]};
@@ -184,7 +184,7 @@ const pill=()=>{window.renderGpuSafe&&renderGpuSafe();const cons=S.check.mode===
 const renderPop=()=>{$('#pop').innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center"><b>Status</b><button class="ghost" type="button" id="popX" aria-label="Close">${ic('x')}</button></div><dl><dt>Engine</dt><dd>${S.engine==='builtin'?'Built-in, running on port 11435':'Your Ollama at '+esc(S.url)}</dd><dt>GPUs</dt><dd>${S.cpu?'CPU only':S.gpus.filter(g=>g.on).map(g=>g.name.replace('NVIDIA GeForce ','')).join(', ')}</dd><dt>Thorough</dt><dd><code>${esc(S.roles.thorough.model)}</code>, loaded in ${S.roles.thorough.load} s</dd><dt>Quick</dt><dd><code>${esc(S.roles.quick.model)}</code>, loaded in ${S.roles.quick.load} s</dd></dl>${S.notices.map((n,i)=>`<div class="note"><p>${esc(n)}</p><button type="button" data-dismiss="${i}">Dismiss</button></div>`).join('')||'<p style="color:var(--mute);font-size:14px;margin:6px 0 0">No notices.</p>'}`};
 const route=(q,mode)=>{if(mode==='quick')return 'look';if(mode==='thorough')return /torque|spec|capacity/i.test(q)?'look':/\b[pbcu][0-9a-f]{4}\b|misfir|noise|leak|stall|why|fault|warning light/i.test(q)?'diag':(/brake|pad/i.test(q)?'pads':'howto');
 return /\b[pbcu][0-9a-f]{4}\b|misfir|noise|leak|stall|why|diagnos|fault|warning light/i.test(q)?'diag':/torque|\bspec|capacity|where is|fuse|part number/i.test(q)?'look':/brake|pad/i.test(q)?'pads':'howto'};
-const ask=q=>{if(S.busy||(!q.trim()&&!S.att.length&&!S.refs.length))return;const att=S.att;S.att=[];renderAtt();const refs=S.refs;S.refs=[];renderRefs();const mode=$('input[name=mode]:checked').value,kind=refs.length?'point':att.length?(att.some(f=>f.url)?'photo':'sheet'):route(q,mode),a=kind==='point'?pointAns(refs,q.trim()):JSON.parse(JSON.stringify(ANS[kind]));if(mode==='thorough'&&kind==='look'){a.role='Thorough';a.model=S.roles.thorough.model;a.think=true;a.secs=9}
+const ask=q=>{if(!DEMO)return realAsk(q);if(S.busy||(!q.trim()&&!S.att.length&&!S.refs.length))return;const att=S.att;S.att=[];renderAtt();const refs=S.refs;S.refs=[];renderRefs();const mode=$('input[name=mode]:checked').value,kind=refs.length?'point':att.length?(att.some(f=>f.url)?'photo':'sheet'):route(q,mode),a=kind==='point'?pointAns(refs,q.trim()):JSON.parse(JSON.stringify(ANS[kind]));if(mode==='thorough'&&kind==='look'){a.role='Thorough';a.model=S.roles.thorough.model;a.think=true;a.secs=9}
 S.msgs.push({who:'me',text:q||(refs.length?'Explain this':att.some(f=>f.url)?'What is this?':'Check this against the manual'),att,refs});const w={who:'work',role:a.role,model:a.model,t:0,lines:[`Routed to ${a.role}${mode==='auto'?' (Auto)':''}`]};S.msgs.push(w);S.busy=`${a.role} is answering…`;pill();renderMsgs();$('#msgs').scrollTop=1e9;
 const lines=a.searched.map(s=>`Searched "${s}"`).concat(a.sources.map(p=>`Read ${PAGES[p].doc} p.${PAGES[p].pg}`),[a.kind==='look'?'Writing the answer':'Marking up the diagrams']);let k=0;
 const tick=setInterval(()=>{w.t++;if(k<lines.length)w.lines.push(lines[k++]);renderMsgs();if(k>=lines.length&&w.t>=lines.length){clearInterval(tick);const mi=S.msgs.indexOf(w);S.msgs[mi]={who:'bot',a};S.busy=false;pill();renderMsgs();const first=a.kind==='look'?a:a.items.find(x=>x.pg)||a.items[0];S.sel=mi+'-'+(a.kind==='look'?0:a.items.indexOf(first));renderMsgs();openV(first.sk?'sk:'+first.sk:'pg:'+first.pg,first.mk)}},450)};
@@ -208,7 +208,7 @@ if(t.id==='pillBtn'){const p=$('#pop'),on=!p.classList.contains('on');renderPop(
 if(t.id==='popX'){$('#pop').classList.remove('on');$('#pillBtn').setAttribute('aria-expanded','false');return}
 if(d.dismiss!=null){S.notices.splice(Number(d.dismiss),1);renderPop();return}
 if(d.ask){$('#q').value=d.ask;ask(d.ask);$('#q').value='';return}
-if(d.done){const id=d.done;t.checked?S.done.add(id):S.done.delete(id);renderMsgs();e.stopPropagation();return}
+if(d.done){const id=d.done;t.checked?S.done.add(id):S.done.delete(id);if(!DEMO&&CHAT)try{localStorage.setItem('smolagent.done.'+CHAT,JSON.stringify([...S.done]))}catch(e){}renderMsgs();e.stopPropagation();return}
 if(t.matches('input'))return;
 if(d.open&&d.raw){openV(d.open,null);e.stopPropagation();return}
 if(d.open){const li=t.closest('li.step'),sid=li?li.dataset.sid:null;if(sid){S.sel=sid;const it=findItem(sid);renderMsgs();openV(d.open,it&&it.mk)}else openV(d.open,null);return}
@@ -331,6 +331,48 @@ S.roles.thorough={...S.roles.thorough,prov:s.thorough_provider,model:s.thorough_
 S.roles.quick={...S.roles.quick,prov:s.quick_provider,model:s.quick_model,think:s.quick_think};
 S.notices=st.notices;Object.keys(st.keys||{}).forEach(k=>S.keys[k]=st.keys[k]?'••••••••':'')};
 const patch=async obj=>{try{applyState(await api('/api/settings',{method:'POST',body:JSON.stringify(obj)}));pill();if(S.view==='config')renderCfg()}catch(e){toast(e.message)}};
+
+// ---- real mode: answers from the server (roadmap Stage 4) ----
+let PAGE_SEQ=5000;const PAGE_KEY={};
+const pageKey=async(file,page)=>{const k=file+'|'+page;if(PAGE_KEY[k])return PAGE_KEY[k];const id=++PAGE_SEQ;PAGE_KEY[k]=id;
+  let m={w:910,h:1287,title:'',figures:[],legend:[]};try{m=await api(`/api/page/${encodeURIComponent(file)}/${page}/meta`)}catch(e){}
+  PAGES[id]={doc:file,pg:page,fig:(m.figures||[]).map(f=>f.code).filter(Boolean).join(' / '),title:m.title||`${file.replace(/\.pdf$/i,'')} page ${page}`,
+    img:`/api/page/${encodeURIComponent(file)}/${page}?dpi=200&t=${encodeURIComponent(TOKEN)}`,w:m.w,h:m.h,legend:m.legend||[],
+    figs:(m.figures||[]).map(f=>[f.x,f.y,f.w,f.h,f.code||'Figure'])};
+  return id};
+const markFor=(pid,st,i)=>{const p=PAGES[pid];if(!p||!p.figs||!p.figs.length)return null;const f=p.figs[Math.min(i,p.figs.length-1)],[x,y,w,h]=f;
+  const lab=[st.part?st.part[0].toUpperCase()+st.part.slice(1):st.title,st.text].filter(Boolean).join('\n');
+  return {cx:x+w/2,cy:y+h/2,rx:w*0.42,ry:h*0.42,label:lab,lx:Math.max(20,x-330),ly:y+h/2,fs:12,wrap:40,fig:[Math.max(0,x-480),Math.max(0,y-80),w+500,h+140]}};
+const figIndexFor=(pid,st)=>{const p=PAGES[pid];if(!p||!p.figs)return 0;const want=(st.part||st.title||'').toLowerCase();
+  const li=(p.legend||[]).find(l=>want&&(want.includes(l.name.toLowerCase())||l.name.toLowerCase().includes(want)));return 0+(li?0:0)};
+const fromData=async(m)=>{const d=m.data||{},[role,model]=(m.header||'Thorough · ').split(' · ');
+  const steps=d.steps||[];const ids=await Promise.all(steps.map(s=>s.page?pageKey(s.page.file,s.page.page):null));
+  const srcIds=await Promise.all((d.sources||[]).map(s=>pageKey(s.file,s.page)));
+  const items=steps.map((s,i)=>{const pid=ids[i];const it={t:s.title,d:s.text,pg:pid||undefined,mk:pid?markFor(pid,s,figIndexFor(pid,s)):undefined,
+    chips:[...(s.chips||[]),...(s.unverified?['Page not opened by the AI: check it']:[])],det:s.detail&&s.detail.length?s.detail:undefined};
+    if(s.level){it.lvl=s.level;it.cls=/most/i.test(s.level)?'bad':/next/i.test(s.level)?'warn':'mute'}if(s.checks)it.checks=s.checks;return it});
+  const kit=d.kit&&(d.kit.tools.length||d.kit.fasteners.length)?{tools:d.kit.tools.map(t=>[t.name,t.steps.length?(t.steps.length>1?'Steps ':'Step ')+t.steps.join(', '):'',t.steps]),
+    fix:await Promise.all(d.kit.fasteners.map(async f=>[f.qty,f.type,f.note,f.step||'',f.page?await pageKey(f.page.file,f.page.page):(f.step&&ids[f.step-1])||srcIds[0]||0]))}:undefined;
+  const base={kind:d.kind||'look',role:role||'Thorough',model:model||'',think:/thinking on/.test(m.header||''),secs:m.secs||0,title:d.title||'Answer',intro:d.intro||'',searched:m.searched||[],sources:srcIds};
+  if(base.kind==='look'){const pid=ids[0]||srcIds[0];return {...base,value:d.value||'',d:d.intro||(steps[0]&&steps[0].text)||'',pg:pid,mk:pid&&steps[0]?markFor(pid,steps[0],0):undefined,noPage:!pid}}
+  return {...base,items,kit}};
+let CHAT=null;
+const showChat=async(msgs)=>{S.msgs=[];S.done.clear();try{JSON.parse(localStorage.getItem('smolagent.done.'+CHAT)||'[]').forEach(x=>S.done.add(x))}catch(e){}for(const m of msgs){if(m.who==='me')S.msgs.push({who:'me',text:m.text});else if(m.who==='error')S.msgs.push({who:'error',text:m.text});else if(m.who==='bot')S.msgs.push({who:'bot',a:await fromData(m)})}renderMsgs();$('#msgs').scrollTop=1e9};
+const realAsk=async q=>{q=q.trim();if(S.busy||!q)return;const mode=$('input[name=mode]:checked').value;
+  S.msgs.push({who:'me',text:q});const w={who:'work',role:mode==='quick'?'Quick':mode==='thorough'?'Thorough':'Auto',model:'',t:0,lines:['Sent to SmolAgent']};S.msgs.push(w);S.busy='Answering…';pill();renderMsgs();$('#msgs').scrollTop=1e9;
+  const t0=Date.now(),tk=setInterval(()=>{w.t=Math.round((Date.now()-t0)/1000);renderMsgs()},1000);
+  let r;try{r=await api('/api/ask',{method:'POST',body:JSON.stringify({question:q,mode,chat:CHAT})})}catch(e){clearInterval(tk);S.msgs.splice(S.msgs.indexOf(w),1,{who:'error',text:e.message});S.busy=false;pill();renderMsgs();return}
+  CHAT=r.chat;try{localStorage.setItem('smolagent.chat',CHAT)}catch(e){}
+  const es=new EventSource(`/api/events?chat=${CHAT}&since=0&t=${encodeURIComponent(TOKEN)}`);
+  let chain=Promise.resolve();es.onmessage=ev=>{chain=chain.then(()=>handle(JSON.parse(ev.data))).catch(err=>console.error(err))};
+  const handle=async e=>{
+    if(e.kind==='step'){w.lines.push(e.text[0].toUpperCase()+e.text.slice(1));renderMsgs()}
+    else if(e.kind==='answer'){const a=await fromData(e);const mi=S.msgs.indexOf(w);S.msgs[mi]={who:'bot',a};renderMsgs();
+      const first=a.kind==='look'?a:(a.items.find(x=>x.pg)||a.items[0]);if(first&&first.pg){S.sel=mi+'-'+(a.kind==='look'?0:a.items.indexOf(first));renderMsgs();openV('pg:'+first.pg,first.mk)}}
+    else if(e.kind==='error'){const mi=S.msgs.indexOf(w);if(mi>=0)S.msgs[mi]={who:'error',text:e.text};else S.msgs.push({who:'error',text:e.text});renderMsgs()}
+    else if(e.kind==='done'){es.close();clearInterval(tk);const mi=S.msgs.indexOf(w);if(mi>=0)S.msgs.splice(mi,1);S.busy=false;pill();renderMsgs()}};
+  es.onerror=()=>{if(es.readyState===2){clearInterval(tk);S.busy=false;pill()}}};
+const newChat=async()=>{if(S.busy)return;CHAT=(await api('/api/chat/new',{method:'POST',body:'{}'})).chat;try{localStorage.setItem('smolagent.chat',CHAT)}catch(e){}S.msgs=[];S.done.clear();renderMsgs();$('#v-chat').classList.add('nov')};
 window.SmolAPI={api,patch};
 if(DEMO){
 S.msgs=[{who:'me',text:'How do I replace the front brake pads?'},{who:'bot',a:JSON.parse(JSON.stringify(ANS.pads))}];S.done.add('1-0');S.sel='1-1';
@@ -339,6 +381,9 @@ const it=findItem('1-1');setTimeout(()=>openV('pg:'+it.pg,it.mk),60);
 }else{
 document.querySelector('.sample')?.remove();
 S.msgs=[];renderMsgs();setView(location.hash.slice(1)||'chat');$('#v-chat').classList.add('nov');
+let cid=null;try{cid=localStorage.getItem('smolagent.chat')}catch(e){}
+api('/api/chat'+(cid?'?id='+cid:'')).then(c=>{CHAT=c.id;return showChat(c.messages)}).catch(()=>{});
+$('#newChat')?.addEventListener('click',newChat);
 const refresh=()=>api('/api/state').then(st=>{applyState(st);pill();if(S.view==='config')renderCfg()}).catch(e=>{S.status={ok:false,text:'SmolAgent server not reachable: '+e.message};pill()});
 refresh();setInterval(()=>{if(!document.hidden)refresh()},4000);
 }
