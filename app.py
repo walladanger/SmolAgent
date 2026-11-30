@@ -41,7 +41,7 @@ def data_dir() -> Path:
     return p
 
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 ROLES = ("thorough", "quick")
 CLOUD_IDS = ("anthropic", "openai", "gemini")
 _Q8, _Q4 = "qwen3.8:27b-q8_0", "qwen3.8:27b-q4_K_M"
@@ -75,6 +75,77 @@ class Settings:
     cpu_only: bool = False
     theme: str = "Soft"
     k: int = 8
+    preset: str = ""  # an HTML_PRESETS id, or "" = Custom setup (roadmap Decision 8)
+    check_mode: str = "off"  # off | review | consensus (Two-model check)
+    check_model: str = "inkling-2-mini"
+    web_tips: bool = False  # Web extras: both off = SmolAgent never goes online (ruling R13)
+    web_exp: bool = False
+    ui_glass: bool = True  # Display
+    ui_fade: bool = True
+
+
+# v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
+HTML_PRESETS = [
+    {"id": "both", "name": "Large + small model, two GPUs", "consensus": False, "need_gb": 27,
+     "desc": "Each card runs its own model, nothing is split, so both run at full speed.",
+     "thorough": _Q4, "quick": "qwen3:8b-q8_0", "ctx": 32768, "kv": "f16", "swap": False,
+     "gpus": "27B Q4 (18 GB) on card 1, 8B Q8 (9 GB) on card 2"},
+    {"id": "swap", "name": "Swap models, two GPUs", "consensus": False, "need_gb": 34,
+     "desc": "Only one model is in memory at a time. A diagnosis question loads the big 27B Q8. A quick "
+             "lookup unloads it and loads the 27B Q4 instead. Each switch takes a few seconds, longer on "
+             "a SATA drive.",
+     "thorough": _Q8, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": True,
+     "gpus": "Split over both cards, one model at a time"},
+    {"id": "long", "name": "Long context, two GPUs", "consensus": False, "need_gb": 46,
+     "desc": "Same 27B Q8 model, no small model. The freed memory lets it read about 4× more manual pages "
+             "at once.",
+     "thorough": _Q8, "quick": _Q8, "ctx": 131072, "kv": "q8_0", "swap": False,
+     "gpus": "27B Q8 (30 GB) + 128k context, over both cards"},
+    {"id": "card", "name": "One model, one GPU", "consensus": False, "need_gb": 22,
+     "desc": "Smaller 27B for a single 3090 or 4090.",
+     "thorough": _Q4, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": False, "gpus": "One card"},
+    {"id": "xchk", "name": "Dual model consensus, two GPUs", "consensus": True, "need_gb": 40,
+     "desc": "Two different models, one per card. Both research and answer, then debate any difference "
+             "until they agree.",
+     "thorough": _Q4, "quick": _Q4, "partner": "inkling-2-mini", "ctx": 32768, "kv": "f16", "swap": False,
+     "gpus": "Qwen 27B Q4 (18 GB) on card 1, Inkling (16 GB) on card 2"},
+]
+
+PRESET_IDS = tuple(p["id"] for p in HTML_PRESETS)
+PRESET_FIELDS = ("thorough_provider", "thorough_model", "thorough_think", "quick_provider", "quick_model",
+                 "quick_think", "num_ctx", "kv_cache", "swapping", "check_mode", "check_model")
+V2_PRESET_MAP = {"A": "both", "B": "swap", "C": "long"}  # v0.2 presets -> v0.3 preset cards (roadmap Stage 8)
+
+
+def apply_html_preset(s: Settings, pid: str) -> Settings:
+    """A v0.3 preset card: roles, context, KV cache, swapping and the two-model check, all at once.
+    Swapping is only ever turned on by a preset (the user may need it off for a SATA drive)."""
+    p = next((x for x in HTML_PRESETS if x["id"] == pid), None)
+    if p is None:
+        raise ValueError(f"unknown preset: {pid}")
+    return replace(s, thorough_provider="local", thorough_model=p["thorough"], thorough_think=True,
+                   quick_provider="local", quick_model=p["quick"], quick_think=False, num_ctx=p["ctx"],
+                   kv_cache=p["kv"], swapping=s.swapping or p["swap"],
+                   check_mode="consensus" if p["consensus"] else "off",
+                   check_model=p.get("partner", s.check_model), preset=pid, roles_set=True)
+
+
+def migrate_v2(raw: dict) -> dict:
+    """v2 config dict -> v3: a v0.2 preset (A/B/C, recognised by its exact local roles) becomes the matching
+    v0.3 preset card; anything else stays as it is and is shown as Custom."""
+    out = dict(raw)
+    out["config_version"] = 3
+    roles = (out.get("thorough_provider", "local"), out.get("thorough_model"), out.get("quick_provider", "local"),
+             out.get("quick_model"))
+    for old, new in V2_PRESET_MAP.items():
+        if out.get("roles_set") and roles == ("local", PRESETS[old][0], "local", PRESETS[old][1]):
+            known = {f.name for f in fields(Settings)}
+            v3 = apply_html_preset(Settings(**{k: v for k, v in out.items() if k in known}), new)
+            out.update(asdict(v3))
+            break
+    else:
+        out.setdefault("preset", "")
+    return out
 
 
 def role(s: Settings, name: str) -> tuple[str, str, bool]:
@@ -88,19 +159,28 @@ def apply_preset(s: Settings, name: str) -> Settings:
                    quick_provider="local", quick_model=quick, quick_think=False, roles_set=True)
 
 
+def default_preset(total_vram_gb: float) -> str | None:
+    """First-run preset card by total VRAM of the GPUs the engine may use (None: too small for any)."""
+    if total_vram_gb >= 44:
+        return "both"
+    if total_vram_gb >= 22:
+        return "card"
+    return None
+
+
 def default_roles(total_vram_gb: float) -> tuple[str, str]:
     """First-run (thorough, quick) models by total VRAM of the GPUs the engine may use."""
-    if total_vram_gb >= 44:
-        return PRESETS["A"]
-    if total_vram_gb >= 22:
-        return (_Q4, _Q4)
-    return (DEFAULT_ENGINE_MODEL, DEFAULT_ENGINE_MODEL)
+    pid = default_preset(total_vram_gb)
+    if pid is None:
+        return (DEFAULT_ENGINE_MODEL, DEFAULT_ENGINE_MODEL)
+    p = next(x for x in HTML_PRESETS if x["id"] == pid)
+    return (p["thorough"], p["quick"])
 
 
 def migrate_v1(raw: dict) -> tuple[dict, str | None]:
     """v1 config dict -> (v2 dict, cloud provider id whose keyring key must move, or None)."""
     out = {k: v for k, v in raw.items() if k not in ("engine_model", "ollama_model", "cloud_model")}
-    out["config_version"] = CONFIG_VERSION
+    out["config_version"] = 2
     if out.get("num_ctx", 16384) == 16384:
         out["num_ctx"] = 32768
     provider = out.get("provider", "engine")
@@ -181,10 +261,12 @@ def load_settings() -> Settings:
         return Settings()
     ver = raw.get("config_version", 1)
     migrated = not isinstance(ver, int) or ver < CONFIG_VERSION  # a non-number version is treated as v1
-    if migrated:
+    if migrated and (not isinstance(ver, int) or ver < 2):
         raw, move_key = migrate_v1(raw)
         if move_key:
             _move_cloud_key(move_key)
+    if migrated:
+        raw = migrate_v2(raw)
     known = {f.name for f in fields(Settings)}
     s = Settings(**{k: v for k, v in raw.items() if k in known})
     if migrated:
@@ -810,6 +892,22 @@ def cloud_key(provider: str) -> str | None:
 
 def set_cloud_key(provider: str, key: str) -> None:
     keyring.set_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user, key)
+
+
+def web_key() -> str | None:
+    """The Brave Search API key (Settings → Web extras), or None: DuckDuckGo is used then."""
+    try:
+        return keyring.get_password("SmolAgent", "brave_api_key") or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def set_web_key(key: str) -> None:
+    if key:
+        keyring.set_password("SmolAgent", "brave_api_key", key)
+    else:
+        with contextlib.suppress(Exception):
+            keyring.delete_password("SmolAgent", "brave_api_key")
 
 
 def list_cloud_models(provider: str, key: str, get: Callable = requests.get, timeout: float = 10) -> list[str]:
@@ -2184,6 +2282,296 @@ def find_figure(library: "Library", file: str, part: str, near: int | None = Non
     return best[1] if best else None
 
 
+# ---- markup placement (roadmap Stage 7) ----
+LOCATE_DPI = 300  # figure crops are analysed at this resolution
+_DIGITS_RE = re.compile(r"^\d{1,2}$")
+
+
+def ocr_boxes(png: bytes) -> list[tuple[str, float, float, float, float]]:
+    """OCR a PNG and return (text, x0, y0, x1, y1) per text box in image pixels (RapidOCR)."""
+    global _ocr_engine
+    if _ocr_engine is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _ocr_engine = RapidOCR()
+    result, _ = _ocr_engine(png)
+    out = []
+    for box, text, _score in result or []:
+        xs, ys = [p[0] for p in box], [p[1] for p in box]
+        if text.strip():
+            out.append((text.strip(), min(xs), min(ys), max(xs), max(ys)))
+    return out
+
+
+def _dark(gray: np.ndarray) -> np.ndarray:
+    return gray < 110
+
+
+def _erode(mask: np.ndarray, r: int = 1) -> np.ndarray:
+    """Binary erosion with a (2r+1)² square: a pixel survives only when its whole neighbourhood is set."""
+    out = mask.copy()
+    h, w = mask.shape
+    pad = np.pad(mask, r, constant_values=False)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            out &= pad[r + dy:r + dy + h, r + dx:r + dx + w]
+    return out
+
+
+def _components(mask: np.ndarray, max_n: int = 400) -> list[tuple[int, int, int, int, int]]:
+    """Connected components (4-neighbour) of a small binary mask as (x0, y0, x1, y1, area)."""
+    seen = np.zeros_like(mask, dtype=bool)
+    h, w = mask.shape
+    comps = []
+    ys, xs = np.nonzero(mask)
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if seen[sy, sx]:
+            continue
+        stack = [(sy, sx)]
+        seen[sy, sx] = True
+        x0 = x1 = sx
+        y0 = y1 = sy
+        area = 0
+        while stack:
+            y, x = stack.pop()
+            area += 1
+            x0, x1, y0, y1 = min(x0, x), max(x1, x), min(y0, y), max(y1, y)
+            for ny, nx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        comps.append((x0, y0, x1, y1, area))
+        if len(comps) >= max_n:
+            break
+    return comps
+
+
+def find_arrows(gray: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Solid black arrowheads in a line drawing: blobs that survive an erosion which removes thin lines,
+    small and compact. Boxes in image pixels."""
+    solid = _erode(_dark(gray), 3)
+    h, w = gray.shape
+    lo, hi = max(10, min(h, w) // 40), max(20, min(h, w) // 8)
+    out = []
+    for x0, y0, x1, y1, area in _components(solid):
+        bw, bh = x1 - x0 + 1, y1 - y0 + 1
+        if not (lo <= max(bw, bh) <= hi) or min(bw, bh) < 3:
+            continue
+        fill = area / (bw * bh)
+        if 0.25 <= fill <= 0.8 and max(bw, bh) / min(bw, bh) <= 3.5:
+            out.append((x0, y0, x1 + 1, y1 + 1, area))
+    out.sort(key=lambda a: -a[4])
+    return [a[:4] for a in out]
+
+
+def _arcs(dark: np.ndarray, x: float, y: float, r: float) -> int:
+    """Separate dark arcs on a circle of radius r around (x, y): 2 on a line, 3 or more at a junction."""
+    h, w = dark.shape
+    a = np.radians(np.arange(0, 360, 5))
+    xs, ys = np.round(x + r * np.cos(a)).astype(int), np.round(y + r * np.sin(a)).astype(int)
+    ok = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+    on = np.zeros(len(a), dtype=bool)
+    on[ok] = dark[ys[ok], xs[ok]]
+    if on.all():
+        return 1
+    return int(np.sum(on & ~np.roll(on, 1)))
+
+
+def follow_leader(gray: np.ndarray, box: tuple[float, float, float, float],
+                  others: list[tuple[float, float, float, float]] = ()) -> tuple[float, float, float, float] | None:
+    """From a legend number's text box, walk its leader line (straight or bent) to the part it points at.
+    `others` are the other text boxes (blanked so the walk never jumps to a neighbouring number).
+    Returns (x, y, dx, dy): where the line meets the part and the direction it was heading, or None."""
+    dark = _dark(gray).copy()
+    h, w = dark.shape
+    for ox0, oy0, ox1, oy1 in list(others) + [box]:
+        dark[max(0, int(oy0) - 2):int(oy1) + 3, max(0, int(ox0) - 2):int(ox1) + 3] = False
+    x0, y0, x1, y1 = box
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    reach = max(x1 - x0, y1 - y0) * 1.6 + 12
+    ys, xs = np.nonzero(dark[max(0, int(cy - reach)):int(cy + reach) + 1, max(0, int(cx - reach)):int(cx + reach) + 1])
+    if not len(xs):
+        return None
+    xs, ys = xs + max(0, int(cx - reach)), ys + max(0, int(cy - reach))
+    d = np.hypot(xs - cx, ys - cy)
+    i = int(np.argmin(d))
+    px, py = float(xs[i]), float(ys[i])
+    vx, vy = (px - cx) / (d[i] or 1), (py - cy) / (d[i] or 1)
+
+    def is_dark(x: float, y: float) -> bool:
+        xi, yi = int(round(x)), int(round(y))
+        return 0 <= xi < w and 0 <= yi < h and bool(dark[yi, xi])
+
+    travelled, limit = 0.0, np.hypot(w, h) * 0.45
+    angles = np.radians(np.arange(-60, 61, 10))
+    while travelled < limit:
+        hits = []
+        for L in (2, 3, 4, 5, 6):
+            for a in angles:
+                ca, sa = np.cos(a), np.sin(a)
+                dx, dy = vx * ca - vy * sa, vx * sa + vy * ca
+                if is_dark(px + dx * L, py + dy * L):
+                    hits.append((L, abs(a), a, dx, dy))
+            if hits:
+                break
+        if not hits:
+            break
+        if travelled > 25 and _arcs(dark, px, py, 7) >= 3:  # a junction: the leader has met the part's outline
+            break
+        L, _, _, dx, dy = min(hits)
+        px, py = px + dx * L, py + dy * L
+        nx, ny = 0.7 * vx + 0.3 * dx, 0.7 * vy + 0.3 * dy
+        n = np.hypot(nx, ny) or 1
+        vx, vy = nx / n, ny / n
+        travelled += L
+    if travelled < 15:
+        return None
+    return px, py, vx, vy
+
+
+def _figure_crop(pdf_page, fig: Figure, dpi: int = LOCATE_DPI) -> tuple[np.ndarray, bytes, float]:
+    """Greyscale array and PNG of a figure at `dpi`, plus pixels per PDF point."""
+    import pymupdf as fitz
+
+    clip = fitz.Rect(fig.x, fig.y, fig.x + fig.w, fig.y + fig.h)
+    pix = pdf_page.get_pixmap(dpi=dpi, clip=clip, colorspace=fitz.csGRAY)
+    gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    return gray, pix.tobytes("png"), dpi / 72
+
+
+def _step_tokens(text: str) -> set[str]:
+    stem = lambda t: t[:-1] if t.endswith("s") else t  # noqa: E731
+    return {stem(t) for t in _tokens(text) if len(t) > 2 and t not in ("the", "and", "remove", "from", "with")}
+
+
+def _pick_figure(pdf_page, figs: list[Figure], text: str) -> int:
+    """The figure whose surrounding instruction lines share the most words with the step."""
+    if len(figs) < 2:
+        return 0
+    want = _step_tokens(text)
+    lines = [(ln["bbox"], "".join(s["text"] for s in ln["spans"]))
+             for b in pdf_page.get_text("dict")["blocks"] for ln in b.get("lines", [])]
+    best = (-1.0, 0)
+    for i, f in enumerate(figs):
+        near = " ".join(t for (x0, y0, x1, y1), t in lines  # VW pages: the instruction sits just above its figure
+                        if f.y - 60 <= (y0 + y1) / 2 <= f.y + f.h * 0.5 and (x1 <= f.x + 10 or y1 <= f.y))
+        got = len(want & _step_tokens(near)) - i * 0.01  # ties: the upper figure
+        if got > best[0]:
+            best = (got, i)
+    return best[1]
+
+
+VISION_PROMPT = ("Find: {part}. This is a line drawing from a car repair manual. Reply with JSON only: "
+                 '{{"x": left, "y": top, "w": width, "h": height}} as fractions 0..1 of the image size, '
+                 'or {{"found": false}} if the part is not in the drawing.')
+
+
+def vision_box(base: str, model: str, png: bytes, part: str, post: Callable = requests.post,
+               timeout: float = 60) -> list[float] | None:
+    """One vision call: the part's box in image pixels, or None. Fractions or 0..1000 coordinates accepted."""
+    import base64
+
+    from PIL import Image
+
+    w, h = Image.open(io.BytesIO(png)).size
+    r = post(base + "/api/generate", json={"model": model, "prompt": VISION_PROMPT.format(part=part[:80]),
+                                           "images": [base64.b64encode(png).decode()], "format": "json",
+                                           "stream": False, "keep_alive": -1, "options": {"temperature": 0}},
+             timeout=timeout)
+    r.raise_for_status()
+    got = _json_blob(r.json().get("response", ""))
+    if not got or got.get("found") is False or not all(isinstance(got.get(k), (int, float)) for k in "xywh"):
+        return None
+    x, y, bw, bh = (float(got[k]) for k in "xywh")
+    scale = 1000.0 if max(x, y, bw, bh) > 1.5 else 1.0  # Qwen-VL style 0..1000 grids
+    if max(x, y, bw, bh) > 1000:
+        return None
+    return [x / scale * w, y / scale * h, bw / scale * w, bh / scale * h]
+
+
+def locate_part(library: "Library", file: str, page: int, part: str = "", text: str = "", item: int | None = None,
+                figure: int | None = None, ocr_boxes_fn: Callable | None = ocr_boxes,
+                vision: Callable[[bytes, str], list[float] | None] | None = None) -> dict | None:
+    """Where on a page the orange ring goes for a step (roadmap Stage 7, ruling D2).
+    Tries, in order: the vision model's box for the part; solid arrows when the step says "-arrow(s)-";
+    the legend number of the part followed along its leader line; the figure inset by 8 %.
+    Returns {"figure", "box": [x, y, w, h] in UNIT_DPI pixels, "how", "item"} or None (no figure)."""
+    import pymupdf as fitz
+
+    pdf = library.pdf_path(file)
+    key = hashlib.sha256(json.dumps([part, text, item, figure, vision is not None]).encode()).hexdigest()[:12]
+    cache = data_dir() / "page_cache" / f"{_file_tag(pdf)}_{page}_loc_{key}.json"
+    if cache.exists():
+        try:
+            return json.loads(cache.read_text("utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    k = UNIT_DPI / 72
+    with fitz.open(pdf) as doc:
+        p = doc[page - 1]
+        figs = figure_boxes(p)
+        if not figs:
+            return None
+        legend = parse_legend(p, figs)
+        n = item
+        if n is None and part.strip():
+            scored = sorted(((_name_score(part, li.name), li.n) for li in legend), reverse=True)
+            n = scored[0][1] if scored and scored[0][0] >= 0.5 else None
+        fi = figure if figure is not None and 0 <= figure < len(figs) else (0 if n is not None else _pick_figure(p, figs, text or part))
+        fig = figs[fi]
+        gray, png, s = _figure_crop(p, fig)
+        out = None
+
+        def unit(bx: float, by: float, bw: float, bh: float) -> list[int]:  # crop pixels -> UNIT_DPI page
+            return [round((fig.x + bx / s) * k), round((fig.y + by / s) * k), round(bw / s * k), round(bh / s * k)]
+
+        if vision is not None and part.strip():
+            try:
+                b = vision(png, part)
+            except Exception:
+                b = None
+            gh, gw = gray.shape
+            if b and len(b) == 4 and all(isinstance(v, (int, float)) for v in b):
+                bx, by, bw, bh = b
+                if 0 <= bx < gw and 0 <= by < gh and 4 <= bw <= gw and 4 <= bh <= gh:
+                    out = {"how": "vision", "box": unit(bx, by, min(bw, gw - bx), min(bh, gh - by))}
+        if out is None and re.search(r"-\s*arrows?\s*-|\barrows?\b", text, re.I):
+            want = 2 if re.search(r"arrows|both|two", text, re.I) else 1
+            arrows = find_arrows(gray)[:want]
+            if arrows:
+                x0, y0 = min(a[0] for a in arrows), min(a[1] for a in arrows)
+                x1, y1 = max(a[2] for a in arrows), max(a[3] for a in arrows)
+                pad = max(gray.shape) * 0.05
+                out = {"how": "arrows", "box": unit(max(0, x0 - pad), max(0, y0 - pad), x1 - x0 + 2 * pad, y1 - y0 + 2 * pad)}
+        if out is None and n is not None and ocr_boxes_fn is not None:
+            try:
+                boxes = ocr_boxes_fn(png)
+            except Exception:
+                boxes = []
+            labels = [b for b in boxes if _DIGITS_RE.match(b[0]) and int(b[0]) == n]
+            if labels:
+                bx = labels[0][1:]
+                end = follow_leader(gray, bx, [b[1:] for b in boxes if b[1:] != bx])
+                r = max(gray.shape) * 0.08
+                if end is not None:  # the part sits just past the end of its leader line
+                    cx, cy = end[0] + end[2] * r * 0.6, end[1] + end[3] * r * 0.6
+                else:
+                    cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
+                out = {"how": "leader" if end is not None else "label",
+                       "box": unit(max(0, cx - r), max(0, cy - r), 2 * r, 2 * r)}
+        if out is None:
+            out = {"how": "figure", "box": unit(gray.shape[1] * 0.08, gray.shape[0] * 0.08,
+                                                gray.shape[1] * 0.84, gray.shape[0] * 0.84)}
+    out.update(figure=fi, item=n)
+    tmp = cache.with_name(f"{cache.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(out), "utf-8")
+        os.replace(tmp, cache)
+    except OSError:
+        pass
+    return out
+
+
 def _version_key(v: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", v))
 
@@ -2198,6 +2586,130 @@ def _one_line(e: BaseException) -> str:
     return (msg or type(e).__name__)[:300]
 
 
+# ---- two-model check helpers (roadmap Stage 9) ----
+_VALUE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(Nm|N·m|mm|bar|psi|ml|l|°C|V|A|kW|%)(?![A-Za-z])")
+
+
+def _values(text: str) -> dict[str, set[str]]:
+    """{unit: {numbers}} found in a text: '30 Nm' -> {'Nm': {'30'}}."""
+    out: dict[str, set[str]] = {}
+    for n, unit in _VALUE_RE.findall(text or ""):
+        out.setdefault(unit.replace("N·m", "Nm"), set()).add(n.replace(",", "."))
+    return out
+
+
+def _step_blob(s: dict) -> str:
+    return " ".join([s.get("text", ""), *s.get("chips", []), *(t for _, t in s.get("detail", []))])
+
+
+def _similar(a: dict, b: dict) -> float:
+    ta, tb = set(_tokens(a.get("title", "") + " " + a.get("part", ""))), set(_tokens(b.get("title", "") + " " + b.get("part", "")))
+    score = len(ta & tb) / max(1, len(ta | tb))
+    if a.get("page") and a.get("page") == b.get("page"):
+        score += 0.5
+    return score
+
+
+def diff_answers(da: dict, db: dict) -> list[dict]:
+    """Differences worth a debate: the same step (matched by page + title) or the look-up value with
+    different numbers for the same unit. Each: {kind, step, what, a: {show, page, raw}, b: {…}}."""
+    out = []
+    if da.get("kind") == "look" and db.get("kind") == "look":
+        va, vb = str(da.get("value", "")).strip(), str(db.get("value", "")).strip()
+        if va and vb and _values(va) and _values(va) != _values(vb):
+            pa = (da.get("steps") or [{}])[0].get("page")
+            pb = (db.get("steps") or [{}])[0].get("page")
+            out.append({"kind": "value", "step": 1, "what": "value", "a": {"show": va, "page": pa, "raw": {}},
+                        "b": {"show": vb, "page": pb, "raw": {}}})
+    used: set[int] = set()
+    for i, sa in enumerate(da.get("steps", []), 1):
+        best = max(((j, _similar(sa, sb)) for j, sb in enumerate(db.get("steps", []), 1) if j not in used),
+                   key=lambda t: t[1], default=(None, 0))
+        if best[0] is None or best[1] < 0.3:
+            continue
+        used.add(best[0])
+        sb = db["steps"][best[0] - 1]
+        xa, xb = _values(_step_blob(sa)), _values(_step_blob(sb))
+        for unit in sorted(set(xa) & set(xb)):
+            if xa[unit] != xb[unit]:
+                show = lambda v: " / ".join(f"{n} {unit}" for n in sorted(v))  # noqa: E731
+                out.append({"kind": "step", "step": i, "what": f"{sa.get('title', '')}: {unit}",
+                            "a": {"show": show(xa[unit]), "page": sa.get("page"), "raw": sa, "nums": xa[unit], "unit": unit},
+                            "b": {"show": show(xb[unit]), "page": sb.get("page"), "raw": sb, "nums": xb[unit], "unit": unit}})
+                break
+    return out
+
+
+def _norm_ws(t: str) -> str:
+    return re.sub(r"[\s­‐-]+", " ", t or "").strip().lower()
+
+
+def _quoted(quote: str, page: str) -> bool:
+    q = _norm_ws(quote)
+    return len(q) >= 6 and q in _norm_ws(page)
+
+
+def vote_supported(reply: dict, d: dict, texts: dict) -> bool:
+    """A vote counts when it quotes a cited page and the quote contains the chosen version's number."""
+    keep = reply.get("keep")
+    if keep not in (1, 2):
+        return False
+    quote = str(reply.get("quote") or "")
+    side = d["a"] if keep == 1 else d["b"]
+    if not any(_quoted(quote, t) for t in texts.values()):
+        return False
+    nums = side.get("nums") or set(_values(side["show"]).get(next(iter(_values(side["show"])), ""), set()))
+    got = {n for vals in _values(quote).values() for n in vals} | set(re.findall(r"\d+(?:[.,]\d+)?", quote))
+    return bool(nums) and nums <= {n.replace(",", ".") for n in got}
+
+
+DEBATE_PROMPT = """Two assistants answered this repair question from the same workshop manual and disagree.
+Question: {question}
+Point of disagreement: {what}
+Version 1: {a} (cites {pa})
+Version 2: {b} (cites {pb})
+Manual pages they cited:
+{pages}
+{history}
+Decide which version the manual supports. Reply with JSON only:
+{{"keep": 1 or 2, "quote": "the exact words copied from one of the pages above that give the value", "page": <page number>}}
+Copy the quote exactly; a version without a matching quote is rejected."""
+
+
+def debate_prompt(question: str, d: dict, texts: dict, history: list[str]) -> str:
+    cite = lambda r: f"{r['file']} p.{r['page']}" if r else "no page"  # noqa: E731
+    pages = "\n".join(f"--- {f} p.{p} ---\n{t[:3000]}" for (f, p), t in texts.items()) or "(no page text)"
+    hist = ("Earlier replies:\n" + "\n".join(history[-4:])) if history else ""
+    return DEBATE_PROMPT.format(question=question[:500], what=d["what"], a=d["a"]["show"], b=d["b"]["show"],
+                                pa=cite(d["a"].get("page")), pb=cite(d["b"].get("page")), pages=pages, history=hist)
+
+
+REVIEW_PROMPT = """Check this answer to a repair question against the manual pages it cites.
+Question: {question}
+Answer steps:
+{steps}
+Manual pages:
+{pages}
+For every number, size or part name that the cited page contradicts, give a correction. Reply with JSON only:
+{{"corrections": [{{"step": <step number>, "old": "text as written in the step", "new": "corrected text",
+"quote": "exact words copied from the page that prove it"}}]}}
+Reply {{"corrections": []}} when everything matches the pages."""
+
+
+def review_prompt(question: str, data: dict, texts: dict) -> str:
+    steps = "\n".join(f"{i}. {s.get('title', '')}: {_step_blob(s)} "
+                      f"({s['page']['file']} p.{s['page']['page']})" if s.get("page") else f"{i}. {s.get('title', '')}: {_step_blob(s)}"
+                      for i, s in enumerate(data.get("steps", []), 1))
+    pages = "\n".join(f"--- {f} p.{p} ---\n{t[:3000]}" for (f, p), t in texts.items()) or "(no page text)"
+    return REVIEW_PROMPT.format(question=question[:500], steps=steps, pages=pages)
+
+
+def _model_text(m: Model, prompt: str) -> str:
+    """One plain (no tools) call to a smolagents model."""
+    msg = m.generate([{"role": "user", "content": [{"type": "text", "text": prompt}]}])
+    return getattr(msg, "content", "") or ""
+
+
 class ChatSession:
     """One conversation: holds one agent (and so its memory) for the model it was built with."""
 
@@ -2205,6 +2717,7 @@ class ChatSession:
         self.agent: ToolCallingAgent | None = None
         self.model: Model | None = None
         self.structured = False  # the agent was built for the HTML UI's JSON answers
+        self.agent_b: ToolCallingAgent | None = None  # the second model's agent (two-model consensus)
 
 
 class Core:
@@ -2380,7 +2893,11 @@ class Core:
             if not s.roles_set:
                 vis = set((choice.visible or "").split(","))
                 gb = sum(g.vram_mb for g in detected if g.uuid in vis) / 1024
-                s.thorough_model, s.quick_model = default_roles(gb)
+                pid = default_preset(gb)
+                if pid:
+                    s = apply_html_preset(s, pid)
+                else:
+                    s.thorough_model, s.quick_model = default_roles(gb)
                 s.roles_set = True
             if s != self.settings:
                 if self._residency_changed(self.settings, s):
@@ -2516,6 +3033,37 @@ class Core:
             return None
         self._caps[model] = caps
         return caps
+
+    def vision_model(self) -> str | None:
+        """A loaded local model that can see images (Ollama capability "vision"), or None. Never loads one."""
+        base = self._base_url()
+        if base is None:
+            return None
+        hit = getattr(self, "_vision_seen", None)  # (time, base, name): /api/ps at most every 20 s
+        if hit and hit[1] == base and time.monotonic() - hit[0] < 20:
+            return hit[2]
+        name = None
+        try:
+            r = requests.get(base + "/api/ps", timeout=STATUS_TIMEOUT)
+            r.raise_for_status()
+            for m in r.json().get("models", []):
+                n = m.get("name") or m.get("model") or ""
+                caps = self._capabilities(base, n)
+                if caps and "vision" in caps:
+                    name = n
+                    break
+        except (requests.RequestException, ValueError, AttributeError):
+            name = None
+        self._vision_seen = (time.monotonic(), base, name)
+        return name
+
+    def vision_locator(self) -> "Callable[[bytes, str], list[float] | None] | None":
+        """For locate_part: ask a loaded vision model where a part is in a figure crop (ruling D2)."""
+        name = self.vision_model()
+        base = self._base_url()
+        if name is None or base is None:
+            return None
+        return lambda png, part: vision_box(base, name, png, part)
 
     def missing_role_models(self) -> list[str]:
         """Local role models that aren't installed, in role order. Empty when the backend is unknown."""
@@ -2788,6 +3336,9 @@ class Core:
         if not self.library.page_counts():
             yield Event("error", EMPTY_LIBRARY_TEXT)
             return
+        if structured and self.settings.check_mode in ("review", "consensus"):
+            yield from self._ask_checked(question, session, mode)
+            return
         role_name = route(question, mode)
         try:
             model, header = self._prepare(role_name)
@@ -2863,6 +3414,264 @@ class Core:
                 continue  # a page that won't render shouldn't lose the answer
         return out
 
+    # ---- two-model check (roadmap Stage 9) ----
+    def _prepare_check(self) -> tuple[Model, str]:
+        """The second model of the two-model check (Settings → check_model), loaded on demand."""
+        name = self.settings.check_model
+        if self._injected.get("check") is not None:
+            return self._injected["check"], name
+        base = self._base_url()
+        if base is None:
+            raise EngineError(self.status().text)
+        names = self._installed_names(base, 10)
+        if names is None:
+            raise EngineError(self.status().text)
+        if not self._is_installed(name, names):
+            raise EngineError(f"Not installed: {name}. Download it in Settings → Models.")
+        caps = self._capabilities(base, name, 10)
+        if caps is not None and "tools" not in caps:
+            raise EngineError(f"{name}: {NO_TOOLS_WARNING}")
+        can_think = caps is not None and "thinking" in caps
+        s = replace(self.settings, thorough_provider="local", thorough_model=name, thorough_think=True)
+        with self._lock:
+            key = ("check", base, name, can_think)
+            hit = self._role_models.get("check")
+            if hit is None or hit[0] != key:
+                self._role_models["check"] = (key, build_model(s, "thorough", base, can_think))
+            m = self._role_models["check"][1]
+        self._pin(base, _tagged(name), s.provider)
+        return m, name
+
+    def _run_agent(self, agent: "ToolCallingAgent", question: str, label: str, out: "queue.Queue") -> None:
+        """Run one agent to its final answer, putting ("step", text) / ("done", answer, read) / ("error", e)."""
+        counts = self.library.page_counts()
+        read: set[tuple[str, int]] = set()
+        try:
+            answer = None
+            for item in agent.run(question, stream=True, reset=False):
+                if isinstance(item, ToolCall):
+                    text = self._step_text(item)
+                    if text:
+                        out.put(("step", f"[{label}] {text}"))
+                    args = item.arguments if isinstance(item.arguments, dict) else {}
+                    if item.name == "read_page":
+                        ref = _page_ref(args, counts)
+                        if ref:
+                            read.add((ref["file"], ref["page"]))
+                elif isinstance(item, FinalAnswerStep):
+                    answer = item.output
+            if answer is None:
+                raise RuntimeError("the model gave no answer")
+            out.put(("done", label, answer, read))
+        except Exception as e:  # noqa: BLE001 - reported as this model's error
+            out.put(("error", label, e))
+
+    def _two_answers(self, question: str, session: "ChatSession", a: Model, b: Model,
+                     labels: tuple[str, str]) -> Iterator[Event | tuple]:
+        """Both models research and answer the same question in parallel. Yields step Events, then
+        ("answers", {label: (raw answer, read pages)}) once both are done."""
+        import queue as _queue
+
+        for attr, m in (("agent", a), ("agent_b", b)):
+            ag = getattr(session, attr, None)
+            if ag is None or not session.structured:
+                setattr(session, attr, build_agent(self.library, m, True))
+            elif ag.model is not m:
+                ag.model = m
+        session.structured = True
+        session.model = a
+        q: _queue.Queue = _queue.Queue()
+        threads = [threading.Thread(target=self._run_agent, args=(ag, question, lab, q), daemon=True)
+                   for ag, lab in ((session.agent, labels[0]), (session.agent_b, labels[1]))]
+        for t in threads:
+            t.start()
+        got: dict[str, tuple] = {}
+        while len(got) < 2:
+            item = q.get()
+            if item[0] == "step":
+                yield Event("step", item[1])
+            elif item[0] == "done":
+                got[item[1]] = (item[2], item[3])
+            else:
+                got[item[1]] = (item[2], None)
+        yield ("answers", got)
+
+    def _ask_checked(self, question: str, session: "ChatSession", mode: str) -> Iterator[Event]:
+        """check_mode review | consensus: two different models, page-cited diffing and debate (max 3 rounds)."""
+        role_name = route(question, mode)
+        try:
+            a, header = self._prepare(role_name)
+            b, b_name = self._prepare_check()
+        except (EngineError, CloudError) as e:
+            yield Event("error", str(e))
+            return
+        except Exception as e:
+            yield Event("error", f"Couldn't load the models for the two-model check: {_one_line(e)}")
+            return
+        a_name = role(self.settings, role_name)[1]
+        labels = (a_name, b_name)
+        counts = self.library.page_counts()
+        consensus = self.settings.check_mode == "consensus"
+        try:
+            if consensus:
+                answers = {}
+                for ev in self._two_answers(question, session, a, b, labels):
+                    if isinstance(ev, Event):
+                        yield ev
+                    else:
+                        answers = ev[1]
+                (ra, read_a), (rb, read_b) = answers[labels[0]], answers[labels[1]]
+                if read_a is None and read_b is None:
+                    raise ra if isinstance(ra, BaseException) else RuntimeError("both models failed")
+                if read_a is None or read_b is None:  # one model failed: answer from the other, say so
+                    ok, raw, read = (labels[1], rb, read_b) if read_a is None else (labels[0], ra, read_a)
+                    bad = labels[0] if read_a is None else labels[1]
+                    err = ra if read_a is None else rb
+                    data = parse_answer(raw, counts, read)
+                    data["agreement"] = {"mode": "consensus", "models": list(labels), "agreed": [],
+                                         "resolved": [], "unresolved": [],
+                                         "notes": [f"{bad} failed ({_one_line(err)}); this answer is from {ok} only."]}
+                    yield Event("answer", data["intro"] or data["title"], [], f"Consensus · {ok} only", data)
+                    return
+                da, db = parse_answer(ra, counts, read_a), parse_answer(rb, counts, read_b)
+                yield Event("step", "comparing the two answers")
+                data = None
+                for ev in self._debate(question, da, db, a, b, labels, read_a, read_b):
+                    if isinstance(ev, Event):
+                        yield ev
+                    else:
+                        data = ev
+                yield Event("answer", data["intro"] or data["title"], [], f"Consensus · {a_name} + {b_name}", data)
+                return
+            # review: model A answers; model B checks every value against the cited pages
+            if session.agent is None or not session.structured:
+                session.agent = build_agent(self.library, a, True)
+                session.structured = True
+            elif session.agent.model is not a:
+                session.agent.model = a
+            session.model = a
+            import queue as _queue
+
+            q: _queue.Queue = _queue.Queue()
+            t = threading.Thread(target=self._run_agent, args=(session.agent, question, a_name, q), daemon=True)
+            t.start()
+            while True:
+                item = q.get()
+                if item[0] == "step":
+                    yield Event("step", item[1])
+                    continue
+                if item[0] == "error":
+                    raise item[2]
+                raw, read = item[2], item[3]
+                break
+            data = parse_answer(raw, counts, read)
+            yield Event("step", f"[{b_name}] checking the answer against the pages")
+            data = self._review(question, data, b, b_name)
+            yield Event("answer", data["intro"] or data["title"], [], f"{header} · checked by {b_name}", data)
+        except Exception as e:
+            yield Event("error", self._answer_error(role_name, e))
+
+    def _page_texts(self, refs) -> dict[tuple[str, int], str]:
+        out = {}
+        for r in refs:
+            key = (r["file"], r["page"]) if isinstance(r, dict) else tuple(r)
+            if key in out:
+                continue
+            try:
+                t, d = self.library.page_text(*key)
+                out[key] = (t + "\n" + (d or "")).strip()
+            except KeyError:
+                continue
+        return out
+
+    def _debate(self, question: str, da: dict, db: dict, a: Model, b: Model, labels: tuple[str, str],
+                read_a: set, read_b: set) -> Iterator["Event | dict"]:
+        """Diff two structured answers and settle every value that differs (roadmap Stage 9, steps 2-4).
+        Yields step Events, then the merged answer dict with an `agreement` block."""
+        diffs = diff_answers(da, db)
+        resolved, unresolved, agreed = [], [], []
+        merged = json.loads(json.dumps(da))
+        for d in diffs:
+            refs = [r for r in (d["a"].get("page"), d["b"].get("page")) if r]
+            texts = self._page_texts(refs)
+            verdict = None
+            history: list[str] = []
+            for rnd in range(1, 4):
+                yield Event("step", f"debating step {d['step']} ({d['what']}), round {rnd}")
+                votes = []
+                for m, lab in ((a, labels[0]), (b, labels[1])):
+                    prompt = debate_prompt(question, d, texts, history)
+                    try:
+                        reply = _json_blob(_model_text(m, prompt)) or {}
+                    except Exception as e:  # noqa: BLE001 - a model that can't answer gives no vote
+                        reply = {"error": _one_line(e)}
+                    votes.append((lab, reply, vote_supported(reply, d, texts)))
+                    history.append(f"{lab} chose version {reply.get('keep')} quoting {reply.get('quote')!r}")
+                backed = {v[1].get("keep") for v in votes if v[2]}
+                if len(backed) == 1:
+                    keep = backed.pop()
+                    lab = next(v for v in votes if v[2] and v[1].get("keep") == keep)
+                    verdict = (keep, lab[1].get("quote", ""), rnd)
+                    break
+            va, vb = d["a"]["show"], d["b"]["show"]
+            if verdict is None:
+                unresolved.append({"step": d["step"], "what": d["what"], "a": va, "b": vb,
+                                   "a_page": d["a"].get("page"), "b_page": d["b"].get("page")})
+                st = merged["steps"][d["step"] - 1] if d["step"] - 1 < len(merged["steps"]) else None
+                if st is not None:
+                    st["chips"] = (st.get("chips") or []) + [f"Models disagree: {va} vs {vb}"]
+                continue
+            keep, quote, rnd = verdict
+            chosen = va if keep == 1 else vb
+            resolved.append({"step": d["step"], "what": d["what"], "a": va, "b": vb, "chosen": chosen,
+                             "quote": quote, "rounds": rnd})
+            if keep == 2 and d["kind"] == "step":
+                i = d["step"] - 1
+                bs = d["b"]["raw"]
+                merged["steps"][i].update({k: bs[k] for k in ("text", "chips", "detail", "page", "unverified") if k in bs})
+            elif keep == 2 and d["kind"] == "value":
+                merged["value"] = db.get("value", merged.get("value", ""))
+        matched = {d["step"] for d in diffs}
+        for i, _ in enumerate(merged.get("steps", []), 1):
+            if i not in matched and i <= len(db.get("steps", [])):
+                agreed.append(i)
+        pages = lambda r: sorted(f"{f} p.{p}" for f, p in r)  # noqa: E731
+        merged["sources"] = list({(s["file"], s["page"]): s for s in da.get("sources", []) + db.get("sources", [])}.values())
+        merged["agreement"] = {"mode": "consensus", "models": list(labels), "read": [pages(read_a), pages(read_b)],
+                               "agreed": agreed, "resolved": resolved, "unresolved": unresolved,
+                               "notes": [f"{labels[1]} also listed: {s['title']}" for s in db.get("steps", [])[len(da.get("steps", [])):]][:3]}
+        yield merged
+
+    def _review(self, question: str, data: dict, b: Model, b_name: str) -> dict:
+        """Review mode: the second model checks each value against the cited page; a correction is applied
+        only when it quotes the page."""
+        refs = [s["page"] for s in data.get("steps", []) if s.get("page")]
+        texts = self._page_texts(refs)
+        out = json.loads(json.dumps(data))
+        prompt = review_prompt(question, data, texts)
+        try:
+            reply = _json_blob(_model_text(b, prompt)) or {}
+        except Exception as e:  # noqa: BLE001
+            out["agreement"] = {"mode": "review", "models": [b_name], "corrections": [],
+                                "notes": [f"{b_name} couldn't check the answer: {_one_line(e)}"]}
+            return out
+        done = []
+        for c in (reply.get("corrections") or [])[:10]:
+            if not isinstance(c, dict):
+                continue
+            n, old, new, quote = c.get("step"), str(c.get("old") or ""), str(c.get("new") or ""), str(c.get("quote") or "")
+            if not isinstance(n, int) or not 1 <= n <= len(out["steps"]) or not old or not new:
+                continue
+            st = out["steps"][n - 1]
+            page = st.get("page") and texts.get((st["page"]["file"], st["page"]["page"]), "")
+            if not page or not _quoted(quote, page) or new not in quote or old not in st["text"]:
+                continue
+            st["text"] = st["text"].replace(old, new)
+            st["chips"] = [ch.replace(old, new) for ch in st.get("chips", [])]
+            done.append({"step": n, "old": old, "new": new, "quote": quote})
+        out["agreement"] = {"mode": "review", "models": [b_name], "corrections": done, "notes": []}
+        return out
+
 
 # ===== SERVER =====
 # The HTML UI (ui/index.html, app.css, app.js) talks to Core through this small local HTTP API.
@@ -2875,33 +3684,6 @@ from urllib.parse import parse_qs, urlparse  # noqa: E402
 
 UI_FILES = {"index.html", "app.css", "app.js", "icons.svg"}
 TOKEN_HEADER = "X-SmolAgent-Token"
-
-# v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
-HTML_PRESETS = [
-    {"id": "both", "name": "Large + small model, two GPUs", "consensus": False, "need_gb": 27,
-     "desc": "Each card runs its own model, nothing is split, so both run at full speed.",
-     "thorough": _Q4, "quick": "qwen3:8b-q8_0", "ctx": 32768, "kv": "f16", "swap": False,
-     "gpus": "27B Q4 (18 GB) on card 1, 8B Q8 (9 GB) on card 2"},
-    {"id": "swap", "name": "Swap models, two GPUs", "consensus": False, "need_gb": 34,
-     "desc": "Only one model is in memory at a time. A diagnosis question loads the big 27B Q8. A quick "
-             "lookup unloads it and loads the 27B Q4 instead. Each switch takes a few seconds, longer on "
-             "a SATA drive.",
-     "thorough": _Q8, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": True,
-     "gpus": "Split over both cards, one model at a time"},
-    {"id": "long", "name": "Long context, two GPUs", "consensus": False, "need_gb": 46,
-     "desc": "Same 27B Q8 model, no small model. The freed memory lets it read about 4× more manual pages "
-             "at once.",
-     "thorough": _Q8, "quick": _Q8, "ctx": 131072, "kv": "q8_0", "swap": False,
-     "gpus": "27B Q8 (30 GB) + 128k context, over both cards"},
-    {"id": "card", "name": "One model, one GPU", "consensus": False, "need_gb": 22,
-     "desc": "Smaller 27B for a single 3090 or 4090.",
-     "thorough": _Q4, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": False, "gpus": "One card"},
-    {"id": "xchk", "name": "Dual model consensus, two GPUs", "consensus": True, "need_gb": 40,
-     "desc": "Two different models, one per card. Both research and answer, then debate any difference "
-             "until they agree.",
-     "thorough": _Q4, "quick": _Q4, "partner": "inkling-2-mini", "ctx": 32768, "kv": "f16", "swap": False,
-     "gpus": "Qwen 27B Q4 (18 GB) on card 1, Inkling (16 GB) on card 2"},
-]
 
 def _settable() -> dict[str, type]:
     out: dict[str, type] = {}
@@ -2929,12 +3711,32 @@ def state_dict(core: "Core", with_status: bool = True) -> dict:
         "notices": core.notices,
         "library": core.library_stats(),
         "manuals": core.library.page_counts(),
-        "keys": {p: bool(cloud_key(p)) for p in CLOUD_IDS},
+        "keys": {**{p: bool(cloud_key(p)) for p in CLOUD_IDS}, "brave": bool(web_key())},
+        "engine": {"installed": core.engine.installed_version(), "tested": ENGINE_PINNED,
+                   "running": core.engine.running(), "url": core.engine.url if core.engine.running() else None,
+                   "job": core.engine_job(), "models_dir": str(core.engine.models_dir())},
+        "load_times": dict(core.load_times),
     }
     if with_status:
         st = core.status()
         out["status"] = {"ok": st.ok, "text": st.text}
     return out
+
+
+def models_dict(core: "Core") -> dict:
+    """Installed models for Settings → Models: name, size, and whether it can call tools / see images."""
+    try:
+        base = core._base_url()
+        if base is None:
+            return {"models": [], "error": core.status().text}
+        out = []
+        for m in Models(base).installed():
+            caps = core._capabilities(base, m.name) or []
+            out.append({"name": m.name, "gb": round(m.size_bytes / 1e9, 1), "tools": "tools" in caps,
+                        "vision": "vision" in caps, "thinking": "thinking" in caps})
+        return {"models": out}
+    except Exception as e:
+        return {"models": [], "error": f"Couldn't list models: {_one_line(e)}"}
 
 
 def apply_settings_patch(s: Settings, patch: dict) -> Settings:
@@ -2953,8 +3755,19 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
             raise ValueError(f"{k} must be text")
         if want is list and v is not None and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
             raise ValueError(f"{k} must be a list of names")
+        if k in _CHOICES and v not in _CHOICES[k]:
+            raise ValueError(f"{k} must be one of: {', '.join(_CHOICES[k])}")
+        if k == "num_ctx" and not 2048 <= v <= 1048576:
+            raise ValueError("num_ctx must be between 2048 and 1048576")
         changes[k] = v
+    if any(k in PRESET_FIELDS for k in changes) and "preset" not in changes:
+        changes["preset"] = ""  # editing the custom setup leaves the preset (roadmap Decision 8)
     return replace(s, **changes)
+
+
+_CHOICES = {"provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
+            "check_mode": ("off", "review", "consensus"), "thorough_provider": ("local",) + CLOUD_IDS,
+            "quick_provider": ("local",) + CLOUD_IDS, "preset": ("",) + PRESET_IDS}
 
 
 class ChatRun:
@@ -3022,8 +3835,9 @@ class Chats:
             try:
                 for ev in self.core.ask(question, run.session, mode, structured=True):
                     if ev.kind == "step":
-                        if ev.text.startswith("searched "):
-                            searched.append(ev.text[len("searched "):].strip('"'))
+                        plain = re.sub(r"^\[[^\]]+\] ", "", ev.text)  # "[model] searched …" in a two-model check
+                        if plain.startswith("searched ") and plain[len("searched "):].strip('"') not in searched:
+                            searched.append(plain[len("searched "):].strip('"'))
                         run.push({"kind": "step", "text": ev.text})
                     elif ev.kind == "answer":
                         msg = {"who": "bot", "header": ev.header, "data": ev.data,
@@ -3058,6 +3872,73 @@ class Server:
         self.thread: threading.Thread | None = None
         self.chats = Chats(core)
         self.open_window: Callable[[str, str], None] | None = None  # set by main(): opens a pywebview window
+        self.pulls: dict[str, dict] = {}  # model name -> {done, total, status, error, finished}
+        self.engine_task: dict = {}  # {action, text, pct, error, finished}
+
+    # ---- background work for Settings (roadmap Stage 8) ----
+    def start_pull(self, name: str) -> str | None:
+        """Pull a model in the background. Returns an error text, or None when started."""
+        name = name.strip()
+        if not name or len(name) > 200 or any(c.isspace() for c in name):
+            return "Type a model name such as qwen3:8b."
+        if any(not p["finished"] for p in self.pulls.values()):
+            return "Another download is still running."
+        try:
+            models = self.core.models()
+        except EngineError as e:
+            return str(e)
+        job = {"done": 0, "total": 0, "status": "starting", "error": None, "finished": False}
+        self.pulls[name] = job
+
+        def run() -> None:
+            try:
+                for pr in models.pull(name):
+                    job.update(status=pr.status, done=max(job["done"], pr.completed), total=max(job["total"], pr.total))
+                self.core.model_pulled(name)
+            except Exception as e:  # shown next to the model in Settings
+                job["error"] = f"Download failed: {_one_line(e)}"
+            finally:
+                job["finished"] = True
+
+        threading.Thread(target=run, name=f"pull-{name}", daemon=True).start()
+        return None
+
+    def start_engine_task(self, action: str) -> str | None:
+        """install | update | start | restart the built-in engine in the background."""
+        if self.core.engine_job() or (self.engine_task and not self.engine_task.get("finished")):
+            return ENGINE_BUSY_TEXT.format(job=self.core.engine_job() or "busy")
+        task = {"action": action, "text": "Working…", "pct": None, "error": None, "finished": False}
+        self.engine_task = task
+
+        def progress(*a) -> None:
+            if len(a) == 1:
+                task.update(text=str(a[0]), pct=None)
+            else:
+                name, done, total = a[:3]
+                pct = int(done * 100 / total) if total else 0
+                task.update(text=f"Downloading {name}… {pct}%", pct=pct)
+
+        def run() -> None:
+            try:
+                if action == "install":
+                    ver = self.core.install_engine(progress, phase=progress)
+                    self.core.start_engine()
+                    task["text"] = f"Engine {ver} installed and running."
+                elif action == "update":
+                    task["text"] = f"Engine is at {self.core.update_engine(progress, phase=progress)}."
+                else:
+                    if action == "restart" and self.core.engine.running():
+                        self.core.engine.stop()
+                    self.core.start_engine()
+                    task["text"] = "Engine running."
+                self.core.preload_async()
+            except Exception as e:
+                task["error"] = _one_line(e)
+            finally:
+                task["finished"] = True
+
+        threading.Thread(target=run, name=f"engine-{action}", daemon=True).start()
+        return None
 
     def start(self) -> str:
         server = self
@@ -3091,7 +3972,10 @@ class Server:
                     if not self._authorised(q):
                         return self._json({"error": "forbidden"}, 403)
                     if url.path == "/api/state":
-                        return self._json(state_dict(server.core))
+                        return self._json({**state_dict(server.core), "engine_task": server.engine_task,
+                                           "pulls": server.pulls})
+                    if url.path == "/api/models":
+                        return self._json(models_dict(server.core))
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
                     if url.path == "/api/figure-for":
@@ -3100,6 +3984,19 @@ class Server:
                         near = (q.get("near") or [""])[0]
                         try:
                             got = find_figure(server.core.library, f, part, int(near) if near.isdigit() else None)
+                        except Exception as e:
+                            return self._json({"error": _one_line(e)}, 500)
+                        return self._json({"found": got})
+                    if url.path == "/api/locate":
+                        g = lambda k: (q.get(k) or [""])[0]  # noqa: E731
+                        page, item, fig = g("page"), g("item"), g("figure")
+                        if g("file") not in server.core.library.page_counts() or not page.isdigit():
+                            return self._json({"error": "no such page"}, 404)
+                        try:
+                            got = locate_part(server.core.library, g("file"), int(page), g("part")[:120],
+                                              g("text")[:600], int(item) if item.isdigit() else None,
+                                              int(fig) if fig.isdigit() else None,
+                                              vision=server.core.vision_locator())
                         except Exception as e:
                             return self._json({"error": _one_line(e)}, 500)
                         return self._json({"found": got})
@@ -3219,6 +4116,74 @@ class Server:
                     return self._json({"opened": True})
                 if url.path == "/api/chat/new":
                     return self._json({"chat": server.chats.get(None).id})
+                if not isinstance(body, dict):
+                    return self._json({"error": "expected an object"}, 400)
+                if url.path == "/api/preset":
+                    try:
+                        new = apply_html_preset(server.core.get_settings(), str(body.get("id") or ""))
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
+                    server.core.set_settings(new)
+                    server.core.preload_async()
+                    return self._json(state_dict(server.core, with_status=False))
+                if url.path == "/api/models/pull":
+                    err = server.start_pull(str(body.get("name") or ""))
+                    return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
+                if url.path == "/api/models/delete":
+                    name = str(body.get("name") or "")
+                    try:
+                        server.core.models().delete(name)
+                    except Exception as e:
+                        return self._json({"error": f"Couldn't delete {name}: {_one_line(e)}"}, 500)
+                    server.pulls.pop(name, None)
+                    return self._json(models_dict(server.core))
+                if url.path == "/api/models/use":
+                    name, which = str(body.get("name") or ""), body.get("role")
+                    if which not in ROLES or not name:
+                        return self._json({"error": "role must be thorough or quick"}, 400)
+                    new = apply_settings_patch(server.core.get_settings(),
+                                               {f"{which}_provider": "local", f"{which}_model": name})
+                    server.core.set_settings(new)
+                    server.core.preload_async()
+                    return self._json(state_dict(server.core, with_status=False))
+                if url.path.startswith("/api/engine/"):
+                    action = url.path.rsplit("/", 1)[1]
+                    if action not in ("install", "update", "start", "restart"):
+                        return self._json({"error": "not found"}, 404)
+                    err = server.start_engine_task(action)
+                    return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
+                if url.path == "/api/keys":
+                    prov, key = body.get("provider"), str(body.get("key") or "").strip()
+                    if prov == "brave":
+                        set_web_key(key)
+                        return self._json({"saved": True})
+                    if prov not in CLOUD_IDS:
+                        return self._json({"error": "unknown provider"}, 400)
+                    key = key or (cloud_key(prov) or "")
+                    if not key:
+                        return self._json({"error": "Paste a key first."}, 400)
+                    try:
+                        models = list_cloud_models(prov, key)
+                    except Exception as e:
+                        if is_auth_error(e) or "401" in str(e) or "403" in str(e):
+                            return self._json({"error": cloud_key_rejected_text(prov)}, 400)
+                        return self._json({"error": f"Couldn't reach {CLOUD_PROVIDERS[prov].label}: {_one_line(e)}"}, 502)
+                    try:
+                        set_cloud_key(prov, key)
+                    except Exception as e:
+                        return self._json({"error": f"Couldn't save the key: {_one_line(e)}"}, 500)
+                    return self._json({"saved": True, "models": models})
+                if url.path == "/api/ollama-test":
+                    base = str(body.get("url") or "").rstrip("/")
+                    if not re.match(r"^https?://[^\s/]+(:\d+)?$", base):
+                        return self._json({"error": "Use an address like http://localhost:11434"}, 400)
+                    try:
+                        r = requests.get(base + "/api/tags", timeout=5)
+                        r.raise_for_status()
+                        n = len(r.json().get("models", []))
+                    except Exception as e:
+                        return self._json({"error": f"No Ollama at {base}: {_one_line(e)}"}, 502)
+                    return self._json({"ok": True, "models": n})
                 if url.path == "/api/settings":
                     if not isinstance(body, dict):
                         return self._json({"error": "expected an object"}, 400)
@@ -4114,7 +5079,7 @@ def help_md(core: Core, key: str) -> str:
         full += "\n\n**On this PC:** " + ("; ".join(labels) if labels else "no NVIDIA GPU detected yet.")
     elif key == "presets":
         gb = _visible_vram_gb(core)
-        pick = default_roles(gb)
+        pick = PRESETS["A"] if gb >= 44 else default_roles(gb)  # the v0.2 UI still offers A/B/C (until Stage 14)
         name = ("A" if pick == PRESETS["A"] else
                 "27B Q4 one model" if pick == (_Q4, _Q4) else "8B one model")
         full += f"\n\n**On this PC:** {gb:.0f} GB of GPU memory in use. Recommended: {name}."

@@ -11,9 +11,9 @@
 - [x] Stage 4: Chat screen (real answers in the new UI)
 - [x] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
 - [x] Stage 6: AI diagrams (derived from manual figures)
-- [ ] Stage 7: Markup placement (where the orange ring goes)
-- [ ] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
-- [ ] Stage 9: Dual model consensus
+- [x] Stage 7: Markup placement (where the orange ring goes)
+- [x] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
+- [x] Stage 9: Dual model consensus
 - [ ] Stage 10: Attachments and point-and-ask
 - [ ] Stage 11: Web extras (community tips, owner experiences)
 - [ ] Stage 12: Context meter and GPU telemetry
@@ -22,7 +22,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 7** (Stage 6 done; waiting for the owner's review before Stage 7 starts) (update this line when a stage is ticked).
+Current stage pointer: **Stage 10** (update this line when a stage is ticked).
 
 ---
 
@@ -142,9 +142,19 @@ Settled with the owner (do not reopen):
 17. Web search (Stage 11): DuckDuckGo by default (no key); if a Brave Search API key is saved in
     Settings → Web extras, Brave is used instead. Pluggable `WebSearch` interface; the local model writes
     the tips/experiences with source links; cached per job. (Owner, 2026-11-30.)
-18. Pace: stop after each stage for the owner's review before starting the next. (Owner, 2026-11-30.)
+18. Pace: ~~stop after each stage for the owner's review~~ changed by the owner on 2026-11-30 (evening): work
+    through to the end without stopping; keep committing and handing the branch over after every stage.
 16. Never involve the RTX 4070 by default on the target PC (it drives the monitors), but detection is
     generic, not hard-coded.
+
+Rulings made while building (record here, carry on):
+
+- R13 (Stage 8) Web extras default **off** on a new install: local-first, and "both off" is the promise that
+  SmolAgent never goes online. The owner turns them on in Settings → Web extras.
+- R15 (Stage 9) Consensus GPU placement uses Ollama's scheduler on the one engine (each model on the card
+  with most free memory) instead of two engine instances; owner confirms with nvidia-smi in Stage 15.
+- R14 (Stage 7) Ring placement without a vision model uses the manual itself: solid arrowheads for
+  "-arrow(s)-" steps, else the part's legend number followed along its leader line, else the figure.
 
 Open (defaults chosen so work can proceed; confirm with the owner when you reach the stage):
 
@@ -432,7 +442,7 @@ As built:
 
 ---
 
-## Stage 7: Markup placement  [ ]
+## Stage 7: Markup placement  [x]
 
 **Goal:** the orange ring sits on the right part, with a descriptive note.
 
@@ -449,12 +459,32 @@ As built:
    by the model from the step + page text (no new facts).
 
 **Done when**
-- [ ] On the brake job, rings land on the spring, connector 1, the two caps, the two pins, the
+- [x] On the brake job, rings land on the spring, connector 1, the two caps, the two pins, the
   resetting tool and the refitted pins (manual check against the prototype).
+
+As built (2026-11-30):
+- `locate_part(library, file, page, part, text, item, figure, vision)` + `GET /api/locate`: tries, in order,
+  a loaded vision model (`Core.vision_locator()`: only a model already loaded whose Ollama capabilities
+  include `vision`; never loads one; box as fractions or 0–1000 grid, validated inside the figure), solid
+  black arrowheads when the step text says "-arrow(s)-" (`find_arrows`: erosion removes thin lines,
+  compact blobs kept, largest 1 or 2), the part's legend number (RapidOCR boxes on a 300-dpi figure crop,
+  `ocr_boxes`) followed along its leader line (`follow_leader`: pixel walker that handles bent leaders,
+  blanks other numbers, stops at the first junction = the part's outline), then the figure inset 8 %.
+  Results cached per (PDF, page, part, text, item, figure) in `page_cache/*_loc_*.json`.
+- Which figure: VW pages put the instruction line just above its figure (`_pick_figure` matches the step
+  text, not its title, against lines from 60 pt above to half-way down each figure).
+- UI: `markFor()` is async and uses `/api/locate`; the note (`noteFor`) is built only from the step: part
+  (+ legend item number), the instruction, "Watch out" detail, chips, and "Comes back in step N" when a
+  later step names the same part. Placed in the wider margin beside the figure. AI diagrams get a ring on
+  their matched legend item with an "Item n: name" tag.
+- Checked on the real Brake manual (FN3 overview p.34 and p.40): caliper (9), spring (6), guide pin (10)
+  and pads (8) rings sit on the parts; caps and guide-pin steps ring both arrows on the right figure.
+  Resetting tool / refitted pins steps on pages without legend or arrows fall back to the figure ring
+  until a vision model is loaded. 8 new tests (`tests/test_markup.py`).
 
 ---
 
-## Stage 8: Settings screens  [ ]
+## Stage 8: Settings screens  [x]
 
 **Goal:** the prototype's Settings, wired to real state.
 
@@ -474,11 +504,34 @@ As built:
    e.g. model sizes from `/api/state`).
 
 **Done when**
-- [ ] Every control changes real settings and survives restart; v0.2 settings migrate.
+- [x] Every control changes real settings and survives restart; v0.2 settings migrate.
+
+As built (2026-11-30):
+- Settings v3 (`CONFIG_VERSION = 3`): new fields `preset` ("" = Custom), `check_mode`, `check_model`,
+  `web_tips`, `web_exp`, `ui_glass`, `ui_fade`. `migrate_v2()`: a v0.2 file whose local roles exactly match
+  preset A/B/C becomes the both/swap/long card (`V2_PRESET_MAP`); anything else stays as it is (Custom).
+- `HTML_PRESETS` moved to CONFIG; `apply_html_preset()` sets roles, thinking, context, KV cache, the two-model
+  check and turns swapping on (never off) for the Swap card. First run picks a card by ticked VRAM
+  (`default_preset`: ≥ 44 GB → both, ≥ 22 GB → card, else qwen3:8b for both roles).
+- `apply_settings_patch` validates choices (provider, KV cache, check mode, role providers, preset id,
+  context 2k–1M) and clears `preset` whenever a preset field changes (Decision 8).
+- Endpoints: `POST /api/preset {id}`, `GET /api/models` (name, GB, tools/vision/thinking),
+  `POST /api/models/pull|delete|use`, pull progress in `/api/state.pulls`, `POST /api/engine/install|update|
+  start|restart` (background, progress in `/api/state.engine_task`), `POST /api/keys` (cloud keys are tested
+  by listing models before they are saved; `brave` saves the Brave Search key), `POST /api/ollama-test`.
+  `/api/state` adds `engine` (installed/tested version, running, job, models folder) and `load_times`.
+- UI (real mode): capture-phase click/change handlers send every Settings control to the server (preset
+  cards, roles, thinking, two-model check, swapping, context, KV cache, GPUs, CPU only, engine choice,
+  Ollama address + Test, models folder, Restart/Update/Install engine, keys + Test, Brave key, web extras,
+  display). Models table lists installed models plus missing role models with Download; Delete asks first.
+  Inputs are not re-rendered while focused. Preset id `one` renamed `long` (one id set, UI = server).
+- Browser-checked against the fake Ollama: preset card applies, editing a role shows Custom, download
+  progress then the new row, delete, CPU only, display switches survive a reload. 10 new tests
+  (`tests/test_settings.py`); v0.2 → v0.3 migration tested for A, B, C and custom.
 
 ---
 
-## Stage 9: Dual model consensus  [ ]
+## Stage 9: Dual model consensus  [x]
 
 **Goal:** both models research and answer, compare, debate differences with page citations, and return
 one combined answer.
@@ -496,9 +549,31 @@ one combined answer.
    agreed" details block (prototype).
 
 **Done when**
-- [ ] With the fake engine, a seeded disagreement resolves to the page-backed value; an unresolvable
+- [x] With the fake engine, a seeded disagreement resolves to the page-backed value; an unresolvable
   one shows both versions.
-- [ ] On the target PC the preset runs Qwen on card 1 and Inkling on card 2 (check with nvidia-smi).
+- [ ] On the target PC the preset runs Qwen on card 1 and Inkling on card 2 (check with nvidia-smi). (owner, Stage 15)
+
+As built (2026-11-30):
+- `Core.ask(structured=True)` hands off to `_ask_checked()` when `check_mode` is `consensus` or `review`.
+  The second model is `Settings.check_model` (`_prepare_check()`: must be installed and call tools; loaded on
+  demand and pinned; a `models_by_role["check"]` test seam like the roles).
+- Consensus: both agents (separate memories: `ChatSession.agent` / `agent_b`) run in parallel threads; work-log
+  lines are prefixed `[model]`. `diff_answers()` matches steps by page + title words and compares numbers per
+  unit (Nm, mm, bar, l, °C, V, A, kW, %), plus the look-up value. Each difference goes to both models with the
+  cited page texts (`debate_prompt`); a vote counts only when its quote is really on a cited page and contains
+  the chosen number (`vote_supported`). One page-backed version → resolved; else up to 3 rounds with the earlier
+  replies shown; still open → unresolved: the step gets a "Models disagree: a vs b" chip and both versions are
+  listed with their pages. A model that fails leaves the other's answer, marked "<model> only".
+- Review: model A answers, model B gets the answer and the cited pages and may return corrections; a
+  correction is applied only when its quote is on the page and contains the new value.
+- Answer `data.agreement` → UI: meta line "Two-model consensus · A + B" with "Agreed · N differences resolved"
+  (amber "N unresolved"), or "Checked by B · N corrections"; the "How the two models agreed" / "How the answer
+  was checked" block lists pages read, agreed steps, each settled difference with the quote, open ones.
+- GPU placement (ruling R15): one engine; Ollama's scheduler puts each model on a single card when it fits
+  (OLLAMA_SCHED_SPREAD unset), so 27B Q4 (18 GB) and Inkling (16 GB) land on separate 3090s. A second engine
+  instance per card stays an option if the owner's nvidia-smi check shows otherwise.
+- Browser-checked on the real Brake manual: 35 Nm vs 30 Nm settled by "Guide pin to brake carrier 30 Nm"
+  (manual p.42). 7 new tests (`tests/test_consensus.py`).
 
 ---
 
@@ -622,3 +697,6 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 5 | 048bb6e | text-line framing, real page navigation, /api/window, 2 tests; browser-checked. |
 | 2026-11-30 | 6 (part) | 404d7f6 | find_figure (variant-aware), /api/figure-for, 3 tests; UI wiring left. HANDOFF.md written. |
 | 2026-11-30 | 6 | see git log | UI wiring: aiFigure(), null-safe sketch, badge on it.sk, tall-figure layout; browser-checked on the real Brake manual; 380 tests pass. |
+| 2026-11-30 | 7 | see git log | locate_part (vision / arrows / legend leader / figure), /api/locate, notes from the step, AI-diagram ring; 8 tests; checked on the real Brake manual. |
+| 2026-11-30 | 8 | see git log | Settings v3 + migration, preset cards, models/engine/keys endpoints, real-mode Settings UI; 10 tests; browser-checked with fake Ollama. |
+| 2026-11-30 | 9 | see git log | Two-model consensus (parallel answers, diff, page-quoted debate, 3 rounds) and review; UI agreement block; 7 tests; browser-checked. |

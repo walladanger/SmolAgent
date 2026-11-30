@@ -343,10 +343,11 @@ def test_core_applies_gpus_and_default_roles(tmp_home, monkeypatch):
     core.start_engine()
     assert seen == ["GPU-aaa,GPU-bbb"] and core.gpus() == found["gpus"]
     s = core.get_settings()
-    assert app.role(s, "thorough")[1] == "qwen3.8:27b-q8_0" and app.role(s, "quick")[1] == "qwen3:8b"
+    assert app.role(s, "thorough")[1] == "qwen3.8:27b-q4_K_M" and app.role(s, "quick")[1] == "qwen3:8b-q8_0"
+    assert s.preset == "both"
     assert s.roles_set is True
     saved = json.loads((app.data_dir() / "config.json").read_text())
-    assert saved["roles_set"] is True and saved["thorough_model"] == "qwen3.8:27b-q8_0"
+    assert saved["roles_set"] is True and saved["thorough_model"] == "qwen3.8:27b-q4_K_M"
     assert saved["gpus"] == ["GPU-aaa", "GPU-bbb"]
     assert len(core.notices) == 1
     found["gpus"] = _fake_gpus("aaa", "bbb", "ccc")
@@ -588,7 +589,7 @@ def test_core_starts_from_v1_config(tmp_home, monkeypatch):
     assert s.pdf_folder == "D:/Manuals" and s.theme == "Ocean" and s.num_ctx == 32768 and s.provider == "engine"
     assert core.status() == Status(False, "Add your Anthropic (Claude) API key in Settings.")
     saved = json.loads((tmp_home / "config.json").read_text())
-    assert saved["config_version"] == 2 and saved["pdf_folder"] == "D:/Manuals" and "cloud_model" not in saved
+    assert saved["config_version"] == 3 and saved["pdf_folder"] == "D:/Manuals" and "cloud_model" not in saved
 
 
 # ---- Task 5 fix round 1: :latest canonicalisation, preload/ask serialisation, both_fit reset ----

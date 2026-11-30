@@ -77,10 +77,10 @@ const S={view:'chat',webTips:true,webExp:true,refs:[],pointing:false,glass:true,
 gpus:[{id:'a',name:'NVIDIA GeForce RTX 3090',vram:24,pcie:'4.0 x8',disp:false,on:true},{id:'b',name:'NVIDIA GeForce RTX 3090',vram:24,pcie:'4.0 x8',disp:false,on:true},{id:'c',name:'NVIDIA GeForce RTX 4070',vram:12,pcie:'4.0 x1',disp:true,on:false}],cpu:false,
 models:[{n:'qwen3.8:27b-q8_0',gb:30,have:true,tools:true},{n:'qwen3:8b',gb:5.2,have:true,tools:true},{n:'qwen3:8b-q8_0',gb:8.9,have:true,tools:true},{n:'qwen3.8:27b-q4_K_M',gb:18,have:true,tools:true},{n:'inkling-2-mini',gb:16,have:false,tools:true}],
 roles:{thorough:{prov:'local',model:'qwen3.8:27b-q4_K_M',think:true,load:7.8},quick:{prov:'local',model:'qwen3:8b-q8_0',think:false,load:2.1}},preset:'both',check:{mode:'off',model:'inkling-2-mini'},swap:false,ctx:32768,kv:'f16',
-engine:'builtin',url:'http://localhost:11434',keys:{anthropic:'',openai:'',gemini:''},conn:{},dl:{},wiz:0,lib:false};
+engine:'builtin',url:'http://localhost:11434',mdir:'C:\\Users\\Warwick\\AppData\\Local\\SmolAgent\\models',keys:{anthropic:'',openai:'',gemini:''},conn:{},dl:{},wiz:0,lib:false};
 const PRESETS=[{id:'both',nm:'Large + small model, two GPUs',ds:'Each card runs its own model, nothing is split, so both run at full speed.',t:'qwen3.8:27b-q4_K_M',q:'qwen3:8b-q8_0',need:27,gpus:'27B Q4 (18 GB) on card 1, 8B Q8 (9 GB) on card 2'},
 {id:'swap',nm:'Swap models, two GPUs',ds:'Only one model is in memory at a time. A diagnosis question loads the big 27B Q8. A quick lookup unloads it and loads the 27B Q4 instead. Each switch takes a few seconds, longer on a SATA drive.',t:'qwen3.8:27b-q8_0',q:'qwen3.8:27b-q4_K_M',need:34,swap:true,gpus:'Split over both cards, one model at a time'},
-{id:'one',nm:'Long context, two GPUs',ds:'Same 27B Q8 model, no small model. The freed memory lets it read about 4× more manual pages at once.',t:'qwen3.8:27b-q8_0',q:'qwen3.8:27b-q8_0',need:46,ctx:131072,kv:'q8_0',gpus:'27B Q8 (30 GB) + 128k context, over both cards'},
+{id:'long',nm:'Long context, two GPUs',ds:'Same 27B Q8 model, no small model. The freed memory lets it read about 4× more manual pages at once.',t:'qwen3.8:27b-q8_0',q:'qwen3.8:27b-q8_0',need:46,ctx:131072,kv:'q8_0',gpus:'27B Q8 (30 GB) + 128k context, over both cards'},
 {id:'xchk',nm:'Dual model consensus, two GPUs',ds:'Two different models, one per 3090. Both research and answer, then debate any difference until they agree.',t:'qwen3.8:27b-q4_K_M',q:'qwen3.8:27b-q4_K_M',c:'inkling-2-mini',need:40,gpus:'Qwen 27B Q4 (18 GB) on card 1, Inkling (16 GB) on card 2'},
 {id:'card',nm:'One model, one GPU',ds:'Smaller 27B for a single 3090 or 4090.',t:'qwen3.8:27b-q4_K_M',q:'qwen3.8:27b-q4_K_M',need:22,gpus:'One card'}];
 const vram=()=>S.cpu?0:S.gpus.filter(g=>g.on).reduce((a,g)=>a+g.vram,0);
@@ -108,6 +108,10 @@ return `<div class="role"><div class="rn"><b>${r==='thorough'?'Thorough':'Quick'
 <select data-rprov="${r}" aria-label="${r} provider"><option value="local"${!cloud?' selected':''}>This PC</option><option value="anthropic"${R.prov==='anthropic'?' selected':''}>Anthropic</option><option value="openai"${R.prov==='openai'?' selected':''}>OpenAI</option><option value="gemini"${R.prov==='gemini'?' selected':''}>Google Gemini</option></select>
 <select data-rmodel="${r}" aria-label="${r} model">${opts.length?opts.map(o=>`<option${o===R.model?' selected':''}>${esc(o)}</option>`).join(''):'<option>Test a key first</option>'}</select>
 <div class="st">${cloud?'':`<label class="toggle"><input type="checkbox" data-think="${r}" ${R.think?'checked':''}>Thinking</label>`}${st}</div></div>`};
+const engTag=()=>{if(DEMO)return '<span class="tag ok" style="align-self:flex-start">Running · Ollama v0.40.9 · 2 GPUs</span>';const e=(S.real&&S.real.engine)||{},t=S.real&&S.real.engine_task;const on=S.gpus.filter(g=>g.on).length;
+  if(e.job)return `<span class="tag warn" style="align-self:flex-start">${esc(e.job)}… ${t&&!t.finished?esc(t.text):''}</span>`;
+  if(!e.installed)return `<span class="tag bad" style="align-self:flex-start">Not installed</span><span role="button" tabindex="0" class="tag acc" id="engInstall" style="align-self:flex-start;cursor:pointer">Install engine</span>`;
+  return `<span class="tag ${e.running?'ok':'warn'}" style="align-self:flex-start">${e.running?'Running':'Stopped'} · Ollama ${esc(e.installed)} · ${S.cpu?'CPU only':on+' GPU'+(on===1?'':'s')}</span>`};
 const SECS=[['models','Models','models'],['gpus','GPUs','chip'],['engine','Engine','engine'],['cloud','Cloud','cloud'],['web','Web extras','book'],['display','Display','panel']];
 const renderCfg=()=>{$('#side').innerHTML=SECS.map(([k,t,i])=>`<a href="#config" data-sec="${k}" aria-current="${S.sec===k}">${ic(i)}${t}</a>`).join('')+`<a href="#setup" data-v="setup">${ic('wrench')}Run setup again</a>`;
 let h='';
@@ -118,16 +122,16 @@ if(S.sec==='models')h=`<div class="sec"><header><h2>Models</h2><p>Pick a preset,
 <div class="row"><div>${lab('swap','Model swapping')}</div><div class="ctl"><label class="toggle"><input type="checkbox" id="swapT" ${S.swap?'checked':''}>${S.swap?'On':'Off'}</label><span style="color:var(--mute);font-size:13px">Last loads: Thorough ${S.roles.thorough.load} s, Quick ${S.roles.quick.load} s</span></div></div>
 <details class="row" style="display:block"><summary style="cursor:pointer;font-weight:600">Advanced</summary><div class="row" style="border:0"><div>${lab('ctx','Context')}</div><div class="ctl"><input type="number" id="ctx" value="${S.ctx}" step="1024" min="4096" style="width:140px"><span style="color:var(--mute)">tokens</span></div></div>
 <div class="row"><div><div class="lab"><div><b>KV cache</b><small>q8_0 halves the memory the context uses.</small></div></div></div><div class="ctl"><label class="toggle"><input type="radio" name="kv" value="f16" ${S.kv==='f16'?'checked':''}>f16 (default)</label><label class="toggle"><input type="radio" name="kv" value="q8_0" ${S.kv==='q8_0'?'checked':''}>q8_0</label></div></div></details></div>
-<div class="box sec"><b>Models on this PC</b><div style="overflow-x:auto"><table class="mdl"><thead><tr><th>Name</th><th>Size</th><th>Tools</th><th></th></tr></thead><tbody>${S.models.map(m=>`<tr><td><code>${esc(m.n)}</code></td><td class="n">${m.gb} GB</td><td>${m.tools?'Yes':'No'}</td><td class="ctl" style="justify-content:flex-end">${m.have?`<button type="button" data-use="thorough" data-m="${esc(m.n)}">Use for Thorough</button><button type="button" data-use="quick" data-m="${esc(m.n)}">Use for Quick</button>`:(S.dl[m.n]!=null?`<span class="bar"><i style="width:${S.dl[m.n]}%"></i></span>`:`<button type="button" data-dl="${esc(m.n)}">Download</button>`)}</td></tr>`).join('')}</tbody></table></div>
+<div class="box sec"><b>Models on this PC</b><div style="overflow-x:auto"><table class="mdl"><thead><tr><th>Name</th><th>Size</th><th>Tools</th><th></th></tr></thead><tbody>${S.models.map(m=>`<tr><td><code>${esc(m.n)}</code></td><td class="n">${m.gb!=null?m.gb+' GB':'?'}</td><td>${m.tools?'Yes':'No'}</td><td class="ctl" style="justify-content:flex-end">${m.have?`<button type="button" data-use="thorough" data-m="${esc(m.n)}">Use for Thorough</button><button type="button" data-use="quick" data-m="${esc(m.n)}">Use for Quick</button><button type="button" data-del="${esc(m.n)}" title="Delete this model from disk">Delete</button>`:(S.dl[m.n]!=null?`<span class="bar"><i style="width:${S.dl[m.n]}%"></i></span>`:`<button type="button" data-dl="${esc(m.n)}">Download</button>`)}</td></tr>`).join('')}</tbody></table></div>
 <div class="ctl"><input type="text" id="pullName" placeholder="qwen3:8b or hf.co/unsloth/Qwen3.8-27B-GGUF:Q8_0" style="flex:1"><button type="button" id="pullBtn">Download</button></div></div></div>`;
 if(S.sec==='gpus')h=`<div class="sec"><header><h2>GPUs</h2><p>Ticked cards are the only ones the engine uses.</p></header><div class="box sec">${lab('gpus','Use these GPUs')}${gpuList()}</div></div>`;
 if(S.sec==='engine')h=`<div class="sec"><header><h2>Engine</h2><p>Where questions are answered on this PC.</p></header><div class="box sec">${lab('engine','Engine')}<div class="cards">
-<button type="button" class="card${S.engine==='builtin'?' sel':''}" data-eng="builtin"><span class="nm">Built-in engine</span><span class="ds">Managed for you, hidden, on port 11435.</span><span class="tag ok" style="align-self:flex-start">Running · Ollama v0.40.9 · 2 GPUs</span></button>
+<button type="button" class="card${S.engine==='builtin'?' sel':''}" data-eng="builtin"><span class="nm">Built-in engine</span><span class="ds">Managed for you, hidden, on port 11435.</span>${engTag()}</button>
 <button type="button" class="card${S.engine==='own'?' sel':''}" data-eng="own"><span class="nm">My own Ollama</span><span class="ds">Use an Ollama you already run.</span><span class="tag" style="align-self:flex-start">GPU settings do not apply</span></button></div>
-${S.engine==='own'?`<div class="row"><div><div class="lab"><div><b>Ollama address</b><small>Usually http://localhost:11434</small></div></div></div><div class="ctl"><input type="text" id="url" value="${esc(S.url)}" style="flex:1"><button type="button" id="urlT">Test</button></div></div>`:`<div class="row"><div><div class="lab"><div><b>Models folder</b><small>Where the engine keeps downloaded models.</small></div></div></div><div class="ctl"><input type="text" value="C:\\Users\\Warwick\\AppData\\Local\\SmolAgent\\models" style="flex:1" aria-label="Models folder"></div></div>
-<div class="row"><div><div class="lab"><div><b>Engine version</b><small>Update installs the newest Ollama, which may be newer than the tested v0.40.9.</small></div></div></div><div class="ctl"><button type="button" data-t="Engine restarted">Restart</button><button type="button" data-t="Checking for a newer Ollama…">Update</button></div></div>`}</div></div>`;
+${S.engine==='own'?`<div class="row"><div><div class="lab"><div><b>Ollama address</b><small>Usually http://localhost:11434</small></div></div></div><div class="ctl"><input type="text" id="url" value="${esc(S.url)}" style="flex:1"><button type="button" id="urlT">Test</button></div></div>`:`<div class="row"><div><div class="lab"><div><b>Models folder</b><small>Where the engine keeps downloaded models.</small></div></div></div><div class="ctl"><input type="text" id="mdir" value="${esc(S.mdir)}" style="flex:1" aria-label="Models folder"></div></div>
+<div class="row"><div><div class="lab"><div><b>Engine version</b><small>Update installs the newest Ollama, which may be newer than the tested v0.40.9.</small></div></div></div><div class="ctl"><button type="button" id="engRestart" data-t="Engine restarted">Restart</button><button type="button" id="engUpdate" data-t="Checking for a newer Ollama…">Update</button>${S.engMsg?`<span style="color:var(--mute);font-size:13px">${esc(S.engMsg)}</span>`:''}</div></div>`}</div></div>`;
 if(S.sec==='cloud')h=`<div class="sec"><header><h2>Cloud</h2><p>Optional. A role set to a cloud model sends questions and manual excerpts to that company.</p></header><div class="box sec">${lab('keys','API keys')}${[['anthropic','Anthropic (Claude)'],['openai','OpenAI'],['gemini','Google Gemini']].map(([k,t])=>`<div class="row"><div><b>${t}</b>${S.conn[k]?`<small class="tag ok" style="display:inline-block;margin-left:6px">Connected · ${S.conn[k].length} models</small>`:''}</div><div class="ctl"><input type="password" data-key="${k}" placeholder="Paste API key" value="${esc(S.keys[k])}" style="flex:1" aria-label="${t} API key"><button type="button" data-test="${k}">Test</button></div></div>`).join('')}</div></div>`;
-if(S.sec==='web')h=`<div class="sec"><header><h2>Web extras</h2><p>Extra context from the internet, shown under each step when you press Expand. The manual stays the authority. With both off, SmolAgent never goes online.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Community tips</b><small>Tips and tricks from DIY guides and parts suppliers, with a link to each source. Shown in a blue box marked “not in the manual”.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wTips" ${S.webTips?'checked':''}>${S.webTips?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Owner experiences</b><small>What owners report from doing the job themselves, gathered from forums, with links. Shown in a purple box.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wExp" ${S.webExp?'checked':''}>${S.webExp?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>How it works</b><small>A web search runs once per job, after the manual answer, and the results are kept with the chat. Your question goes to the search provider; your manuals and files never do.</small></div></div></div><div class="ctl"></div></div></div></div>`;
+if(S.sec==='web')h=`<div class="sec"><header><h2>Web extras</h2><p>Extra context from the internet, shown under each step when you press Expand. The manual stays the authority. With both off, SmolAgent never goes online.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Community tips</b><small>Tips and tricks from DIY guides and parts suppliers, with a link to each source. Shown in a blue box marked “not in the manual”.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wTips" ${S.webTips?'checked':''}>${S.webTips?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Owner experiences</b><small>What owners report from doing the job themselves, gathered from forums, with links. Shown in a purple box.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wExp" ${S.webExp?'checked':''}>${S.webExp?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Brave Search API key</b><small>Optional. Without a key SmolAgent searches DuckDuckGo; with one it uses Brave Search.</small></div></div></div><div class="ctl"><input type="password" id="braveKey" placeholder="${S.keys.brave?'Saved · paste to replace':'Paste Brave API key'}" style="flex:1" aria-label="Brave Search API key"><button type="button" id="braveSave">Save</button></div></div><div class="row"><div><div class="lab"><div><b>How it works</b><small>A web search runs once per job, after the manual answer, and the results are kept with the chat. Your question goes to the search provider; your manuals and files never do.</small></div></div></div><div class="ctl"></div></div></div></div>`;
 if(S.sec==='display')h=`<div class="sec"><header><h2>Display</h2><p>How the chat looks.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Glass chat bar</b><small>The message box floats over the chat with a frosted, see-through background, and the chat scrolls under it. Turn off for a solid bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="glassT" ${S.glass?'checked':''}>${S.glass?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Fade at the top of the chat</b><small>Messages blur out as they scroll under the title bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="fadeT" ${S.fade?'checked':''}>${S.fade?'On':'Off'}</label></div></div></div></div>`;
 $('#cfgBox').innerHTML=h};
 const LIB=[['Body_Exterior.pdf',412,96],['Body_Interior.pdf',388,71],['Engine_Mechanical.pdf',521,130],['Engine_Electrical.pdf',466,88],['Fuel_Injection_Ignition.pdf',302,64],['Brakes.pdf',244,57],['Suspension_Steering.pdf',318,79],['Wiring_Diagrams.pdf',890,860]];
@@ -147,8 +151,9 @@ const needRow=(k,n)=>{const T=k.tools.filter(t=>(t[2]||[]).includes(n)),F=k.fix.
 const needBtn=(k,n,id)=>{const r=needRow(k,n);if(!r)return '';const c=k.tools.filter(t=>(t[2]||[]).includes(n)).length+k.fix.filter(f=>f[3]===n).reduce((x,f)=>x+f[0],0);const o=S.needOpen===id;return `<span class="needw"><button type="button" class="needb" data-need="${id}" aria-expanded="${o}" title="Tools and fasteners for this step">${ic('wrench')}<span>${c}</span></button>${o?`<span class="needp" role="dialog" aria-label="Tools and fasteners for step ${n}">${r}</span>`:''}</span>`};
 const kitBox=(k,mi)=>`<details class="kit" ${S.kitMin?'':'open'}><summary><b>Tools and fasteners</b> <span>${k.fix.reduce((a,f)=>a+f[0],0)} fasteners · ${k.tools.length} tools</span></summary><div class="kitg"><div><h4>Tools</h4><ul>${k.tools.map(([t,w])=>`<li><b>${esc(t)}</b><span>${esc(w)}</span></li>`).join('')}</ul></div><div><h4>Fasteners and clips</h4><table class="kt"><thead><tr><th>Qty</th><th>Type</th><th>Note</th><th>Step</th></tr></thead><tbody>${k.fix.map(([q,t,n,st,pg])=>`<tr><td class="n">${q}×</td><td>${esc(t)}</td><td>${esc(n)}</td><td><button type="button" class="kstep" data-open="pg:${pg}" data-raw="1">${st} · p.${PAGES[pg].pg}</button></td></tr>`).join('')}</tbody></table></div></div></details>`;
 const srcBtn=pg=>pg?`<button type="button" class="srcb" data-open="pg:${pg}" data-raw="1" title="Open the manual page without the AI markup">Source · ${PAGES[pg].doc.replace('.pdf','')} p.${PAGES[pg].pg}</button>`:'';
-const metaLine=a=>`<div class="meta"><span class="tag acc">${a.badge||(a.kind==='howto'?'How-to':a.kind==='diag'?'Diagnosis':'Lookup')}</span>${S.check.mode==='consensus'?`<span class="tag">Two-model consensus</span><code>${esc(S.roles.thorough.model)}</code><span>+</span><code>${esc(S.check.model)}</code>`:`<span class="tag">${a.role}</span><code>${a.model}</code><span>thinking ${a.think?'on':'off'}</span>`}<span>· ${a.secs} s</span>${S.check.mode==='review'?`<span class="tag ok">Checked by ${esc(S.check.model)} · 1 correction</span>`:S.check.mode==='consensus'?'<span class="tag ok">Agreed · 1 difference resolved</span>':''}</div>`;
-const srcs=a=>`${a.kind!=='look'&&S.check.mode==='consensus'?`<details class="how" open><summary>How the two models agreed</summary><ul>${a.agree?a.agree.map(x=>`<li>${esc(x)}</li>`).join('')+'</ul></details>':`<li>Both searched on their own: Qwen read 4 pages, Inkling read 5.</li><li>They agreed on steps 1, 3, 4 and 5, and the pages back them.</li><li>Step 2 differed. Inkling said 3.5 Nm (p.173), Qwen said 2.0 Nm (p.174). Round 1: p.173 covers cars built to 01/2011, p.174 from 01/2011. Both agreed 2.0 Nm for this car.</li></ul></details>`}`:''}<details class="how"><summary>How it found this</summary><ul>${a.searched.map(s=>`<li>Searched "${esc(s)}"</li>`).join('')}<li>Read ${a.sources.length} page${a.sources.length>1?'s':''} and marked up the diagrams</li></ul></details>`;
+const metaLine=a=>{const cm=a.check??S.check.mode,m1=a.models?a.models[0]:S.roles.thorough.model,m2=a.models?(a.models[1]||a.models[0]):S.check.model;
+return `<div class="meta"><span class="tag acc">${a.badge||(a.kind==='howto'?'How-to':a.kind==='diag'?'Diagnosis':'Lookup')}</span>${cm==='consensus'?`<span class="tag">Two-model consensus</span><code>${esc(m1)}</code><span>+</span><code>${esc(m2)}</code>`:`<span class="tag">${a.role}</span><code>${a.model}</code><span>thinking ${a.think?'on':'off'}</span>`}<span>· ${a.secs} s</span>${cm==='review'?`<span class="tag ok">Checked by ${esc(m2)} · ${a.nfix??1} correction${(a.nfix??1)===1?'':'s'}</span>`:cm==='consensus'?`<span class="tag ${a.unres?'warn':'ok'}">${esc(a.agreeTag||'Agreed · 1 difference resolved')}</span>`:''}</div>`};
+const srcs=a=>`${(a.check??S.check.mode)!=='off'&&(a.agree||(a.kind!=='look'&&S.check.mode==='consensus'))?`<details class="how" open><summary>${(a.check??S.check.mode)==='review'?'How the answer was checked':'How the two models agreed'}</summary><ul>${a.agree?a.agree.map(x=>`<li>${esc(x)}</li>`).join('')+'</ul></details>':`<li>Both searched on their own: Qwen read 4 pages, Inkling read 5.</li><li>They agreed on steps 1, 3, 4 and 5, and the pages back them.</li><li>Step 2 differed. Inkling said 3.5 Nm (p.173), Qwen said 2.0 Nm (p.174). Round 1: p.173 covers cars built to 01/2011, p.174 from 01/2011. Both agreed 2.0 Nm for this car.</li></ul></details>`}`:''}<details class="how"><summary>How it found this</summary><ul>${a.searched.map(s=>`<li>Searched "${esc(s)}"</li>`).join('')}<li>Read ${a.sources.length} page${a.sources.length>1?'s':''} and marked up the diagrams</li></ul></details>`;
 const renderAns=(a,mi)=>{if(a.kind==='look')return `<article class="ans">${metaLine(a)}<h3>${esc(a.title)}</h3><div class="big">${a.value}</div><p>${esc(a.d)}</p>${a.pg?`<ol class="steps"><li class="step${S.sel===mi+'-0'?' sel':''}" data-sid="${mi}-0" data-open="pg:${a.pg}" data-mk="${mi}-0"><span class="num">p</span><span class="stxt"><b>${PAGES[a.pg].title}</b><span class="chips">${srcBtn(a.pg)}</span></span>${thumb(a)}</li></ol>`:''}${srcs(a)}</article>`;
 const n=a.items.length,d=a.items.filter((_,i)=>S.done.has(mi+'-'+i)).length;
 return `<article class="ans">${metaLine(a)}<h3>${esc(a.title)}</h3><p>${esc(a.intro)}</p>${a.kit?kitBox(a.kit,mi):''}<div class="meta" style="margin:0"><span>${d} of ${n} ${a.kind==='diag'?'checked':'done'}</span></div><div class="prog"><i style="width:${n?d/n*100:0}%"></i></div>
@@ -216,6 +221,8 @@ if(t.matches('li.step')){S.sel=d.sid;const it=findItem(d.sid);renderMsgs();openV
 if(d.preset){setPreset(d.preset);S.view==='setup'?renderWiz():renderCfg();pill();return}
 if(d.eng){S.engine=d.eng;S.view==='setup'?renderWiz():renderCfg();return}
 if(d.dl){download(d.dl);renderCfg();return}
+if(d.del){S.models=S.models.filter(m=>m.n!==d.del);toast(d.del+' deleted');renderCfg();return}
+if(t.id==='braveSave'){toast('Brave key saved');return}
 if(d.use){Object.assign(S.roles[d.use],{prov:'local',model:d.m});S.preset='custom';toast(`${d.use==='thorough'?'Thorough':'Quick'} now uses ${d.m}`);renderCfg();return}
 if(d.test){const k=d.test,v=$(`[data-key=${k}]`).value.trim();if(!v){toast('Paste a key first');return}S.keys[k]=v;toast('Testing…');setTimeout(()=>{S.conn[k]=k==='anthropic'?['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']:['sample-model-a','sample-model-b'];toast('Connected');renderCfg()},700);return}
 if(d.t){toast(d.t);return}
@@ -323,15 +330,66 @@ addEventListener('hashchange',()=>setView(location.hash.slice(1)));
 const TOKEN=new URLSearchParams(location.search).get('t');
 const DEMO=!TOKEN||new URLSearchParams(location.search).has('demo');
 const api=async(path,opt={})=>{const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json','X-SmolAgent-Token':TOKEN||'',...(opt.headers||{})}});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j};
-const PRESET_IDS={both:'both',swap:'swap',long:'one',card:'card',xchk:'xchk'};
+const PRESET_IDS={both:'both',swap:'swap',long:'long',card:'card',xchk:'xchk'};
 const applyState=st=>{const s=st.settings;S.real=st;
 if(st.status)S.status=st.status;
 S.gpus=st.gpus.map(g=>({id:g.uuid,name:g.name,vram:g.vram_gb,pcie:g.pcie,disp:g.display,on:g.on}));S.cpu=s.cpu_only;
 S.ctx=s.num_ctx;S.kv=s.kv_cache;S.swap=s.swapping;S.engine=s.provider==='engine'?'builtin':'own';S.url=s.ollama_url;
 S.roles.thorough={...S.roles.thorough,prov:s.thorough_provider,model:s.thorough_model,think:s.thorough_think};
 S.roles.quick={...S.roles.quick,prov:s.quick_provider,model:s.quick_model,think:s.quick_think};
-S.notices=st.notices;Object.keys(st.keys||{}).forEach(k=>S.keys[k]=st.keys[k]?'••••••••':'')};
+S.notices=st.notices;Object.keys(st.keys||{}).forEach(k=>S.keys[k]=st.keys[k]?'••••••••':'');
+S.preset=s.preset||'custom';S.check={mode:s.check_mode,model:s.check_model};S.webTips=s.web_tips;S.webExp=s.web_exp;
+if(S.glass!==s.ui_glass||S.fade!==s.ui_fade){S.glass=s.ui_glass;S.fade=s.ui_fade;applyLook()}
+if(st.engine)S.mdir=st.engine.models_dir;const lt=st.load_times||{};S.roles.thorough.load=lt.thorough!=null?lt.thorough.toFixed(1):'–';S.roles.quick.load=lt.quick!=null?lt.quick.toFixed(1):'–';
+CLOUDS.forEach(c=>{if(st.keys&&st.keys[c]&&!S.conn[c])S.conn[c]=[...new Set(['thorough','quick'].map(r=>S.roles[r]).filter(R=>R.prov===c&&R.model).map(R=>R.model))]});
+if(st.pulls){S.dl={};Object.entries(st.pulls).forEach(([n,j])=>{if(!j.finished)S.dl[n]=j.total?Math.round(j.done*100/j.total):0;else if(j.error&&!S.pullErr[n]){S.pullErr[n]=1;toast(n+': '+j.error)}else if(!j.error&&!S.pullOk[n]){S.pullOk[n]=1;toast(n+' downloaded');loadModels()}})}
+const et=st.engine_task;if(et&&et.action){S.engMsg=et.finished?(et.error||et.text):et.text;if(et.finished&&!S.engSeen[et.action+et.text]){S.engSeen[et.action+et.text]=1;if(et.error)toast('Engine: '+et.error)}}
+mergeModels()};
 const patch=async obj=>{try{applyState(await api('/api/settings',{method:'POST',body:JSON.stringify(obj)}));pill();if(S.view==='config')renderCfg()}catch(e){toast(e.message)}};
+
+// ---- real mode: Settings wired to the server (roadmap Stage 8) ----
+const CLOUDS=['anthropic','openai','gemini'];S.pullErr={};S.pullOk={};S.engSeen={};S.installed=null;
+const EST_GB={'qwen3.8:27b-q8_0':30,'qwen3.8:27b-q4_K_M':18,'qwen3:8b-q8_0':9,'qwen3:8b':5.2,'inkling-2-mini':16};
+const mergeModels=()=>{if(DEMO||!S.installed)return;const have=S.installed.map(m=>({n:m.name,gb:m.gb,have:true,tools:m.tools,vision:m.vision}));
+  const want=[S.roles.thorough,S.roles.quick].filter(R=>R.prov==='local').map(R=>R.model).concat(S.check.mode!=='off'?[S.check.model]:[]);
+  const miss=[...new Set(want)].filter(n=>n&&!have.some(m=>m.n===n||m.n===n+':latest')).map(n=>({n,gb:EST_GB[n]??null,have:false,tools:true}));
+  S.models=[...have,...miss]};
+const loadModels=async()=>{if(DEMO)return;try{const r=await api('/api/models');S.installed=r.models;S.modelsErr=r.error||'';S.modelsAt=Date.now();mergeModels();
+  if(S.view==='config'&&!busyInput())renderCfg();if(S.view==='setup'&&!busyInput())renderWiz()}catch(e){}};
+const busyInput=()=>{const a=document.activeElement;return a&&a.closest&&a.closest('#cfgBox,#wizBox')&&/^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)};
+const post=(path,obj)=>api(path,{method:'POST',body:JSON.stringify(obj||{})});
+const rerender=()=>{if(S.view==='config')renderCfg();if(S.view==='setup')renderWiz();pill()};
+const realClick=async e=>{if(DEMO)return;const t=e.target.closest('button,[role=button]')||e.target,d=t.dataset||{};
+  const stop=()=>{e.stopImmediatePropagation();e.preventDefault()};
+  try{
+  if(d.preset){stop();applyState(await post('/api/preset',{id:d.preset}));const p=PRESETS.find(x=>x.id===d.preset);toast((p?p.nm:d.preset)+' selected');mergeModels();rerender();return}
+  if(d.eng){stop();await patch({provider:d.eng==='builtin'?'engine':'ollama'});rerender();return}
+  if(d.dl||t.id==='pullBtn'){stop();const n=d.dl||$('#pullName').value.trim();if(!n){toast('Type a model name first');return}
+    try{await post('/api/models/pull',{name:n});delete S.pullOk[n];delete S.pullErr[n];S.dl[n]=0;toast('Downloading '+n+'…');rerender()}catch(err){toast(err.message)}return}
+  if(d.use){stop();applyState(await post('/api/models/use',{name:d.m,role:d.use}));toast(`${d.m} now answers ${d.use==='thorough'?'Thorough':'Quick'} questions`);mergeModels();rerender();return}
+  if(d.del){stop();if(!confirm(`Delete ${d.del} from this PC? You can download it again later.`))return;const r=await post('/api/models/delete',{name:d.del});S.installed=r.models;mergeModels();toast(d.del+' deleted');rerender();return}
+  if(d.test){stop();const k=d.test,v=$(`[data-key=${k}]`).value.trim();const key=v.startsWith('••')?'':v;
+    try{const r=await post('/api/keys',{provider:k,key});S.conn[k]=r.models;S.keys[k]='••••••••';toast(`Connected · ${r.models.length} models`)}catch(err){toast(err.message)}rerender();return}
+  if(t.id==='braveSave'){stop();await post('/api/keys',{provider:'brave',key:$('#braveKey').value.trim()});S.keys.brave=$('#braveKey').value.trim()?'••••••••':'';toast($('#braveKey').value.trim()?'Brave key saved: web extras use Brave Search':'Brave key removed: web extras use DuckDuckGo');rerender();return}
+  if(t.id==='urlT'){stop();const u=$('#url').value.trim();try{const r=await post('/api/ollama-test',{url:u});await patch({ollama_url:u});toast(`Connected to your Ollama: ${r.models} models`)}catch(err){toast(err.message)}return}
+  if(t.id==='engRestart'||t.id==='engUpdate'||t.id==='engInstall'){stop();const a={engRestart:'restart',engUpdate:'update',engInstall:'install'}[t.id];
+    try{await post('/api/engine/'+a);S.engMsg='Working…';toast({restart:'Restarting the engine…',update:'Checking for a newer Ollama…',install:'Installing the engine…'}[a])}catch(err){toast(err.message)}rerender();return}
+  if(d.sec==='models'){setTimeout(loadModels,0)}
+  }catch(err){stop();toast(err.message)}};
+document.addEventListener('click',realClick,true);
+const realChange=async e=>{if(DEMO)return;const t=e.target,d=t.dataset||{};const stop=()=>e.stopImmediatePropagation();
+  if(d.rprov){stop();const r=d.rprov,prov=t.value,list=prov==='local'?S.models.filter(m=>m.have).map(m=>m.n):(S.conn[prov]||[]);
+    await patch({[r+'_provider']:prov,[r+'_model']:list.includes(S.roles[r].model)?S.roles[r].model:(list[0]||'')});if(prov!=='local'&&!S.conn[prov])toast('Add a key under Cloud, then pick a model');mergeModels();rerender();return}
+  if(d.rmodel){stop();await patch({[d.rmodel+'_model']:t.value});mergeModels();rerender();return}
+  if(d.think){stop();await patch({[d.think+'_think']:t.checked});return}
+  if(t.id==='chkMode'){stop();await patch({check_mode:t.value});mergeModels();rerender();return}
+  if(t.id==='chkModel'){stop();await patch({check_model:t.value});mergeModels();rerender();return}
+  if(t.id==='wTips'||t.id==='wExp'){stop();await patch({[t.id==='wTips'?'web_tips':'web_exp']:t.checked});renderMsgs();return}
+  if(t.id==='glassT'||t.id==='fadeT'){stop();await patch({[t.id==='glassT'?'ui_glass':'ui_fade']:t.checked});return}
+  if(t.id==='cpuOnly'){stop();await patch({cpu_only:t.checked});rerender();return}
+  if(t.id==='url'){stop();await patch({ollama_url:t.value.trim()});return}
+  if(t.id==='mdir'){stop();await patch({engine_models_dir:t.value.trim()});toast('Models folder changed: the engine restarts');return}};
+document.addEventListener('change',realChange,true);
 
 // ---- real mode: answers from the server (roadmap Stage 4) ----
 let PAGE_SEQ=5000;const PAGE_KEY={};
@@ -345,11 +403,29 @@ const focusBox=(p,f)=>{const [x,y,w,h]=f;let x0=x,y0=y,x1=x+w,y1=y+h;
   (p.lines||[]).forEach(([lx,ly,lw,lh])=>{const cy=ly+lh/2;const beside=cy>=y-10&&cy<=y+h&&lx+lw<=x+10;const above=ly+lh<=y&&ly+lh>=y-140&&lx<x+w;
     if(beside||above){x0=Math.min(x0,lx);y0=Math.min(y0,ly);x1=Math.max(x1,lx+lw);y1=Math.max(y1,ly+lh)}});
   const pad=24;return [Math.max(0,x0-pad),Math.max(0,y0-pad),Math.min(p.w,x1+pad)-Math.max(0,x0-pad),Math.min(p.h,y1+pad)-Math.max(0,y0-pad)]};
-const markFor=(pid,st,i)=>{const p=PAGES[pid];if(!p||!p.figs||!p.figs.length)return null;const f=p.figs[Math.min(i,p.figs.length-1)],[x,y,w,h]=f;
-  const lab=[st.part?st.part[0].toUpperCase()+st.part.slice(1):st.title,st.text].filter(Boolean).join('\n');
-  return {cx:x+w/2,cy:y+h/2,rx:w*0.42,ry:h*0.42,label:lab,lx:Math.max(20,x-330),ly:y+h/2,fs:12,wrap:40,fig:focusBox(p,f)}};
-const figIndexFor=(pid,st)=>{const p=PAGES[pid];if(!p||!p.figs)return 0;const want=(st.part||st.title||'').toLowerCase();
-  const li=(p.legend||[]).find(l=>want&&(want.includes(l.name.toLowerCase())||l.name.toLowerCase().includes(want)));return 0+(li?0:0)};
+// ---- markup placement (roadmap Stage 7): the server finds where the ring goes; the note is built from the step ----
+const cap1=t=>t?t[0].toUpperCase()+t.slice(1):'';
+const noteFor=(st,steps,i)=>{const part=(st.part||'').trim(),out=[];
+  if(part)out.push(cap1(part)+(st._item?` (item ${st._item})`:'')+'.');
+  if(st.text)out.push(st.text.replace(/\s+/g,' ').trim().replace(/([^.!?])$/,'$1.'));
+  const det=Object.fromEntries((st.detail||[]).map(([h,t])=>[h.toLowerCase(),t]));
+  if(det['watch out'])out.push('Watch out: '+det['watch out'].replace(/([^.!?])$/,'$1.'));
+  (st.chips||[]).slice(0,2).forEach(c=>out.push(cap1(c).replace(/([^.!?])$/,'$1.')));
+  if(part&&steps){const w=part.toLowerCase().split(/\s+/).filter(x=>x.length>3).slice(-1).map(x=>x.replace(/s$/,''));
+    const later=steps.findIndex((o,j)=>j>i&&w.some(x=>((o.part||'')+' '+o.title+' '+o.text).toLowerCase().includes(x)));
+    if(later>=0)out.push(`Comes back in step ${later+1}.`)}
+  return out.slice(0,6).join('\n')};
+const LOC={};
+const locate=async(file,page,q)=>{const k=[file,page,q.part||'',q.text||'',q.item||'',q.figure??''].join('|');if(k in LOC)return LOC[k];
+  let r=null;try{r=(await api(`/api/locate?file=${encodeURIComponent(file)}&page=${page}&part=${encodeURIComponent(q.part||'')}&text=${encodeURIComponent((q.text||'').slice(0,600))}${q.item?'&item='+q.item:''}${q.figure!=null?'&figure='+q.figure:''}`)).found}catch(e){}
+  return LOC[k]=r};
+const ringFrom=(p,loc)=>{const [x,y,w,h]=loc.box,cx=x+w/2,cy=y+h/2,f=p.figs[loc.figure]||p.figs[0];
+  return {cx,cy,rx:Math.max(w*0.6,26),ry:Math.max(h*0.6,26),f}};
+const markFor=async(pid,st,steps,i)=>{const p=PAGES[pid];if(!p||!p.figs||!p.figs.length)return null;
+  const loc=st.page?await locate(p.doc,p.pg,{part:st.part||'',text:st.text||st.title||''}):null;
+  let cx,cy,rx,ry,f;if(loc){({cx,cy,rx,ry,f}=ringFrom(p,loc));st._item=loc.item}else{f=p.figs[0];const [x,y,w,h]=f;cx=x+w/2;cy=y+h/2;rx=w*0.42;ry=h*0.42}
+  const [fx,fy,fw]=f,left=fx>=p.w-(fx+fw);
+  return {cx,cy,rx,ry,label:noteFor(st,steps,i),lx:left?Math.max(20,fx-340):Math.min(p.w-340,fx+fw+20),ly:cy,fs:12,wrap:44,fig:focusBox(p,f),how:loc&&loc.how}};
 // ---- AI diagrams (roadmap Stage 6): a step whose page has no drawing of its part borrows the manual figure that has one ----
 let SK_SEQ=0;
 const aiFigure=async(s,i,pid,it,sources)=>{const part=(s.part||s.title||'').trim();if(!part||(pid&&PAGES[pid].figs.length))return;
@@ -365,18 +441,31 @@ const aiFigure=async(s,i,pid,it,sources)=>{const part=(s.part||s.title||'').trim
   SKETCH[key]={cap:`${nm} (item ${hit.item.n}) on the ${code&&code!=='Figure'?code:'manual'} overview`,src,crop:[x0,y0,x1-x0,y1-y0],
     note:`Enlarged from ${hit.file} p.${P.pg}. ${pid?"The step's own page has no drawing of this part":'This step has no page of its own'}, so the closest manual figure is shown.`,
     legend,mk:null};
+  const loc=await locate(hit.file,hit.page,{item:hit.item.n,figure:hit.figure||0});
+  if(loc&&loc.how!=='figure'){const r=ringFrom(P,loc);SKETCH[key].mk={cx:r.cx,cy:r.cy,rx:r.rx,ry:r.ry,label:`Item ${hit.item.n}: ${nm}`}}
   it.sk=key};
+const agreeFields=ag=>{if(!ag)return {check:'off'};const pg=r=>r?` (${r.file.replace(/\.pdf$/i,'')} p.${r.page})`:'',[m1,m2]=ag.models,L=[];
+  if(ag.mode==='review'){(ag.corrections||[]).forEach(c=>L.push(`Step ${c.step}: ${m1} changed “${c.old}” to “${c.new}”. The page says: “${c.quote}”.`));if(!(ag.corrections||[]).length)L.push(`${m1} checked every value against the cited pages and found nothing to correct.`);(ag.notes||[]).forEach(n=>L.push(n));
+    return {check:'review',models:ag.models,nfix:(ag.corrections||[]).length,agree:L}}
+  if(ag.read)L.push(`Both searched on their own: ${m1} read ${ag.read[0].length} page${ag.read[0].length===1?'':'s'}, ${m2} read ${ag.read[1].length}.`);
+  if(ag.agreed&&ag.agreed.length)L.push(`They agreed on step${ag.agreed.length>1?'s':''} ${ag.agreed.join(', ')}${ag.read?', and the pages back them':''}.`);
+  (ag.resolved||[]).forEach(r=>L.push(`Step ${r.step} differed: ${m1} said ${r.a}, ${m2} said ${r.b}. ${r.rounds>1?`After ${r.rounds} rounds`:'Settled'} by the page: “${r.quote}”, so ${r.chosen}.`));
+  (ag.unresolved||[]).forEach(u=>L.push(`Step ${u.step} is not settled: ${m1} says ${u.a}${pg(u.a_page)}, ${m2} says ${u.b}${pg(u.b_page)}. Neither could quote the manual for it: check the page yourself.`));
+  (ag.notes||[]).forEach(n=>L.push(n));
+  const nr=(ag.resolved||[]).length,nu=(ag.unresolved||[]).length;
+  return {check:'consensus',models:ag.models,agree:L,unres:nu,agreeTag:nu?`${nu} difference${nu>1?'s':''} unresolved`:`Agreed · ${nr} difference${nr===1?'':'s'} resolved`}};
 const fromData=async(m)=>{const d=m.data||{},[role,model]=(m.header||'Thorough · ').split(' · ');
   const steps=d.steps||[];const ids=await Promise.all(steps.map(s=>s.page?pageKey(s.page.file,s.page.page):null));
   const srcIds=await Promise.all((d.sources||[]).map(s=>pageKey(s.file,s.page)));
-  const items=steps.map((s,i)=>{const pid=ids[i];const it={t:s.title,d:s.text,pg:pid||undefined,mk:pid?markFor(pid,s,figIndexFor(pid,s)):undefined,
+  const mks=await Promise.all(steps.map((s,i)=>ids[i]?markFor(ids[i],s,steps,i):null));
+  const items=steps.map((s,i)=>{const pid=ids[i];const it={t:s.title,d:s.text,pg:pid||undefined,mk:mks[i]||undefined,
     chips:[...(s.chips||[]),...(s.unverified?['Page not opened by the AI: check it']:[])],det:s.detail&&s.detail.length?s.detail:undefined};
     if(s.level){it.lvl=s.level;it.cls=/most/i.test(s.level)?'bad':/next/i.test(s.level)?'warn':'mute'}if(s.checks)it.checks=s.checks;return it});
   await Promise.all(steps.map((s,i)=>aiFigure(s,i,ids[i],items[i],d.sources||[])));
   const kit=d.kit&&(d.kit.tools.length||d.kit.fasteners.length)?{tools:d.kit.tools.map(t=>[t.name,t.steps.length?(t.steps.length>1?'Steps ':'Step ')+t.steps.join(', '):'',t.steps]),
     fix:await Promise.all(d.kit.fasteners.map(async f=>[f.qty,f.type,f.note,f.step||'',f.page?await pageKey(f.page.file,f.page.page):(f.step&&ids[f.step-1])||srcIds[0]||0]))}:undefined;
-  const base={kind:d.kind||'look',role:role||'Thorough',model:model||'',think:/thinking on/.test(m.header||''),secs:m.secs||0,title:d.title||'Answer',intro:d.intro||'',searched:m.searched||[],sources:srcIds};
-  if(base.kind==='look'){const pid=ids[0]||srcIds[0];return {...base,value:d.value||'',d:d.intro||(steps[0]&&steps[0].text)||'',pg:pid,mk:pid&&steps[0]?markFor(pid,steps[0],0):undefined,noPage:!pid}}
+  const base={kind:d.kind||'look',role:role||'Thorough',model:model||'',think:/thinking on/.test(m.header||''),secs:m.secs||0,title:d.title||'Answer',intro:d.intro||'',searched:m.searched||[],sources:srcIds,...agreeFields(d.agreement)};
+  if(base.kind==='look'){const pid=ids[0]||srcIds[0];return {...base,value:d.value||'',d:d.intro||(steps[0]&&steps[0].text)||'',pg:pid,mk:pid&&steps[0]?(mks[0]||await markFor(pid,steps[0],steps,0)):undefined,noPage:!pid}}
   return {...base,items,kit}};
 let CHAT=null;
 const realNav=async d=>{if(!S.v||S.v.kind!=='pg')return;const p=PAGES[S.v.id];const n=(S.real&&S.real.manuals||{})[p.doc]||0;const to=p.pg+d;if(!p.doc||to<1||(n&&to>n))return;openV('pg:'+await pageKey(p.doc,to),null)};
@@ -407,7 +496,8 @@ S.msgs=[];renderMsgs();setView(location.hash.slice(1)||'chat');$('#v-chat').clas
 let cid=null;try{cid=localStorage.getItem('smolagent.chat')}catch(e){}
 api('/api/chat'+(cid?'?id='+cid:'')).then(c=>{CHAT=c.id;return showChat(c.messages)}).catch(()=>{});
 $('#newChat')?.addEventListener('click',newChat);
-const refresh=()=>api('/api/state').then(st=>{applyState(st);pill();if(S.view==='config')renderCfg()}).catch(e=>{S.status={ok:false,text:'SmolAgent server not reachable: '+e.message};pill()});
-refresh();setInterval(()=>{if(!document.hidden)refresh()},4000);
+const refresh=()=>api('/api/state').then(st=>{applyState(st);pill();if(!busyInput()){if(S.view==='config')renderCfg();if(S.view==='setup')renderWiz()}}).catch(e=>{S.status={ok:false,text:'SmolAgent server not reachable: '+e.message};pill()});
+refresh();loadModels();let tickN=0;setInterval(()=>{if(document.hidden)return;tickN++;const fast=Object.keys(S.dl).length||(S.real&&S.real.engine&&S.real.engine.job);if(fast||tickN%4===0)refresh();if((S.view==='config'||S.view==='setup')&&tickN%8===0)loadModels()},1000);
+addEventListener('hashchange',()=>{if(location.hash==='#config'||location.hash==='#setup')loadModels()});
 }
 }
