@@ -662,3 +662,10 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 5 | 048bb6e | text-line framing, real page navigation, /api/window, 2 tests; browser-checked. |
 | 2026-11-30 | 6 (part) | 404d7f6 | find_figure (variant-aware), /api/figure-for, 3 tests; UI wiring left. HANDOFF.md written. |
 | 2026-11-30 | 6 | 232b888 | UI wiring: fromData() → /api/figure-for in parallel, SKETCH entries, null-safe imgSketchSVG, badge on `it.sk`. 378 tests green. |
+| 2026-11-30 | 7 | 7ed7d93 | ocr_boxes + legend_marks locate legend numbers in figure crops; `/api/page/.../meta` returns `figures[].marks`; ring lands on the matched item. |
+| 2026-11-30 | 8 | a30f0d0 | Settings gains check_mode/check_model/preset; apply_html_preset + `POST /api/preset`; preset clicks and check mode persist. |
+| 2026-11-30 | 9 (part) | 4f664f0 | Core.ask consensus branch runs thorough + check models, merge_answers aligns steps and writes the agree narrative. Debate rounds deferred. |
+| 2026-11-30 | 10 (part) | 45ed65a | /api/upload + serving, /api/ask accepts refs/attachments; WebSearch + /api/web/search; /api/library, /api/pick-folder, /api/library/index SSE. |
+| 2026-11-30 | 12 (part) | 76a3f5c | Core.gpu_telemetry + /api/gpu (nvidia-smi, cached 1/s); renderGpu polls it. Context meter stays a client estimate. |
+| 2026-11-30 | 13 | 45ed65a | Library screen reads /api/library; Change folder + Check for new PDFs wired. |
+| 2026-11-30 | 14 | 19cc8aa | Removed the Gradio UI section, `--ui gradio`, `gradio` from requirements and the spec; moved helpers into CORE/SERVER; rewrote test_ui.py. 315 tests green. |
