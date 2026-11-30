@@ -1,6 +1,7 @@
 # SmolAgent v0.3: handoff document for the next agent
 
-Written 2026-11-30 by the agent that built Stages 0–5 and half of Stage 6. Read this file first, then
+Written 2026-11-30 by the agent that built Stages 0–5 and half of Stage 6; updated the same evening after
+Stages 6–14 (see §5). Read this file first, then
 `docs/roadmap/ROADMAP-v0.3.md` (the plan and status board), then open `docs/prototype/index.html` in a
 browser (the agreed design). Everything you need to continue without asking the owner is in these three
 files and the git history of branch `build/v0.3`.
@@ -16,7 +17,7 @@ It is local-first: a built-in, renamed Ollama ("the engine", `smolagent-engine.e
 (BM25 + fastembed bge-small, fused with RRF, RapidOCR for diagram pages, SQLite), opens pages, and
 answers.
 
-- Repo: `walladanger/SmolAgent` (private). Work branch: **`build/v0.3`**. `main` = v0.2 (Gradio UI).
+- Repo: `walladanger/SmolAgent` (private). Work branch: **`build/v0.3`**. `main` = v0.2 (Gradio UI, replaced on `build/v0.3`).
 - Single Python file: `app.py` (~5,000 lines) + the new HTML UI in `ui/` (`index.html`, `app.css`,
   `app.js`). Tests in `tests/` (pytest, ~380 tests, ~4 minutes).
 - Packaging: PyInstaller onedir (`packaging/smolagent.spec`) + Inno Setup (`packaging/installer.iss`),
@@ -65,38 +66,37 @@ starts unticked when another GPU exists; single-GPU and CPU-only must work.
 ## 3. Where things are
 
 ```
-app.py
-  # ===== CONFIG =====   (line ~25)   Settings dataclass, PRESETS (v0.2 A/B/C), migrate_v1, route()
-  # ===== INGEST =====   (~200)       extract_pages, OCR (ocr_png), chunking, make_sample_pdf
-  # ===== INDEX =====    (~339)       Embedder, Library (SQLite + BM25 + vectors), search(), pdf_path(),
-                                      page_counts(), diagram_pages()
-  # ===== AGENT =====    (~651)       SYSTEM_PROMPT, tools (search_manuals, read_page, list_manuals),
-                                      cloud providers, STRUCTURED_PROMPT, parse_answer(), build_agent()
-  # ===== ENGINE =====   (~1046)      Engine (install/update/start the renamed Ollama), detect_gpus,
-                                      resolve_gpus, Job Object handling on Windows
-  # ===== MODELS =====   (~1594)      Models (pull/delete/installed/library search), RoleSlots
-  # ===== CORE =====     (~1886)      Event, ChatSession, render_page (v0.2), page service
-                                      (render_page_jpeg, figure_boxes, parse_legend, page_meta,
-                                      find_figure, _name_score), Core (settings, engine, preload, ask)
-  # ===== SERVER =====   (~2867)      v0.3 HTTP server: HTML_PRESETS, state_dict, apply_settings_patch,
-                                      ChatRun, Chats, Server (all /api routes), ui_dir()
-  # ===== UI =====       (~3253)      v0.2 Gradio UI (delete in Stage 14)
-  # ===== ENTRY =====    (~4526)      argparse (--ui html|gradio, --no-window, --selftest, …), _show(),
-                                      main(), selftests (_selftest_body, _server_roundtrip, …)
-ui/index.html     markup (from the prototype) + "New chat" button in the header
+app.py   (~5,360 lines)
+  # ===== CONFIG =====   (line ~25)   Settings (v3), HTML_PRESETS + apply_html_preset, migrate_v1/v2, route()
+  # ===== INGEST =====   (~284)       extract_pages, OCR (ocr_png), chunking, make_sample_pdf
+  # ===== INDEX =====    (~423)       Embedder, Library (SQLite + BM25 + vectors), search(), manuals(), stats()
+  # ===== AGENT =====    (~743)       SYSTEM_PROMPT, tools, cloud providers, web_key, STRUCTURED_PROMPT,
+                                      parse_answer() (kinds howto/diag/look/check), build_agent()
+  # ===== ENGINE =====   (~1154)      Engine, detect_gpus, gpu_live (/api/gpu), resolve_gpus, Job Objects
+  # ===== MODELS =====   (~1729)      Models (pull/delete/installed), RoleSlots
+  # ===== CORE =====     (~2021)      page service (render_page_jpeg, figure_boxes, parse_legend, page_meta,
+                                      find_figure), Stage 7 locate_part (find_arrows, follow_leader,
+                                      vision_box), Stage 10 uploads / describe_point / point_text, Stage 11
+                                      WebSearch + web_extras, Stage 9 diff_answers / debate helpers,
+                                      ChatSession, Core (settings, engine, preload, ask, _ask_checked,
+                                      _debate, _review, _task_for, web_extras, _summarise, vision_locator)
+  # ===== SERVER =====   (~4198)      state_dict, models_dict, use_model, apply_settings_patch, ChatRun, Chats,
+                                      Server (all /api routes + background tasks: pulls, engine, index,
+                                      setup download), ui_dir()
+  # ===== ENTRY =====    (~4932)      argparse, selftests, _background_startup, _show(), main()
+ui/index.html     markup (from the prototype); fonts.css + fonts/ = bundled fonts (offline)
 ui/app.css        all styles (from the prototype) + small v0.3 additions at the end
-ui/app.js         one block `{ … }`:
-                    lines 1–320   prototype code (demo data PAGES/SKETCH/ANS, state S, renderers,
-                                  viewer, settings screens, chat bar, help, point-and-ask, GPU readout…)
-                    lines 320–396 REAL MODE: TOKEN/DEMO, api(), applyState(), patch(), pageKey(),
-                                  focusBox(), markFor(), fromData(), realNav(), showChat(), realAsk(),
-                                  newChat(), boot
-docs/roadmap/ROADMAP-v0.3.md   plan, decisions, status board, progress log, backlog
+ui/app.js         one block `{ … }`: prototype code first (demo data, state S, renderers, viewer, settings,
+                  chat bar, point-and-ask, GPU readout…), then REAL MODE: TOKEN/DEMO, api(), applyState(),
+                  Settings wiring (realClick/realChange), Library + wizard (libClick), markup (markFor,
+                  noteFor, locate), AI diagrams (aiFigure), agreement (agreeFields), fromData(), realAsk()
+                  with uploads and refs, boot
+docs/roadmap/ROADMAP-v0.3.md   plan, decisions + rulings, status board, "As built" per stage, progress log
+docs/ACCEPTANCE-v0.3.md        the owner's Stage 15 checklist, step by step
+docs/RELEASE-NOTES-v0.3.0.md   release notes and the PR text
 docs/prototype/index.html      the agreed design (open in a browser)
-docs/prototype/make_pages.py   regenerates the prototype's real page images from Brake_System.pdf
-tests/test_server.py           Stage 1 + Stage 4 server tests
-tests/test_pages.py            Stage 2, 5, 6 page-service tests
-tests/test_answers.py          Stage 3 structured-answer tests
+tests/                         ~430 tests: test_server, test_pages, test_answers, test_markup, test_settings,
+                               test_consensus, test_attach, test_web, test_meter, test_library, …
 ```
 
 ### Demo mode vs real mode (important)
@@ -116,7 +116,6 @@ cd /path/to/SmolAgent
 python -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 .venv/bin/python -m pytest -q                 # ~380 tests, ~4 min; all must pass
 .venv/bin/python app.py --no-window           # HTML UI in your browser (prints the URL)
-.venv/bin/python app.py --ui gradio --no-window   # the v0.2 UI (until Stage 14)
 .venv/bin/python app.py --selftest            # includes the server-roundtrip step
 ```
 
@@ -155,107 +154,50 @@ That is expected test behaviour, not a bug.
 
 ## 5. Status, stage by stage
 
-| Stage | State | Commit(s) | Summary |
-|---|---|---|---|
-| 0 Roadmap, prototype, branch | done | 93f5e86 | roadmap, prototype, page script |
-| 1 Server + API skeleton | done | 1248821 | `Server`, token auth, `/api/state`, `/api/settings`, `--ui html|gradio`, selftest |
-| 2 Page service | done | 25e4f38 | `render_page_jpeg`, `figure_boxes` (+OCR code), `parse_legend`, `page_meta`, `/api/page` |
-| 3 Structured answers | done | c3ffbcc | `STRUCTURED_PROMPT`, `parse_answer`, `Core.ask(structured=True)`, `Event.data` |
-| 4 Chat screen | done | 826cfdd | `/api/ask`, SSE `/api/events`, `/api/chat`, chat storage, real-mode chat UI |
-| 5 Viewer | done | 048bb6e | text-line framing, real page nav, `/api/window` |
-| 6 AI diagrams | done | 404d7f6 + Stage 6 UI commit | backend `find_figure` + `/api/figure-for`; UI `aiFigure()` in app.js; browser-checked |
-| **7–15** | **not started** | | next: Stage 7 (markup placement), after the owner's review of Stage 6 |
+Updated 2026-11-30 (evening). The owner asked to work through to the end without stopping after each stage.
 
-Owner checks still open (need his PC/GPU): Stage 3 "Qwen 27B returns 6–10 steps with pages and a kit
-with VAG 1331 and T10145"; Stage 5 "60 fps"; Windows CI after Stage 1 is green but re-run it after
-your changes.
+| Stage | State | Summary |
+|---|---|---|
+| 0–5 | done | roadmap, server, page service, structured answers, chat screen, viewer |
+| 6 AI diagrams | done | `find_figure` + `/api/figure-for`; UI `aiFigure()` |
+| 7 Markup placement | done | `locate_part` + `/api/locate`: vision model / solid arrows / legend leader line / figure |
+| 8 Settings | done | settings v3 + migration, preset cards, models / engine / keys endpoints, real Settings UI |
+| 9 Consensus | done | two models answer in parallel, diff, page-quoted debate (3 rounds); review mode |
+| 10 Attachments | done | uploads, photos → vision model, spec sheets (kind `check`), point-and-ask |
+| 11 Web extras | done | DuckDuckGo / Brave, robots-respecting fetch, Quick-model tips + experiences, cache |
+| 12 Meter + GPU | done | engine token counts, summarise at 85 %, `/api/gpu` |
+| 13 Library + wizard | done | folder picker, background index, first-run wizard with real downloads |
+| 14 Gradio removal | built | Gradio gone, fonts bundled, CI smoke step added; **Windows CI run pending** |
+| 15 Acceptance | owner | `docs/ACCEPTANCE-v0.3.md` is the checklist; release notes in `docs/RELEASE-NOTES-v0.3.0.md` |
 
----
+Every stage's "As built" notes in the roadmap say exactly what was built and what was checked how.
 
-## 6. Stage 6 (done): what was built
+Owner checks still open (need his PC, GPUs or GitHub): Windows CI run; installer on a clean user; real model
+answers (Qwen 27B steps, Inkling photo matching); consensus placement on two cards (nvidia-smi); 60 fps viewer;
+live DuckDuckGo / Brave results; GPU readout against nvidia-smi.
 
-Next pickup point: **Stage 7** (see §7 and the roadmap). The notes below record how Stage 6 was done.
+## 6. Where to pick up
 
-### Done (backend)
+1. If the owner reports a problem from the acceptance list, fix it on `build/v0.3`, run the tests, commit, hand
+   over.
+2. When the owner says so: PR `build/v0.3` → `main` (text in `docs/RELEASE-NOTES-v0.3.0.md`, "Pull request"),
+   merged by him; he creates release `v0.3.0` in the GitHub UI.
+3. Only after that: backlog B1 (sharper figures on zoom, §9).
 
-`find_figure(library, file, part, near=None, max_pages=12, ocr=ocr_png) -> dict | None` in CORE:
-1. Candidate pages = the step's page and the 7 pages before it (overview pages usually precede the
-   procedure), then search hits for `part` in the same file; at most 12.
-2. The **variant** of the job is read from the step's page (or the nearest earlier page that has one):
-   the most frequent code like `FN3`, `FNR-G`, `C60` (regex, "FN 3" normalised to "FN3", one-letter
-   link debris like "P1" ignored). Candidate pages that mention the same variant get +0.3.
-3. Each candidate's `page_meta` legend items are scored with `_name_score(part, name)` (token overlap,
-   plural-insensitive); score ≥ 0.5 required; +0.05/(1+distance) favours nearer pages.
-4. Returns `{"file", "page", "figure": 0, "item": {n, name, notes, torque_nm}, "legend": [...]}` or None.
-   Verified on the real Brake manual: "brake caliper"/"brake pads"/"spring"/"guide pins" for the FN3
-   procedure all resolve to the FN3 overview (manual p.34), not the FNR-G or C60 overviews.
+Session note: this session had no GitHub access. Work was moved through git bundles into the owner's local
+clone (`D:\GitHub\SmolAgent`, fetched into the `build/v0.3` branch without touching his checked-out branch);
+the owner pushes. His other agent's finished version is on branch `Deepseek_4_version` (kept, untouched).
 
-Endpoint: `GET /api/figure-for?file=<name>&part=<text>&near=<page>` → `{"found": <dict or null>}`.
-Tests: `tests/test_pages.py::test_name_score`, `::test_figure_for_endpoint`.
+## 7. Notes for later work
 
-### To do (UI, `ui/app.js`, real-mode block)
-
-1. In `fromData()`, after building `items`: for every step where `pid` is missing **or** the step's page
-   has no figures (`!PAGES[pid].figs.length`) **and** `s.part` (or the title) is non-empty, call
-   `api('/api/figure-for?file=…&part=…&near=…')` (use the step's page file/number; when the step has no
-   page, use the first source). Run these in parallel (`Promise.all`).
-2. For a hit: `const src = await pageKey(hit.file, hit.page)`; take figure `PAGES[src].figs[hit.figure]`
-   = `[x, y, w, h, code]`; crop = figure with 5 % margin. Create a SKETCH entry:
-   ```js
-   SKETCH['ai'+src+'_'+i] = {cap: `${hit.item.name} (item ${hit.item.n}) on the ${code||'manual'} overview`,
-     src, crop:[x-w*.05, y-h*.05, w*1.1, h*1.1],
-     note: `Enlarged from ${hit.file} p.${PAGES[src].pg}. The step's own page has no drawing of this part, so the closest manual figure is shown.`,
-     legend: hit.legend.slice(0,8).map(l=>[String(l.n), l.name + (l.notes[0] ? ': ' + l.notes[0] : '') + (l.torque_nm ? '' : '')]),
-     mk: null}
-   ```
-   Put the matched item first in `legend`. Set `item.sk = key` and **keep** `item.pg` (the step's own
-   page) so the Source button still opens the instruction page.
-3. `imgSketchSVG(k, p, show)` (line ~33) assumes `k.mk`; make it null-safe (no ellipse and no orange
-   tag when `mk` is null). Ring placement on the legend item is Stage 7.
-4. The step card shows the "AI diagram" badge only when `!it.pg` (prototype rule). Change the condition
-   in `renderAns` to `it.sk` so the badge shows even though `pg` is kept. Thumbnail and `data-open`
-   already prefer `it.sk`.
-5. Browser-check with the harness: give one step a page without figures (e.g. Brake p.42 text page) and
-   `part: "brake caliper"`; the card should show the N46-10100 crop with the legend list. Run all tests,
-   tick Stage 6 in the roadmap (status board, heading, Done-when, progress log, pointer), commit, push,
-   and stop for the owner's review.
-
----
-
-## 7. Stages 7–15: notes beyond the roadmap
-
-The roadmap has the full steps; these are lessons and pointers.
-
-- **Stage 7 (markup placement).** Current ring = whole figure (`markFor()` in app.js). Arrow detection
-  idea: the manuals mark actions with solid black arrows (see Brake p.40 figures). The page_meta legend
-  numbers are drawn inside figures as raster text: RapidOCR on the figure crop gives digit boxes, which
-  locate legend item `n` inside the figure. That is a good no-vision way to put the ring on "item 9".
-  Vision path (D2): only when a loaded model has the `vision` capability (`Core._capabilities`).
-- **Stage 8 (settings).** UI presets use prototype ids `both, swap, one, card, xchk`; server
-  `HTML_PRESETS` uses `both, swap, long, card, xchk` (`PRESET_IDS` maps `long`→`one`). Unify to the
-  server ids when you wire preset clicks. v0.2 settings use presets A/B/C: migrate in `load_settings`
-  with `config_version` 3 (A→both, B→swap, C→long). `apply_settings_patch` already validates field
-  types; preset application should be a server endpoint (`POST /api/preset {id}`) that sets roles, ctx,
-  kv, swapping and check mode together.
-- **Stage 9 (consensus).** `Core.ask` handles one model per question. Consensus needs two sessions,
-  page-cited diffing and up to 3 debate rounds (see roadmap). Inkling-2-mini is a 26B MoE vision
-  model (~16 GB); Qwen 3.8 27B Q4 is ~18 GB. Place each on its own GPU: the engine runs one Ollama, so
-  per-model GPU placement needs either two engine instances (CUDA_VISIBLE_DEVICES per instance, ports
-  11435 and 11436) or Ollama's scheduler. Two instances is predictable; recommend it.
-- **Stage 10.** Attachments UI exists in the prototype (paperclip, drag-drop, paste, chips).
-  Point-and-ask UI exists (`#ptB`, refs). Both need server support (`/api/upload`, refs in `/api/ask`).
-- **Stage 11.** Decided: DuckDuckGo by default, Brave if a Brave API key is saved; when both web
-  switches are off, make **zero** network calls (test with a fake socket). Expanded-step tip boxes
-  exist in the prototype (`it.tips`, `it.exp`).
-- **Stage 12.** Context meter UI = thin line under the message box (green→amber→red, glow grows) +
-  "Context x.xk / 32k · n%". Feed it Ollama's `prompt_eval_count`. GPU readout UI exists
-  (`renderGpu()`); feed it `GET /api/gpu` (nvidia-smi query in the roadmap).
-- **Stage 14.** Delete `# ===== UI =====` (Gradio), `--ui gradio`, gradio from requirements and the
-  spec's `collect_data_files`/`collect_submodules` lists; the spec already bundles `ui/`. Fonts are
-  loaded from Google Fonts in `ui/index.html`: bundle Barlow, Barlow Semi Condensed and JetBrains Mono
-  locally (local-first, works offline) and add them to `UI_FILES`.
-
----
+- Ring placement (Stage 7) is good on overview pages (legend numbers + leader lines) and arrow pages; on
+  pages with neither it falls back to the whole figure unless a vision model is loaded.
+- Consensus GPU placement relies on Ollama's scheduler (R15). If nvidia-smi shows both models on one card,
+  run two engine instances (CUDA_VISIBLE_DEVICES per instance, ports 11435 / 11436).
+- UI real-mode wiring uses capture-phase listeners (`realClick`, `realChange`, `libClick`) that stop the
+  prototype's demo handlers; demo mode (open `ui/index.html` from disk) must keep working.
+- Never reference `DEMO` / `TOKEN` in code that runs while app.js loads (they are declared late): key on
+  live data instead (Stage 12 crash).
 
 ## 8. Pitfalls already hit (save yourself the time)
 

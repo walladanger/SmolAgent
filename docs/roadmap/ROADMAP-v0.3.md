@@ -18,11 +18,11 @@
 - [x] Stage 11: Web extras (community tips, owner experiences)
 - [x] Stage 12: Context meter and GPU telemetry
 - [x] Stage 13: Library screen and setup wizard
-- [ ] Stage 14: Remove Gradio, packaging, CI
+- [~] Stage 14: Remove Gradio, packaging, CI (built; Windows CI run + clean-VM install pending: owner)
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 14** (update this line when a stage is ticked).
+Current stage pointer: **Stage 15** (Stage 14 built; its Windows CI run is the owner's first Stage 15 check).
 
 ---
 
@@ -728,7 +728,7 @@ As built (2026-11-30):
 
 ---
 
-## Stage 14: Remove Gradio, packaging, CI  [ ]
+## Stage 14: Remove Gradio, packaging, CI  [~] (built; CI run pending)
 
 **Steps**
 1. Delete the `# ===== UI =====` Gradio section and `--ui gradio`; remove `gradio` from
@@ -741,6 +741,22 @@ As built (2026-11-30):
 
 **Done when**
 - [ ] Windows CI green; installer installs and runs on a clean VM.
+
+As built (2026-11-30):
+- The Gradio UI section, `--ui`, `build_ui`, `IndexJob`, `PullManager`, the v0.2 help panels and themes are
+  deleted (app.py ~6,600 → ~5,360 lines). `use_model()` moved to SERVER and backs `/api/models/use`;
+  startup indexing goes through `Server.start_index`. `gradio` removed from requirements.txt, the spec
+  (data files, hidden imports, module_collection_mode) and THIRD_PARTY_NOTICES; `tests/test_ui.py` deleted,
+  the five core tests that used Gradio helpers now pull through the core like the server does.
+- The spec already bundled `ui/`; it now also carries `ui/fonts/` (Barlow, Barlow Semi Condensed, JetBrains
+  Mono as woff2, SIL OFL 1.1, from Fontsource) through `ui/fonts.css`; Google Fonts is no longer loaded, so the
+  interface works offline. The server serves only `ui/fonts/<name>.woff2` besides UI_FILES.
+- `--selftest` steps: index + search, agent-roundtrip, page-render (JPEG + figure box of the sample's
+  diagram page), cloud-imports, server-roundtrip.
+- CI (`build-windows.yml`): new step "Headless UI smoke test" starts the built exe with `--no-window`, reads the
+  URL from app.log, checks index.html, a bundled font, 403 without the token and `/api/state` with it.
+- Not done here (no GitHub access from this session): running the Windows CI and checking the installer
+  size drop and a clean-VM install. Run: `gh workflow run build-windows.yml --ref build/v0.3`.
 
 ---
 
@@ -788,3 +804,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 11 | see git log | WebSearch (DuckDuckGo / Brave), robots-respecting fetch, Quick-model tips/experiences with source links, contradiction filter, 30-day cache, no network when off; 8 tests; browser-checked. |
 | 2026-11-30 | 12 | see git log | Context meter from engine token counts + 85% summarising; /api/gpu live telemetry for ticked GPUs; 6 tests; browser-checked. |
 | 2026-11-30 | 13 | see git log | Library screen (picker, background index with progress, manuals table), first-run wizard with real downloads and indexing; 4 tests; browser-checked from an empty data folder. |
+| 2026-11-30 | 14 (built) | see git log | Gradio removed, fonts bundled, page-render selftest, headless UI smoke test in CI; CI run pending (owner). |

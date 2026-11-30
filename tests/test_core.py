@@ -8,6 +8,13 @@ from app import Core, Event, EngineError, NO_TOOLS_WARNING, Status, render_page
 from conftest import CITES_P1_P2, FAKE_OLLAMA, RaisingModel, ScriptedModel  # noqa: F401
 
 
+def _pull(core, name):
+    """What Settings → Download does on the server: pull, then tell Core (Server.start_pull)."""
+    for _ in core.models().pull(name):
+        pass
+    core.model_pulled(name)
+
+
 def test_render_page_cached(core_with_sample):
     p1 = render_page(core_with_sample.library, "sample.pdf", 2)
     m = p1.stat().st_mtime_ns
@@ -698,10 +705,8 @@ def test_pull_then_ask_switches_roles_without_reloads(sample_home, fake_ollama_u
     core.set_settings(s)
     monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
     core.preload_roles()  # like Save after a preset, before the models are pulled
-    pm = app.PullManager(core)
     for name in ("big:1", "small:1"):
-        assert pm.start(name) == ""
-        pm._thread.join(10)
+        _pull(core, name)
         _join(core, "preload_thread")
     assert core.both_fit is True and core.notices == []
     n = len(_gens(fake_ollama_url))
@@ -724,9 +729,7 @@ def test_pull_forgets_cached_capabilities(tmp_home, fake_ollama_url):
     core = Core()
     _ext(core, fake_ollama_url, "x:1", "x:1")
     core._caps["x:1"] = ["completion"]  # cached before a re-pull
-    pm = app.PullManager(core)
-    pm.start("x:1")
-    pm._thread.join(10)
+    _pull(core, "x:1")
     _join(core, "preload_thread")
     assert "x:1" not in core._caps or "tools" in core._caps["x:1"]
 
@@ -890,7 +893,6 @@ def test_spill_notice_when_a_resident_model_is_partly_on_cpu(tmp_home, fake_olla
     assert rep is not None and rep.both_fit is True  # one model: nothing to swap (R11)
     note = "Thorough and Quick model (big:1) doesn't fully fit in VRAM; part of it runs on the CPU (slower)."
     assert core.notices == [note]
-    assert note in app.load_times_md(core)
     core.engine.gpu_visible = "-1"  # CPU only: nothing to say
     core.preload_roles()
     assert core.notices == []

@@ -154,3 +154,14 @@ def test_new_chat(ask_server):
     a = requests.post(base + "/api/chat/new", json={}, headers={app.TOKEN_HEADER: srv.token}, timeout=5).json()["chat"]
     b = requests.post(base + "/api/chat/new", json={}, headers={app.TOKEN_HEADER: srv.token}, timeout=5).json()["chat"]
     assert a != b and len(a) == 12
+
+
+def test_bundled_fonts_are_served_offline(server):
+    srv, base, _ = server
+    r = requests.get(base + "/fonts/barlow-latin-400-normal.woff2", timeout=5)
+    assert r.status_code == 200 and r.headers["Content-Type"] == "font/woff2" and r.content[:4] == b"wOF2"
+    assert requests.get(base + "/fonts.css", timeout=5).status_code == 200
+    for bad in ("/fonts/../app.py", "/fonts/x.ttf", "/fonts/OFL.txt", "/fonts/nope.woff2"):
+        assert requests.get(base + bad, timeout=5).status_code == 404
+    page = requests.get(base + "/", timeout=5).text
+    assert "fonts.css" in page and "googleapis" not in page  # local-first: no network for fonts
