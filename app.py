@@ -80,6 +80,7 @@ class Settings:
     check_model: str = "inkling-2-mini"
     web_tips: bool = False  # Web extras: both off = SmolAgent never goes online (ruling R13)
     web_exp: bool = False
+    web_car: str = ""  # the car for web searches; "" = read from the manual's page header
     ui_glass: bool = True  # Display
     ui_fade: bool = True
 
@@ -2683,6 +2684,228 @@ def point_text(library: "Library", ref: dict) -> str:
     return f"The user pointed at: {label}."
 
 
+# ---- web extras (roadmap Stage 11) ----
+WEB_UA = "SmolAgent/0.3 (+local repair-manual assistant)"
+WEB_FETCH_MAX = 300 * 1024
+WEB_TIMEOUT = 10
+WEB_CACHE_DAYS = 30
+
+
+class _TextParser(HTMLParser):
+    """Visible text of an HTML page (scripts, styles and navigation dropped)."""
+    SKIP = {"script", "style", "noscript", "nav", "header", "footer", "svg", "form"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.skip = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+        elif tag in ("p", "br", "li", "div", "h1", "h2", "h3", "tr"):
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self.skip:
+            self.skip -= 1
+
+    def handle_data(self, data):
+        if not self.skip and data.strip():
+            self.out.append(data.strip() + " ")
+
+    def text(self) -> str:
+        return re.sub(r"\n\s*\n+", "\n", "".join(self.out)).strip()
+
+
+class _DdgParser(HTMLParser):
+    """Results of DuckDuckGo's HTML endpoint: title, link (unwrapped from /l/?uddg=) and snippet."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict] = []
+        self.field: str | None = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        cls = a.get("class") or ""
+        if tag == "a" and "result__a" in cls:
+            from urllib.parse import parse_qs as _pq, unquote, urlparse as _up
+
+            href = a.get("href") or ""
+            q = _pq(_up(href).query)
+            url = unquote(q["uddg"][0]) if "uddg" in q else href
+            if url.startswith("//"):
+                url = "https:" + url
+            self.results.append({"title": "", "url": url, "snippet": ""})
+            self.field = "title"
+        elif "result__snippet" in cls and self.results:
+            self.field = "snippet"
+
+    def handle_endtag(self, tag):
+        if tag in ("a", "td", "div"):
+            self.field = None
+
+    def handle_data(self, data):
+        if self.field and self.results:
+            self.results[-1][self.field] += data
+
+
+class WebSearch:
+    """Pluggable web search (Decision 17): DuckDuckGo without a key, Brave Search with one."""
+
+    def __init__(self, brave_key: str | None = None, get: Callable = requests.get):
+        self.brave_key, self.get = brave_key, get
+        self.name = "Brave Search" if brave_key else "DuckDuckGo"
+        self._robots: dict[str, object] = {}
+
+    def search(self, query: str, n: int = 5) -> list[dict]:
+        if self.brave_key:
+            r = self.get("https://api.search.brave.com/res/v1/web/search", params={"q": query, "count": n},
+                         headers={"X-Subscription-Token": self.brave_key, "Accept": "application/json",
+                                  "User-Agent": WEB_UA}, timeout=WEB_TIMEOUT)
+            r.raise_for_status()
+            items = (r.json().get("web") or {}).get("results") or []
+            out = [{"title": i.get("title", ""), "url": i.get("url", ""), "snippet": i.get("description", "")} for i in items]
+        else:
+            r = self.get("https://html.duckduckgo.com/html/", params={"q": query},
+                         headers={"User-Agent": _BROWSER_UA}, timeout=WEB_TIMEOUT)
+            r.raise_for_status()
+            p = _DdgParser()
+            p.feed(r.text)
+            out = p.results
+        clean = []
+        for i in out:
+            u = i.get("url", "")
+            if u.startswith(("http://", "https://")) and "duckduckgo.com/y.js" not in u and u not in {c["url"] for c in clean}:
+                clean.append({"title": re.sub(r"<[^>]+>", "", i["title"]).strip()[:160], "url": u,
+                              "snippet": re.sub(r"<[^>]+>", "", i["snippet"]).strip()[:400]})
+        return clean[:n]
+
+    def allowed(self, url: str) -> bool:
+        """robots.txt for our user agent (unknown or unreachable robots.txt = allowed, like most crawlers)."""
+        from urllib.parse import urlparse as _up
+        from urllib.robotparser import RobotFileParser
+
+        u = _up(url)
+        host = f"{u.scheme}://{u.netloc}"
+        rp = self._robots.get(host)
+        if rp is None:
+            rp = RobotFileParser()
+            try:
+                r = self.get(host + "/robots.txt", headers={"User-Agent": WEB_UA}, timeout=5)
+                rp.parse(r.text.splitlines() if r.status_code == 200 else [])
+            except requests.RequestException:
+                rp.parse([])
+            self._robots[host] = rp
+        return rp.can_fetch(WEB_UA, url)
+
+    def fetch(self, url: str) -> str:
+        """Visible text of a page, at most WEB_FETCH_MAX bytes read; '' when robots.txt says no."""
+        if not self.allowed(url):
+            return ""
+        r = self.get(url, headers={"User-Agent": WEB_UA}, timeout=WEB_TIMEOUT, stream=True)
+        r.raise_for_status()
+        if "html" not in (r.headers.get("Content-Type") or "text/html"):
+            return ""
+        raw = b""
+        for chunk in r.iter_content(16384):
+            raw += chunk
+            if len(raw) >= WEB_FETCH_MAX:
+                break
+        p = _TextParser()
+        p.feed(raw[:WEB_FETCH_MAX].decode(r.encoding or "utf-8", errors="replace"))
+        return p.text()
+
+
+WEB_EXTRACT_PROMPT = """You help someone doing this car repair job: {job}
+The steps (from the workshop manual):
+{steps}
+Below are web pages found for the job. Pick useful, practical items for the steps:
+- "tips": hands-on tips from DIY guides or parts suppliers;
+- "experiences": what owners report from doing the job themselves (forum posts, first-hand accounts).
+Write each item in your own words, at most 2 sentences. Never copy torque or size values that differ from the
+manual. Skip anything you are not sure about. Reply with JSON only:
+{{"tips": [{{"step": <step number>, "text": "...", "source": <source number>}}],
+  "experiences": [{{"step": <step number>, "text": "...", "source": <source number>}}]}}
+Sources:
+{sources}"""
+
+
+def car_name(library: "Library", sources: list[dict]) -> str:
+    """The car the manuals are for, from a cited page's running header (e.g. "Passat CC 2009")."""
+    for ref in sources[:3]:
+        try:
+            text = library.page_text(ref["file"], ref["page"])[0]
+        except KeyError:
+            continue
+        for line in text.splitlines()[:6]:
+            m = re.search(r"([A-Z][\w-]*(?: [A-Z][\w-]*)? (?:19|20)\d\d)\b", line.replace("►", " "))
+            if m:
+                name = m.group(1).strip()
+                brand = "VW " if re.search(r"volkswagen|\bvw\b|passat|golf|jetta|tiguan|\bcc\b", text, re.I) and "VW" not in name else ""
+                return (brand + name).strip()
+    return ""
+
+
+def _sentences(t: str, n: int = 2) -> str:
+    parts = re.split(r"(?<=[.!?])\s+", t.strip())
+    return " ".join(parts[:n]).strip()
+
+
+def web_extras(data: dict, car: str, tips: bool, exp: bool, search: WebSearch, ask: Callable[[str], str],
+               cache_dir: Path | None = None, now: Callable[[], float] = time.time) -> dict | None:
+    """Community tips and owner experiences for a how-to answer (roadmap Stage 11). Only the car and the
+    job title go to the search engine; never manual text or files. Returns {"tips": {step: [[text, title,
+    url]]}, "exp": {…}, "engine"} or None when both switches are off or the answer has no steps."""
+    if not (tips or exp) or not data.get("steps"):
+        return None
+    job = str(data.get("title") or "").strip()
+    key = hashlib.sha256(json.dumps([car.lower(), job.lower(), tips, exp, search.name]).encode()).hexdigest()[:16]
+    path = (cache_dir / f"{key}.json") if cache_dir else None
+    if path and path.exists() and now() - path.stat().st_mtime < WEB_CACHE_DAYS * 86400:
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            return json.loads(path.read_text("utf-8"))
+    queries = ([f"{car} {job} tips"] if tips else []) + ([f"{car} {job} forum experience"] if exp else [])
+    found: list[dict] = []
+    for q in queries:
+        for hit in search.search(q.strip(), 5):
+            if hit["url"] not in {f["url"] for f in found}:
+                found.append(hit)
+    pages = []
+    for hit in found[:6]:
+        try:
+            text = search.fetch(hit["url"])
+        except requests.RequestException:
+            text = ""
+        body = (text or hit["snippet"])[:3000]
+        if body:
+            pages.append({**hit, "body": body})
+    out = {"tips": {}, "exp": {}, "engine": search.name}
+    if pages:
+        steps = "\n".join(f"{i}. {s.get('title', '')}: {s.get('text', '')}" for i, s in enumerate(data["steps"], 1))
+        srcs = "\n".join(f"[{i}] {p['title']} ({p['url']})\n{p['body']}" for i, p in enumerate(pages, 1))
+        reply = _json_blob(ask(WEB_EXTRACT_PROMPT.format(job=job, steps=steps, sources=srcs))) or {}
+        for field, key2, on in (("tips", "tips", tips), ("experiences", "exp", exp)):
+            for item in (reply.get(field) or [])[:12] if on else []:
+                if not isinstance(item, dict):
+                    continue
+                n, src, text = item.get("step"), item.get("source"), _sentences(str(item.get("text") or ""))
+                if not (isinstance(n, int) and 1 <= n <= len(data["steps"]) and isinstance(src, int)
+                        and 1 <= src <= len(pages) and len(text) > 15):
+                    continue
+                manual = _values(_step_blob(data["steps"][n - 1]))
+                said = _values(text)
+                if any(u in manual and said[u] - manual[u] for u in said):
+                    continue  # contradicts the manual's value: dropped
+                p = pages[src - 1]
+                out[key2].setdefault(str(n), []).append([text, p["title"] or p["url"], p["url"]])
+    if path:
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(out), "utf-8")
+    return out
+
+
 def _version_key(v: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", v))
 
@@ -3626,6 +3849,16 @@ class Core:
         return out
 
     # ---- two-model check (roadmap Stage 9) ----
+    def web_extras(self, data: dict, search: "WebSearch | None" = None) -> dict | None:
+        """Tips and owner experiences for an answer, when a Web extras switch is on (else no network at all)."""
+        s = self.settings
+        if not (s.web_tips or s.web_exp) or data.get("kind") not in ("howto", "diag") or not data.get("steps"):
+            return None
+        model, _ = self._prepare("quick")
+        car = s.web_car.strip() or car_name(self.library, data.get("sources") or [])
+        return web_extras(data, car, s.web_tips, s.web_exp, search or WebSearch(web_key()),
+                          lambda prompt: _model_text(model, prompt), data_dir() / "web_cache")
+
     def _prepare_check(self) -> tuple[Model, str]:
         """The second model of the two-model check (Settings → check_model), loaded on demand."""
         name = self.settings.check_model
@@ -4068,6 +4301,16 @@ class Chats:
                                             if any(a["kind"] == "image" for a in attachments or []) else "Spec sheet")
                         run.messages.append(msg)
                         run.push({"kind": "answer", **msg})
+                        st = self.core.settings
+                        if (st.web_tips or st.web_exp) and (ev.data or {}).get("kind") in ("howto", "diag"):
+                            run.push({"kind": "step", "text": "searching the web for tips and owner experiences"})
+                            try:
+                                extras = self.core.web_extras(ev.data)
+                            except Exception as e:  # the manual answer stands; say why there are no extras
+                                extras = {"tips": {}, "exp": {}, "error": f"Web extras failed: {_one_line(e)}"}
+                            if extras is not None:
+                                msg["extras"] = extras
+                                run.push({"kind": "extras", "at": len(run.messages) - 1, "extras": extras})
                     else:
                         run.messages.append({"who": "error", "text": ev.text})
                         run.push({"kind": "error", "text": ev.text})

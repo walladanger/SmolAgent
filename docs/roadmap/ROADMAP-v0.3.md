@@ -15,14 +15,14 @@
 - [x] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
 - [x] Stage 9: Dual model consensus
 - [x] Stage 10: Attachments and point-and-ask
-- [ ] Stage 11: Web extras (community tips, owner experiences)
+- [x] Stage 11: Web extras (community tips, owner experiences)
 - [ ] Stage 12: Context meter and GPU telemetry
 - [ ] Stage 13: Library screen and setup wizard
 - [ ] Stage 14: Remove Gradio, packaging, CI
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 11** (update this line when a stage is ticked).
+Current stage pointer: **Stage 12** (update this line when a stage is ticked).
 
 ---
 
@@ -622,7 +622,7 @@ As built (2026-11-30):
 
 ---
 
-## Stage 11: Web extras  [ ]
+## Stage 11: Web extras  [x]
 
 **Steps**
 1. `WebSearch` interface (D1): `search(query, n) -> list[{title,url,snippet}]`, `fetch(url) -> text`
@@ -636,7 +636,27 @@ As built (2026-11-30):
    Expand; settings switches; when both are off no network call is made (test with a fake socket).
 
 **Done when**
-- [ ] Brake job shows tips and experiences with working links; both switches off → zero network calls.
+- [x] Brake job shows tips and experiences with working links (fake search engine; live results: owner check);
+  both switches off → zero network calls.
+
+As built (2026-11-30):
+- `WebSearch` (Decision 17): DuckDuckGo's HTML endpoint by default (links unwrapped from `/l/?uddg=`), Brave
+  Search API when a key is saved (`web_key()`, keyring user `brave_api_key`). `fetch()` reads at most 300 KB,
+  10 s timeout, user agent "SmolAgent/0.3", obeys robots.txt (per host, cached), returns visible text only.
+- `web_extras(data, car, tips, exp, search, ask, cache_dir)`: both switches off → returns None before any
+  network use. Queries are only "<car> <job title> tips" / "… forum experience" (no manual text, no files).
+  Top 6 pages → the Quick model writes tips / experiences per step as JSON; each item cut to 2 sentences,
+  dropped when its numbers contradict the step's manual values (same unit, different number), linked to
+  its source. Cached per (car, job, switches, engine) in `data_dir()/web_cache/` for 30 days.
+- Car name: Settings → Web extras "Car for web searches" (`web_car`), else read from a cited page's running
+  header (`car_name`, e.g. "VW CC 2010").
+- Chat flow: after a how-to / diagnosis answer, when a switch is on, the turn logs "searching the web…",
+  then pushes an `extras` event (stored with the message, so it survives a reload); the UI fills the blue
+  and purple boxes inside Expand and says how many items it found. A web failure never loses the answer.
+- Tests (8, `tests/test_web.py`): switches off → no search and no socket opened; contradictions dropped;
+  cache hit skips the search; only car + job go out; DuckDuckGo / Brave parsing; robots.txt; car name;
+  extras event in a chat turn. Browser-checked with a fake search engine. Live DuckDuckGo / Brave results
+  are an owner check in Stage 15 (this build machine has no open internet).
 
 ---
 
@@ -725,3 +745,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 8 | see git log | Settings v3 + migration, preset cards, models/engine/keys endpoints, real-mode Settings UI; 10 tests; browser-checked with fake Ollama. |
 | 2026-11-30 | 9 | see git log | Two-model consensus (parallel answers, diff, page-quoted debate, 3 rounds) and review; UI agreement block; 7 tests; browser-checked. |
 | 2026-11-30 | 10 | see git log | Uploads (raw body), photos to a vision model with candidate figures, spec sheets as kind check, point-and-ask with legend item under the click; 6 tests; browser-checked. |
+| 2026-11-30 | 11 | see git log | WebSearch (DuckDuckGo / Brave), robots-respecting fetch, Quick-model tips/experiences with source links, contradiction filter, 30-day cache, no network when off; 8 tests; browser-checked. |
