@@ -1005,3 +1005,18 @@ def test_build_ui_has_help_buttons(core_with_sample):
         ctl = next(b for b in demo.blocks.values() if getattr(b, "elem_id", None) == f"set-{key}")
         if hasattr(ctl, "info"):
             assert ctl.info == app.HELP[key][0], key
+
+
+def test_help_facts_model_sizes_external_and_restarts():
+    full = {k: v[2] for k, v in app.HELP.items()}
+    pres = full["presets"]
+    assert "30 GB" in pres and "18 GB" in pres and "5 GB" in pres
+    assert "C or a q4 pair" not in pres and "both roles to `qwen3.8:27b-q4_K_M`" in pres
+    assert "22 GB" not in full["thorough_model"] and "30 GB" in full["thorough_model"]
+    ext = full["ollama_url"] + full["backend"]
+    assert "GPU, context" not in ext and "GPUs, context" not in ext
+    assert "GPU choice" in ext and "KV cache" in ext and "Context does apply" in ext
+    assert "restart the app" not in full["port"] and "restart the engine" not in full["models_dir"]
+    assert "restarts by itself" in full["port"] and "restarts by itself" in full["models_dir"]
+    for short, hover, _ in app.HELP.values():
+        assert len(short) <= 90 and len(hover) <= 300

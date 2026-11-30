@@ -2844,15 +2844,15 @@ HELP: dict[str, tuple[str, str, str]] = {
         "by itself. **External Ollama** talks to an Ollama you run yourself.",
         "Leave it on Built-in engine unless you already keep an Ollama server running and want to share its models.",
         "The built-in engine needs a one-time download of about 1.5 GB and keeps its models in its own folder. "
-        "External Ollama saves disk space if you already have models, but SmolAgent cannot choose its GPUs, "
-        "context or KV cache; those are set on that server."),
+        "External Ollama saves disk space if you already have models, but the GPU choice (including "
+        "CPU only) and KV cache in this window do not apply to it; set those on that server. Context does apply."),
     "port": _help(
         "Network port for the built-in engine. 11435 is the default; never 11434.",
         "The door number the built-in engine listens on, on this PC only. Default 11435. SmolAgent never uses "
         "11434, which a normal Ollama install owns. Change it only if another program already uses 11435.",
         "Sets the local network port the built-in engine listens on. It is only reachable from this PC.",
         "Only if another program already uses 11435, or the engine says the port is busy. Pick a number "
-        "between 11435 and 11460, then Save and restart the app.",
+        "between 11435 and 11460, then Save. The engine restarts by itself.",
         "Nothing else changes. Do not use 11434: that is the normal Ollama port, and SmolAgent stays away "
         "from it so both can run side by side."),
     "models_dir": _help(
@@ -2862,7 +2862,7 @@ HELP: dict[str, tuple[str, str, str]] = {
         "Ollama folder shares models, and deleting here deletes there.",
         "Chooses the folder the built-in engine keeps its models in. Each model is several GB, up to tens of GB.",
         "When your system drive is short of space, or to put models on a fast NVMe or SSD drive. "
-        "Save, then restart the engine.",
+        "Then Save. A running engine restarts by itself.",
         "A fast SSD loads models in seconds; a slow disk can take minutes and makes model swapping painful. "
         "Pointing it at your normal Ollama folder shares models, but deleting a model here then deletes it there too. "
         "Models already downloaded are not moved for you."),
@@ -2872,8 +2872,8 @@ HELP: dict[str, tuple[str, str, str]] = {
         "backend is External Ollama. The built-in engine ignores it.",
         "Tells SmolAgent where your own Ollama server is. It is used only when Local backend is **External Ollama**.",
         "Only if your Ollama runs on a different port or on another PC on your network.",
-        "A server on another PC sends your questions across the network. GPU, context and KV cache settings in "
-        "this window do not reach an external server."),
+        "A server on another PC sends your questions across the network. The GPU choice (including CPU "
+        "only) and KV cache in this window do not apply to an external server; Context does."),
     "num_ctx": _help(
         "How much text the AI can read at once, in tokens. 32768 is the default.",
         "How much the AI can hold in its head at once: your question, the manual pages it found and its own "
@@ -2931,8 +2931,8 @@ HELP: dict[str, tuple[str, str, str]] = {
         "Names the model that answers Thorough questions. Local models are the ones you have downloaded; "
         "for a cloud provider, press Test on its key to list its models.",
         "Use a preset button for a sensible pick. Change by hand to try another model you have downloaded.",
-        "A 27B model gives the best local answers but needs about 22 GB of GPU memory or more (q4) and "
-        "more for q8. A smaller model like qwen3:8b is quick but misses more. A model with no tool support "
+        "A 27B model gives the best local answers. q4_K_M is about 18 GB and fits one 24 GB card; "
+        "q8_0 is about 30 GB and needs two 24 GB cards. A smaller model like qwen3:8b is quick but misses more. A model with no tool support "
         "cannot search your manuals."),
     "thorough_think": _help(
         "Let the Thorough model think before answering. Better answers, slower.",
@@ -3014,10 +3014,11 @@ HELP: dict[str, tuple[str, str, str]] = {
         "A: Thorough 27B q8 plus a small Quick 8B. B: Thorough 27B q8 plus Quick 27B q4, swapping needed. "
         "C: the one 27B q8 for both roles. All three use local models, with Thorough thinking on and Quick off.",
         "Fills in both roles at once. **A**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3:8b` (both stay loaded). "
-        "**B**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3.8:27b-q4_K_M` (18 GB; one loaded at a time, needs "
-        "Model swapping). **C**: `qwen3.8:27b-q8_0` for both roles (never reloads).",
-        "A for two big GPUs (about 44 GB or more). C or a q4 pair for one 24 GB GPU. "
-        "Press Save afterwards; a preset only fills the boxes.",
+        "**B**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3.8:27b-q4_K_M` (one loaded at a time, needs "
+        "Model swapping). **C**: `qwen3.8:27b-q8_0` for both roles (never reloads). Sizes: 27B q8_0 is about 30 GB "
+        "(needs two 24 GB cards, so A, B and C all need that), 27B q4_K_M about 18 GB, qwen3:8b about 5 GB.",
+        "A, B or C only with two 24 GB cards (44 GB or more). With one 24 GB card, set both roles to "
+        "`qwen3.8:27b-q4_K_M` (the first-run default for 22 to 43 GB). Press Save afterwards; a preset only fills the boxes.",
         "A answers Quick questions fastest and never reloads, but needs the most GPU memory. B saves memory "
         "but reloads on every role switch. C is simplest, but Quick uses the big model too. "
         "Models are never downloaded until you click Pull."),
