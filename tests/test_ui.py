@@ -1134,3 +1134,44 @@ def test_save_with_a_new_cloud_key_refreshes_that_providers_model_lists(tmp_home
     assert isinstance(t, gr.Dropdown) and [c[0] for c in t.choices] == ["anthropic-m1", "anthropic-m2"]
     assert not isinstance(_out(fn, out, "set-quick_model"), gr.Dropdown)  # Quick is local: left alone
     assert "sk-a" not in (tmp_home / "config.json").read_text()
+
+
+# ---- final fix wave (v0.2): M6 / R20, Rec 3 ----
+def test_background_startup_skips_the_engine_when_no_role_is_local(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home)
+    s = core.get_settings()
+    s.thorough_provider = s.quick_provider = "openai"
+    s.thorough_model = s.quick_model = "gpt-x"
+    core.set_settings(s)
+    calls = []
+    monkeypatch.setattr(core, "install_engine", lambda *a, **k: calls.append("install"))
+    monkeypatch.setattr(core, "start_engine", lambda *a, **k: calls.append("start"))
+    monkeypatch.setattr(core, "missing_role_models", lambda: ["x:1"])  # nothing to preload
+    monkeypatch.setattr(app.threading, "Thread", InlineThread)
+    app._background_startup(core, IndexJob(core))
+    assert calls == []
+    s.quick_provider, s.quick_model = "local", "x:1"
+    core.set_settings(s)
+    app._background_startup(core, IndexJob(core))
+    assert calls == ["install", "start"]
+
+
+def test_selftest_checks_cloud_provider_imports(tmp_home, monkeypatch):
+    import os
+    monkeypatch.setenv("NO_PROXY", "corp.example")
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert main(["--selftest"]) == 0
+    assert "selftest step cloud-imports OK" in (tmp_home / "logs" / "selftest.log").read_text()
+    assert os.environ["NO_PROXY"] == "corp.example" and "no_proxy" not in os.environ
+
+
+@pytest.mark.parametrize("exc", [ModuleNotFoundError("No module named 'httpx_aiohttp'"),
+                                 RuntimeError("litellm.APIConnectionError: No module named 'google'")])
+def test_selftest_fails_when_a_cloud_path_cannot_import(tmp_home, monkeypatch, exc):
+    class Broken:
+        def generate(self, messages, **kw):
+            raise exc
+    monkeypatch.setattr(app, "_cloud_model", lambda *a, **k: Broken())
+    assert main(["--selftest"]) == 1
+    log = (tmp_home / "logs" / "selftest.log").read_text()
+    assert "selftest FAILED" in log and "cloud-imports" in log and "No module named" in log

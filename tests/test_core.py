@@ -915,3 +915,33 @@ def test_two_model_preload_names_the_role_loading(tmp_home, fake_ollama_url, mon
     monkeypatch.setattr(app.Models, "load", lambda self, n, c: seen.append(core.loading_text) or real(self, n, c))
     core.preload_roles()
     assert seen == ["Loading Thorough (a:1)…", "Loading Quick (b:1)…"] and core.loading_text is None
+
+
+# ---- final fix wave (v0.2): M4 ----
+def _cloud_core(sample_home, monkeypatch, exc):
+    monkeypatch.setattr(app.keyring, "get_password", lambda *a: "sk-old")
+    core = Core(home=sample_home, models_by_role={"thorough": RaisingModel(exc)})
+    s = core.get_settings()
+    s.thorough_provider, s.thorough_model = "anthropic", "claude-x"
+    core.set_settings(s)
+    return core
+
+
+def test_rejected_cloud_key_at_question_time_is_explained(sample_home, monkeypatch):
+    import litellm
+    err = litellm.AuthenticationError(message="AnthropicException - invalid x-api-key", llm_provider="anthropic",
+                                      model="claude-x")
+    core = _cloud_core(sample_home, monkeypatch, err)
+    evs = list(core.ask("why?", core.new_session()))
+    assert evs[-1] == Event("error", "Anthropic (Claude) rejected the API key. "
+                                     "Paste a new one under Settings → Cloud and press Test.")
+
+
+def test_cloud_401_without_litellm_type_is_explained_and_other_errors_unchanged(sample_home, monkeypatch):
+    class Unauthorized(Exception):
+        status_code = 401
+    core = _cloud_core(sample_home, monkeypatch, Unauthorized("401 Unauthorized"))
+    assert list(core.ask("why?", core.new_session()))[-1].text.startswith("Anthropic (Claude) rejected the API key.")
+    core = _cloud_core(sample_home, monkeypatch, ConnectionError("refused"))
+    text = list(core.ask("why?", core.new_session()))[-1].text
+    assert text.startswith("Couldn't get an answer from the model:") and "refused" in text

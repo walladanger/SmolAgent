@@ -775,6 +775,30 @@ class CloudError(Exception):
     """A cloud provider problem with a message fit to show the user."""
 
 
+CLOUD_TIMEOUT_S = 120  # seconds per cloud request: a stuck provider ends in an error instead of a hang
+
+
+def _exc_chain(e: BaseException, limit: int = 12) -> Iterator[BaseException]:
+    """`e`, then the exceptions it was raised from or during (smolagents and LiteLLM both wrap errors)."""
+    seen: set[int] = set()
+    x: BaseException | None = e
+    while x is not None and id(x) not in seen and len(seen) < limit:
+        seen.add(id(x))
+        yield x
+        x = x.__cause__ or x.__context__
+
+
+def is_auth_error(e: BaseException) -> bool:
+    """True when a provider rejected the API key (LiteLLM AuthenticationError, or any HTTP 401)."""
+    return any(getattr(x, "status_code", None) == 401 or type(x).__name__ == "AuthenticationError"
+               for x in _exc_chain(e))
+
+
+def cloud_key_rejected_text(provider: str) -> str:
+    return (f"{CLOUD_PROVIDERS[provider].label} rejected the API key. "
+            "Paste a new one under Settings → Cloud and press Test.")
+
+
 def cloud_key(provider: str) -> str | None:
     try:
         return keyring.get_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user) or None
@@ -821,17 +845,23 @@ def build_model(s: Settings, role_name: str, engine_url: str | None = None, can_
     sent only when `can_think` (the model reports the "thinking" capability). Cloud roles send neither."""
     provider, model, think = role(s, role_name)
     if provider in CLOUD_PROVIDERS:
-        cp = CLOUD_PROVIDERS[provider]
         key = cloud_key(provider)
         if not key:
-            raise CloudError(f"No {cp.label} API key set. Add an API key in Settings.")
-        return LiteLLMModel(model_id=cp.prefix + model, api_key=key)
+            raise CloudError(f"No {CLOUD_PROVIDERS[provider].label} API key set. Add an API key in Settings.")
+        return _cloud_model(provider, model, key)
     base = engine_url if s.provider == "engine" else s.ollama_url
     _point_litellm_at(base)
     kw: dict = {"num_ctx": s.num_ctx, "keep_alive": -1}
     if can_think:
         kw["reasoning_effort"] = "high" if think else "none"
     return LiteLLMModel(model_id=f"ollama_chat/{model}", api_base=base, **kw)
+
+
+def _cloud_model(provider: str, model: str, key: str, **extra) -> Model:
+    """The cloud path of build_model (also run by --selftest): a LiteLLM model for a cloud provider id,
+    with a request timeout and no reasoning_effort (ruling R2)."""
+    return LiteLLMModel(model_id=CLOUD_PROVIDERS[provider].prefix + model, api_key=key, timeout=CLOUD_TIMEOUT_S,
+                        **extra)
 
 
 def build_agent(library: "Library", model: Model) -> ToolCallingAgent:
@@ -2381,8 +2411,7 @@ class Core:
             yield Event("error", f"Couldn't load the {role_name.capitalize()} model: {_one_line(e)}")
             return
         except Exception as e:
-            yield Event("error", f"Couldn't get an answer from the model: {_one_line(e)}. "
-                                 "Check Settings → Test connection.")
+            yield Event("error", self._answer_error(role_name, e))
             return
         try:
             if session.agent is None:
@@ -2402,8 +2431,14 @@ class Core:
                 raise RuntimeError("the model gave no answer")
             yield Event("answer", answer, self._pages_for(answer), header)
         except Exception as e:
-            yield Event("error", f"Couldn't get an answer from the model: {_one_line(e)}. "
-                                 "Check Settings → Test connection.")
+            yield Event("error", self._answer_error(role_name, e))
+
+    def _answer_error(self, role_name: str, e: BaseException) -> str:
+        """One line for a failed answer; a cloud role whose key was rejected says what to do about it."""
+        provider = role(self.settings, role_name)[0]
+        if provider in CLOUD_IDS and is_auth_error(e):
+            return cloud_key_rejected_text(provider)
+        return f"Couldn't get an answer from the model: {_one_line(e)}. Check Settings → Test connection."
 
     @staticmethod
     def _step_text(call: "ToolCall") -> str | None:
@@ -3833,6 +3868,47 @@ def _agent_roundtrip(library: "Library") -> None:
                 os.environ[k] = v
 
 
+SELFTEST_UNREACHABLE = "http://127.0.0.1:9"  # the discard port: nothing listens there
+
+
+def _import_failure(e: BaseException) -> str | None:
+    """The import problem behind `e` (an ImportError, or LiteLLM's wrapped "No module named ..."), else None."""
+    for x in _exc_chain(e):
+        if isinstance(x, ImportError) or "No module named" in str(x):
+            return f"{type(x).__name__}: {_one_line(x)}"
+    return None
+
+
+def _cloud_imports_check() -> None:
+    """Selftest step: one LiteLLM completion per cloud provider through build_model's cloud path, aimed at
+    a closed loopback port (no network, no real key). Each must fail with a connection / API error; an
+    import error means the frozen build lacks a lazily imported piece of that provider's code."""
+    import litellm
+    from smolagents import ChatMessage
+
+    saved = {k: os.environ.get(k) for k in ("NO_PROXY", "no_proxy")}
+    quiet = litellm.suppress_debug_info
+    try:
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
+        litellm.suppress_debug_info = True  # no "Give Feedback / Get Help" banner per expected failure
+        for provider in CLOUD_IDS:
+            model = _cloud_model(provider, "selftest", "sk-selftest", api_base=SELFTEST_UNREACHABLE, num_retries=0)
+            try:
+                model.generate([ChatMessage(role="user", content=[{"type": "text", "text": "ping"}])])
+            except Exception as e:
+                missing = _import_failure(e)
+                assert missing is None, f"cloud-imports: the {provider} path can't import: {missing}"
+            else:
+                raise AssertionError(f"cloud-imports: {provider} answered from {SELFTEST_UNREACHABLE}")
+    finally:
+        litellm.suppress_debug_info = quiet
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _selftest_body() -> None:
     log = data_dir() / "logs" / "selftest.log"  # the real data dir, resolved before the temp home
     with _temp_home() as tmp:
@@ -3850,6 +3926,8 @@ def _selftest_body() -> None:
         finally:
             lib.close()  # before the temp dir is deleted (Windows can't delete open files)
     _log_result(log, "selftest step agent-roundtrip OK")
+    _cloud_imports_check()
+    _log_result(log, "selftest step cloud-imports OK")
 
 
 def check_engine_selftest(events: list[Event], page_counts: dict[str, int]) -> tuple[list[str], list[str]]:
@@ -3982,6 +4060,8 @@ def _background_startup(core: Core, job: IndexJob) -> None:
     def engine_job() -> None:
         try:
             core.install_engine()  # a no-op when the engine is installed
+            if core.get_settings().provider != "engine":  # switched to External Ollama while downloading
+                return
             core.start_engine()
             preload()
         except Exception as e:
@@ -3997,7 +4077,8 @@ def _background_startup(core: Core, job: IndexJob) -> None:
         except Exception as e:
             print(f"model preload failed: {_one_line(e)}", file=sys.stderr)
 
-    if s.provider == "engine":
+    local_role = any(role(s, r)[0] not in CLOUD_IDS for r in ROLES)
+    if s.provider == "engine" and local_role:  # all-cloud roles: no engine to install or start (R20)
         threading.Thread(target=engine_job, name="engine-startup", daemon=True).start()
     elif s.provider == "ollama":
         threading.Thread(target=ollama_job, name="role-preload", daemon=True).start()

@@ -268,3 +268,11 @@ def test_build_model_ollama_sets_api_base_env(monkeypatch):
 # ---- M4: LiteLLM uses its bundled cost map (no network fetch at import) ----
 def test_litellm_local_cost_map_env():
     assert os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") == "True"
+
+
+# ---- final fix wave (v0.2): M5 ----
+def test_cloud_role_model_has_a_request_timeout(monkeypatch):
+    monkeypatch.setattr(app.keyring, "get_password", lambda s, u: "sk")
+    for provider in ("anthropic", "openai", "gemini"):
+        m = build_model(Settings(quick_provider=provider, quick_model="m"), "quick")
+        assert m.kwargs["timeout"] == 120, provider
