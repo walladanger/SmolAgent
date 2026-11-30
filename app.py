@@ -866,9 +866,137 @@ def _cloud_model(provider: str, model: str, key: str, **extra) -> Model:
                         **extra)
 
 
-def build_agent(library: "Library", model: Model) -> ToolCallingAgent:
+# ---- structured answers (HTML UI, roadmap Stage 3) ----
+STRUCTURED_PROMPT = """
+OUTPUT FORMAT (required): call final_answer with ONE JSON object (no prose around it):
+{"kind": "howto" | "diag" | "look",
+ "title": "short title", "intro": "one or two sentences", "value": "only for look: the value, e.g. 120 Nm",
+ "steps": [{"title": "Undo both guide pins", "text": "what to do, from the page",
+            "page": {"file": "<exact file name>", "page": <page number you read>},
+            "part": "the part to look at on that page", "chips": ["30 Nm on refit"],
+            "detail": [["Where", "..."], ["How", "..."], ["Tool", "..."], ["Watch out", "..."], ["Done when", "..."]],
+            "level": "only for diag: Most likely | Check next | Less likely", "checks": ["only for diag"]}],
+ "kit": {"tools": [{"name": "Torque wrench 5 to 50 Nm", "steps": [4, 7]}],
+         "fasteners": [{"qty": 2, "type": "Guide pin", "note": "30 Nm", "step": 4,
+                        "page": {"file": "<file>", "page": <page>}}]}}
+Rules: every step cites a page you opened with read_page. Torques, sizes and counts only from pages you read.
+"detail" lines must come from the pages; leave out any you cannot support. Steps are numbered from 1 in the
+order given; kit "steps" and "step" use those numbers. HOW-TO: steps in work order. DIAGNOSIS: steps are the
+likely causes, most likely first, each with "checks". LOOK-UP: kind "look", one step with the page."""
+
+ANSWER_KINDS = ("howto", "diag", "look")
+
+
+def _json_blob(raw) -> dict | None:
+    """The JSON object a model put in final_answer: a dict already, or text that holds one (fences ok)."""
+    if isinstance(raw, dict):
+        return raw
+    text = str(raw or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    a, b = text.find("{"), text.rfind("}")
+    if a < 0 or b <= a:
+        return None
+    try:
+        obj = json.loads(text[a:b + 1])
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _match_file(name, counts: dict[str, int]) -> str | None:
+    if not isinstance(name, str) or not name.strip():
+        return None
+    if name in counts:
+        return name
+    low = {k.lower(): k for k in counts}
+    n = name.strip().lower()
+    return low.get(n) or low.get(n + ".pdf") or next((k for lk, k in low.items() if Path(lk).stem == Path(n).stem), None)
+
+
+def _page_ref(ref, counts: dict[str, int]) -> dict | None:
+    if not isinstance(ref, dict):
+        return None
+    f = _match_file(ref.get("file"), counts)
+    try:
+        p = int(ref.get("page"))
+    except (TypeError, ValueError):
+        return None
+    if f is None or not 1 <= p <= counts[f]:
+        return None
+    return {"file": f, "page": p}
+
+
+def _texts(v, limit: int = 12) -> list[str]:
+    return [str(x).strip() for x in v if isinstance(x, (str, int, float)) and str(x).strip()][:limit] if isinstance(v, list) else []
+
+
+def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dict:
+    """The model's final answer as the UI's answer dict (roadmap Stage 3 schema). Invalid pieces are
+    dropped, not guessed: a page that doesn't exist is removed; a page the model never opened stays but
+    the step is marked unverified. Text that isn't the JSON object becomes a plain look-up answer."""
+    obj = _json_blob(raw)
+    if obj is None:
+        return {"kind": "look", "title": "Answer", "intro": str(raw or "").strip(), "steps": [],
+                "kit": {"tools": [], "fasteners": []}, "sources": [], "structured": False}
+    steps = []
+    for s in obj.get("steps") if isinstance(obj.get("steps"), list) else []:
+        if not isinstance(s, dict):
+            continue
+        title, text = str(s.get("title") or "").strip(), str(s.get("text") or "").strip()
+        if not title and not text:
+            continue
+        page = _page_ref(s.get("page"), counts)
+        step = {"title": title or text[:60], "text": text, "page": page,
+                "unverified": page is not None and (page["file"], page["page"]) not in read,
+                "part": str(s.get("part") or "").strip(), "chips": _texts(s.get("chips"), 4),
+                "detail": [[str(h).strip(), str(t).strip()] for h, t in
+                           (d for d in (s.get("detail") or []) if isinstance(d, (list, tuple)) and len(d) == 2)
+                           if str(h).strip() and str(t).strip()][:8]}
+        if s.get("level"):
+            step["level"] = str(s["level"]).strip()
+        if s.get("checks"):
+            step["checks"] = _texts(s.get("checks"), 8)
+        steps.append(step)
+    n = len(steps)
+    kit = obj.get("kit") if isinstance(obj.get("kit"), dict) else {}
+    tools = []
+    for t in kit.get("tools") if isinstance(kit.get("tools"), list) else []:
+        if isinstance(t, dict) and str(t.get("name") or "").strip():
+            st = sorted({int(x) for x in t.get("steps") or [] if isinstance(x, int) or str(x).isdigit()
+                         if 1 <= int(x) <= n}) if isinstance(t.get("steps"), list) else []
+            tools.append({"name": str(t["name"]).strip(), "steps": st})
+    fasteners = []
+    for f in kit.get("fasteners") if isinstance(kit.get("fasteners"), list) else []:
+        if not isinstance(f, dict) or not str(f.get("type") or "").strip():
+            continue
+        try:
+            qty = int(f.get("qty") or 1)
+        except (TypeError, ValueError):
+            qty = 1
+        try:
+            step = int(f.get("step")) if f.get("step") is not None else None
+        except (TypeError, ValueError):
+            step = None
+        fasteners.append({"qty": max(1, min(qty, 99)), "type": str(f["type"]).strip(),
+                          "note": str(f.get("note") or "").strip(),
+                          "step": step if step is not None and 1 <= step <= n else None,
+                          "page": _page_ref(f.get("page"), counts)})
+    kind = obj.get("kind") if obj.get("kind") in ANSWER_KINDS else ("howto" if n > 1 else "look")
+    sources, seen = [], set()
+    for ref in [s["page"] for s in steps if s["page"]] + [{"file": f, "page": p} for f, p in sorted(read)]:
+        key = (ref["file"], ref["page"])
+        if key not in seen:
+            seen.add(key)
+            sources.append(ref)
+    return {"kind": kind, "title": str(obj.get("title") or "Answer").strip(), "intro": str(obj.get("intro") or "").strip(),
+            "value": str(obj.get("value") or "").strip(), "steps": steps,
+            "kit": {"tools": tools, "fasteners": fasteners}, "sources": sources, "structured": True}
+
+
+def build_agent(library: "Library", model: Model, structured: bool = False) -> ToolCallingAgent:
     tools = [SearchManualsTool(library), ReadPageTool(library), ListManualsTool(library)]
-    return ToolCallingAgent(tools=tools, model=model, max_steps=6, instructions=SYSTEM_PROMPT,
+    prompt = SYSTEM_PROMPT + (STRUCTURED_PROMPT if structured else "")
+    return ToolCallingAgent(tools=tools, model=model, max_steps=8 if structured else 6, instructions=prompt,
                              verbosity_level=LogLevel.OFF)  # a desktop app: no console output
 
 
@@ -1776,6 +1904,7 @@ class Event:
     text: str
     pages: list[tuple[str, int, Path]] = field(default_factory=list)
     header: str = ""  # "answer" events: who answered, e.g. "Thorough · qwen3:8b · thinking on"
+    data: dict | None = None  # "answer" events with structured=True: the parse_answer() dict
 
 
 @dataclass
@@ -2006,6 +2135,7 @@ class ChatSession:
     def __init__(self) -> None:
         self.agent: ToolCallingAgent | None = None
         self.model: Model | None = None
+        self.structured = False  # the agent was built for the HTML UI's JSON answers
 
 
 class Core:
@@ -2585,7 +2715,7 @@ class Core:
                           f"({ens.model}), thinking {'on' if o_think and used_think else 'off'}.")
         return self._model_for(role_name, base, can_think), self._header(role_name, can_think)
 
-    def ask(self, question: str, session: ChatSession, mode: str = "auto") -> Iterator[Event]:
+    def ask(self, question: str, session: ChatSession, mode: str = "auto", structured: bool = False) -> Iterator[Event]:
         if not self.library.page_counts():
             yield Event("error", EMPTY_LIBRARY_TEXT)
             return
@@ -2602,21 +2732,34 @@ class Core:
             yield Event("error", self._answer_error(role_name, e))
             return
         try:
-            if session.agent is None:
-                session.agent = build_agent(self.library, model)
+            if session.agent is None or session.structured != structured:
+                session.agent = build_agent(self.library, model, structured)
+                session.structured = structured
             elif session.model is not model:
                 session.agent.model = model  # keeps the conversation memory
             session.model = model
-            answer: str | None = None
+            answer = None
+            read: set[tuple[str, int]] = set()
+            counts = self.library.page_counts()
             for item in session.agent.run(question, stream=True, reset=False):
                 if isinstance(item, ToolCall):
                     text = self._step_text(item)
                     if text:
                         yield Event("step", text)
+                    args = item.arguments if isinstance(item.arguments, dict) else {}
+                    if item.name == "read_page":
+                        ref = _page_ref(args, counts)
+                        if ref:
+                            read.add((ref["file"], ref["page"]))
                 elif isinstance(item, FinalAnswerStep):
-                    answer = str(item.output)
+                    answer = item.output
             if answer is None:
                 raise RuntimeError("the model gave no answer")
+            if structured:
+                data = parse_answer(answer, counts, read)
+                yield Event("answer", data["intro"] or data["title"], [], header, data)
+                return
+            answer = str(answer)
             yield Event("answer", answer, self._pages_for(answer), header)
         except Exception as e:
             yield Event("error", self._answer_error(role_name, e))
