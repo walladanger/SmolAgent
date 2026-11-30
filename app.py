@@ -2255,9 +2255,8 @@ class Core:
         """Load the role models and pin them. None (nothing done) when there's no local role or the
         backend can't be reached; failures become a notice, never an exception. Each call replaces the
         load notices with its own."""
-        with self._lock:  # the settings and their generation, read together before waiting for the slots
-            s, gen = self.settings, self._gen
-        base = self._base_url()
+        with self._lock:  # settings, generation and backend read together, before waiting for the slots
+            s, gen, base = self.settings, self._gen, self._base_url()
         targets = self._role_targets(s)
         thorough, quick = targets[ROLES[0]], targets[ROLES[1]]
         with self._slots_lock:  # ask() waits for us instead of racing our loads
