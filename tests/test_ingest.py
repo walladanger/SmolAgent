@@ -52,8 +52,8 @@ def test_corrupt_pdf_raises_ingest_error(corrupt_pdf):
 
 
 def test_settings_roundtrip_and_corrupt_file(tmp_home):
-    s = load_settings(); s.engine_model = "x"; save_settings(s)
-    assert load_settings().engine_model == "x"
+    s = load_settings(); s.theme = "Ocean"; save_settings(s)
+    assert load_settings().theme == "Ocean"
     (data_dir() / "config.json").write_text("{not json")
     assert load_settings().engine_port == 11435 and load_settings().provider == "engine"
 

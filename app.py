@@ -58,11 +58,8 @@ class Settings:
     provider: str = "engine"  # local backend: engine | ollama
     engine_port: int = 11435
     engine_models_dir: str = ""  # "" means data_dir()/models
-    engine_model: str = DEFAULT_ENGINE_MODEL  # deprecated v1 field: removed in Task 6
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = DEFAULT_ENGINE_MODEL  # deprecated v1 field: removed in Task 6
     num_ctx: int = 32768
-    cloud_model: str = ""  # deprecated v1 field: removed in Task 6
     thorough_provider: str = "local"  # local | anthropic | openai | gemini
     thorough_model: str = DEFAULT_ENGINE_MODEL
     thorough_think: bool = True
@@ -2262,7 +2259,15 @@ THEMES = {
     "Ocean": gr.themes.Ocean,
     "Monochrome": gr.themes.Monochrome,
 }
-PROVIDER_LABELS = {"Built-in engine": "engine", "External Ollama": "ollama", "Cloud": "cloud"}
+PROVIDER_LABELS = {"Built-in engine": "engine", "External Ollama": "ollama"}  # local backends only
+ROLE_PROVIDERS = [("Local", "local")] + [(CLOUD_PROVIDERS[c].label, c) for c in CLOUD_IDS]
+CHAT_MODES = ["Auto", "Quick", "Thorough"]
+EXPERIMENTAL = " (experimental)"
+SLOW_LOAD_S = 20
+SETTINGS_KEYS = ("backend", "port", "models_dir", "ollama_url", "num_ctx", "kv_cache", "gpus", "cpu_only",
+                 "thorough_provider", "thorough_model", "thorough_think",
+                 "quick_provider", "quick_model", "quick_think",
+                 "swapping", "theme", "anthropic_key", "openai_key", "gemini_key")
 GPU_NOTE = "Both engines share your GPU. Large models in both at once can slow each other down."
 MODELS_DIR_NOTE = "Pointing this at your normal Ollama folder shares models: deleting here deletes there too."
 STATUS_FAST, STATUS_SLOW = 3, 30  # seconds between status checks: while not ok / once ready
@@ -2321,8 +2326,10 @@ def _steps_title(searched: int, read: int) -> str:
             f"read {read} {'page' if read == 1 else 'pages'}")
 
 
-def chat_send(core: Core, question: str, chat: ChatState | None) -> Iterator[tuple[list, str, ChatState]]:
-    """Stream one question: steps in a collapsible message, then the answer, then the page gallery."""
+def chat_send(core: Core, question: str, chat: ChatState | None,
+              mode: str = "auto") -> Iterator[tuple[list, str, ChatState]]:
+    """Stream one question: steps in a collapsible message, then the answer (headed by who answered),
+    then the page gallery. mode is auto | quick | thorough (any case)."""
     if chat is None:
         chat = ChatState(core.new_session())
     q = (question or "").strip()
@@ -2335,7 +2342,7 @@ def chat_send(core: Core, question: str, chat: ChatState | None) -> Iterator[tup
     lines: list[str] = []
     searched = read = 0
     yield list(msgs), "", chat
-    for ev in core.ask(q, chat.session):
+    for ev in core.ask(q, chat.session, (mode or "auto").lower()):
         if ev.kind == "step":
             searched += ev.text.startswith("searched")
             read += ev.text.startswith("read ")
@@ -2351,7 +2358,8 @@ def chat_send(core: Core, question: str, chat: ChatState | None) -> Iterator[tup
             if ev.kind == "error":
                 msgs.append({"role": "assistant", "content": f"⚠️ {ev.text}"})
             else:
-                msgs.append({"role": "assistant", "content": ev.text})
+                head = f"*{ev.header}*\n\n" if ev.header else ""
+                msgs.append({"role": "assistant", "content": head + ev.text})
                 if ev.pages:
                     shots = [(str(png), f"{f} p.{p}") for f, p, png in ev.pages]
                     msgs.append({"role": "assistant", "content": gr.Gallery(shots, columns=6, height="auto")})
@@ -2443,13 +2451,15 @@ def pull_view(core: Core, pulls: PullManager):
 
 
 def status_view(core: Core, pulls: PullManager) -> tuple[str, bool, float]:
-    """(status line, show the Pull recommended button, seconds until the next check)."""
+    """(status line, show the Pull role models button, seconds until the next check)."""
     st = core.status()
     text = st.text
     if pulls.active():
         text += f" · pulling {pulls.name} {pulls.percent()}%"
     elif pulls.message and not st.ok:
         text += f"\n\n{pulls.message}"
+    for note in core.notices:
+        text += f"\n\nℹ {note}"
     show = bool(core.missing_role_models()) and not pulls.active()
     return text, show, STATUS_SLOW if st.ok and not pulls.active() else STATUS_FAST
 
@@ -2557,8 +2567,13 @@ def index_run(core: Core, folder: str) -> Iterator[tuple[str, str, str]]:
 
 # ---- models ----
 def installed_rows(core: Core) -> list[list[str]]:
+    """Name, size, tools mark. A Hugging Face model without confirmed tool support is marked experimental."""
     marks = {True: "✓", False: "✗", None: "?"}
-    return [[m.name, f"{m.size_bytes / 1e9:.2f}", marks[m.tools]] for m in core.models().installed()]
+    rows = []
+    for m in core.models().installed():
+        name = m.name + (EXPERIMENTAL if m.name.startswith("hf.co/") and m.tools is not True else "")
+        rows.append([name, f"{m.size_bytes / 1e9:.2f}", marks[m.tools]])
+    return rows
 
 
 def installed_view(core: Core) -> tuple[list[list[str]], str]:
@@ -2579,18 +2594,25 @@ def search_models(core: Core, query: str) -> tuple[list[list[str]], str]:
     return [[m.name, ", ".join(m.sizes), m.description] for m in found], ""
 
 
-def use_model(core: Core, name: str) -> str:
+def _plain_model_name(name: str) -> str:
+    """A table cell back to the real model name (drops the experimental suffix)."""
+    name = (name or "").strip()
+    return name[:-len(EXPERIMENTAL)] if name.endswith(EXPERIMENTAL) else name
+
+
+def use_model(core: Core, name: str, role_name: str) -> str:
+    """Point one role (thorough | quick) at an installed local model."""
+    name = _plain_model_name(name)
     if not name:
         return "Click a row in the table first."
+    if role_name not in ROLES:
+        return f"Unknown role: {role_name}."
     s = core.get_settings()
-    if s.provider == "cloud":
-        return "Models are managed by your cloud provider."
-    if s.provider == "ollama":
-        s.ollama_model = name
-    else:
-        s.engine_model = name
+    setattr(s, f"{role_name}_provider", "local")
+    setattr(s, f"{role_name}_model", name)
+    s.roles_set = True
     core.set_settings(s)
-    return f"Using {name}."
+    return f"{role_name.capitalize()} now uses {name}."
 
 
 def delete_model(core: Core, name: str) -> str:
@@ -2604,30 +2626,150 @@ def delete_model(core: Core, name: str) -> str:
 
 
 # ---- settings / engine ----
-def save_ui_settings(core: Core, provider: str, port, models_dir: str, ollama_url: str, ollama_model: str,
-                     cloud_model: str, api_key: str, theme: str) -> tuple[str, str]:
-    """Save form values. Returns (message, new value for the key box: always empty)."""
+def gpu_choices(core: Core) -> list[tuple[str, str]]:
+    """(label, uuid) for each GPU found by the last detection."""
+    out = []
+    for g in core.gpus():
+        pcie = f"PCIe {g.pcie_gen}.0 x{g.pcie_width}" if "?" not in (g.pcie_gen, g.pcie_width) else "PCIe ?"
+        out.append((f"{g.name} · {round(g.vram_mb / 1024)} GB · {pcie}" + (" · 🖥" if g.display else ""), g.uuid))
+    return out
+
+
+def gpu_view(core: Core) -> tuple[list[tuple[str, str]], list[str], str]:
+    """(choices, ticked uuids, note) for the GPU picker."""
+    choices = gpu_choices(core)
     s = core.get_settings()
-    s.provider = PROVIDER_LABELS.get(provider, s.provider)
-    s.engine_port = int(port or s.engine_port)
-    s.engine_models_dir = (models_dir or "").strip()
-    s.ollama_url = (ollama_url or "").strip() or s.ollama_url
-    s.ollama_model = (ollama_model or "").strip() or s.ollama_model
-    s.cloud_model = (cloud_model or "").strip()
-    s.theme = theme if theme in THEMES else s.theme
-    notes = []
-    key = (api_key or "").strip()
+    present = [u for _, u in choices]
+    ticked = present if s.gpus is None else [u for u in present if u in s.gpus]
+    note = "" if choices else "No NVIDIA GPU found yet. GPUs are detected when the engine starts."
+    return choices, ticked, note
+
+
+def preset_values(name: str) -> dict:
+    """Role fields (save_ui_settings keys) for preset A, B or C."""
+    s = apply_preset(Settings(), name)
+    return {f"{r}_{f}": v for r in ROLES for f, v in zip(("provider", "model", "think"), role(s, r))}
+
+
+def preset_b_interactive(swapping: bool) -> bool:
+    """Preset B puts two big models side by side, which only works with swapping on."""
+    return bool(swapping)
+
+
+def load_times_md(core: Core) -> str:
+    lines = [f"{r.capitalize()}: {core.load_times[r]:.1f} s" for r in ROLES if r in core.load_times]
+    if not lines:
+        return "Load times show here once the role models have loaded."
+    if core.get_settings().swapping and any(t > SLOW_LOAD_S for t in core.load_times.values()):
+        lines.append(f"Loading took over {SLOW_LOAD_S} s. If your models are on a slow drive, move them to an "
+                     "SSD or turn Model swapping off.")
+    return "\n\n".join(lines)
+
+
+def role_model_choices(core: Core, provider: str) -> list[str]:
+    """Models a role can use: installed ones for local, the key's models for a cloud provider."""
+    if provider == "local":
+        try:
+            return [m.name for m in core.models().installed()]
+        except (EngineError, requests.RequestException):
+            return []
+    key = cloud_key(provider) if provider in CLOUD_IDS else None
+    if not key:
+        return []
+    try:
+        return list_cloud_models(provider, key)
+    except CloudError:
+        return []
+
+
+def cloud_test(core: Core, provider: str, key: str) -> tuple[str, list[str]]:
+    """Store a typed key, then list the provider's models. Returns (message, models)."""
+    label = CLOUD_PROVIDERS[provider].label
+    key = (key or "").strip()
     if key:
         try:
-            keyring.set_password("SmolAgent", "cloud_api_key", key)
-            notes.append("API key stored in the system keyring.")
-        except Exception as e:
-            notes.append(f"Couldn't store the API key: {_one_line(e)}")
+            set_cloud_key(provider, key)
+        except Exception as e:  # noqa: BLE001 - keyring backends raise assorted errors
+            return f"Couldn't store the {label} key: {_one_line(e)}", []
+    else:
+        key = cloud_key(provider) or ""
+    if not key:
+        return f"Paste your {label} API key first.", []
+    try:
+        models = list_cloud_models(provider, key)
+    except CloudError as e:
+        return str(e), []
+    return f"Connected · {len(models)} models", models
+
+
+def save_ui_settings(core: Core, v: dict) -> str:
+    """Save the Settings form. `v` holds SETTINGS_KEYS; a missing key leaves that setting alone and a
+    blank API key keeps the stored one. Returns the message to show."""
+    s = core.get_settings()
+    old = core.get_settings()
+    notes: list[str] = []
+    if "backend" in v:
+        s.provider = PROVIDER_LABELS.get(v["backend"], v["backend"]) if v["backend"] else s.provider
+        if s.provider not in PROVIDER_LABELS.values():
+            s.provider = old.provider
+    for key, attr in (("port", "engine_port"), ("num_ctx", "num_ctx")):
+        try:
+            if v.get(key):
+                setattr(s, attr, int(v[key]))
+        except (TypeError, ValueError):
+            notes.append(f"Ignored {key.replace('_', ' ')}: {v[key]!r} isn't a number.")
+    if "models_dir" in v:
+        s.engine_models_dir = (v["models_dir"] or "").strip()
+    if (v.get("ollama_url") or "").strip():
+        s.ollama_url = v["ollama_url"].strip()
+    if v.get("kv_cache") in ("f16", "q8_0"):
+        s.kv_cache = v["kv_cache"]
+    if "cpu_only" in v:
+        s.cpu_only = bool(v["cpu_only"])
+    present = [g.uuid for g in core.gpus()]
+    if "gpus" in v and present:
+        ticked = [u for u in present if u in (v["gpus"] or [])]
+        absent = [u for u in (s.gpus or []) if u not in present]  # a reseated card comes back ticked
+        if s.gpus is None and len(ticked) == len(present):
+            s.gpus = None
+        else:
+            s.gpus = ticked + absent
+        if not ticked and not s.cpu_only:
+            s.cpu_only = True
+            notes.append("No GPU ticked, so CPU only is on.")
+    for r in ROLES:
+        provider = v.get(f"{r}_provider")
+        model = (v.get(f"{r}_model") or "").strip()
+        if provider in ("local",) + CLOUD_IDS:
+            if provider != "local" and not model:
+                if provider != role(s, r)[0]:
+                    notes.append(f"{r.capitalize()}: pick a model first.")
+                    continue
+            setattr(s, f"{r}_provider", provider)
+        if model:
+            setattr(s, f"{r}_model", model)
+        if f"{r}_think" in v:
+            setattr(s, f"{r}_think", bool(v[f"{r}_think"]))
+    if "swapping" in v:
+        s.swapping = bool(v["swapping"])
+    if v.get("theme") in THEMES:
+        s.theme = v["theme"]
+    for p in CLOUD_IDS:
+        key = (v.get(f"{p}_key") or "").strip()
+        if key:
+            try:
+                set_cloud_key(p, key)
+                notes.append(f"{CLOUD_PROVIDERS[p].label} key stored in the system keyring.")
+            except Exception as e:  # noqa: BLE001
+                notes.append(f"Couldn't store the {CLOUD_PROVIDERS[p].label} key: {_one_line(e)}")
+    s.roles_set = s.roles_set or any(role(s, r) != role(old, r) for r in ROLES)
     try:
         core.set_settings(s)
     except EngineError as e:
-        return f"Saved, but the engine didn't restart: {e}", ""
-    return " ".join(["Saved."] + notes), ""
+        return " ".join([f"Saved, but the engine didn't restart: {e}"] + notes)
+    if Core._residency_changed(old, s):
+        threading.Thread(target=core.preload_roles, daemon=True).start()
+    return " ".join(["Saved."] + notes)
 
 
 def engine_info(core: Core) -> str:
@@ -2689,7 +2831,8 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
     s0 = core.get_settings()
     pulls = PullManager(core)
     job = index_job or IndexJob(core)
-    provider_label = next(k for k, v in PROVIDER_LABELS.items() if v == s0.provider)
+    backend_label = next((k for k, v in PROVIDER_LABELS.items() if v == s0.provider), "Built-in engine")
+    gpu_choice_list, gpu_ticked, gpu_note_text = gpu_view(core)
 
     with gr.Blocks(title="SmolAgent", analytics_enabled=False) as demo:
         chat_state = gr.State(None)
@@ -2698,10 +2841,12 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
             with gr.Tab("Chat", id="chat"):
                 with gr.Row():
                     status_md = gr.Markdown(core.status().text)
-                    pull_rec = gr.Button("Pull recommended model", visible=False, scale=0, min_width=240)
+                    pull_rec = gr.Button("Pull role models", visible=False, scale=0, min_width=240)
                 chatbot = gr.Chatbot(height=520)
                 with gr.Row():
                     box = gr.Textbox(placeholder="Ask about a fault or a job…", show_label=False, container=False, scale=8)
+                    mode_radio = gr.Radio(CHAT_MODES, value="Auto", show_label=False, container=False, scale=3,
+                                          min_width=220)
                     send = gr.Button("Send", variant="primary", scale=1, min_width=80)
                     new_chat = gr.Button("New chat", scale=1, min_width=100)
 
@@ -2713,26 +2858,48 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
                 index_log = gr.Textbox(label="Log", lines=8, interactive=False)
 
             with gr.Tab("Settings", id="settings"):
-                provider = gr.Radio(list(PROVIDER_LABELS), value=provider_label, label="Provider")
-                with gr.Accordion("Engine", open=True):
-                    eng_info = gr.Markdown(engine_info(core))
-                    with gr.Row():
-                        port = gr.Number(label="Port", value=s0.engine_port, precision=0)
-                        models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
-                                                placeholder=str(data_dir() / "models"), info=MODELS_DIR_NOTE)
-                    with gr.Row():
-                        install_btn = gr.Button("Install engine")
-                        start_btn = gr.Button("Start engine")
-                        update_btn = gr.Button("Update engine")
-                    eng_status = gr.Markdown("")
+                backend = gr.Radio(list(PROVIDER_LABELS), value=backend_label, label="Local backend")
+                with gr.Accordion("GPUs", open=True):
+                    gpu_note = gr.Markdown(gpu_note_text)
+                    gpus = gr.CheckboxGroup(choices=gpu_choice_list, value=gpu_ticked, label="GPUs",
+                                            info="Models run on the ticked GPUs. 🖥 marks a GPU that drives a display.")
+                    cpu_only = gr.Checkbox(label="CPU only", value=s0.cpu_only,
+                                           info="Ignore all GPUs and run on the CPU. Much slower.")
                 with gr.Accordion("Models", open=True):
                     gr.Markdown(GPU_NOTE)
+                    with gr.Row():
+                        preset_a = gr.Button("Preset A")
+                        preset_b = gr.Button("Preset B", interactive=preset_b_interactive(s0.swapping))
+                        preset_c = gr.Button("Preset C")
+                    gr.Markdown("A: Thorough " + f"`{PRESETS['A'][0]}`, Quick `{PRESETS['A'][1]}` · "
+                                f"B: Thorough `{PRESETS['B'][0]}`, Quick `{PRESETS['B'][1]}` (needs swapping) · "
+                                f"C: both `{PRESETS['C'][0]}`")
+                    role_ui: dict[str, dict] = {}
+                    for r in ROLES:
+                        prov, mdl, think = role(s0, r)
+                        name = r.capitalize()
+                        with gr.Row():
+                            role_ui[r] = dict(
+                                provider=gr.Dropdown(ROLE_PROVIDERS, value=prov, label=f"{name} provider",
+                                                     scale=2),
+                                model=gr.Dropdown([mdl] if mdl else [], value=mdl or None, label=f"{name} model",
+                                                  allow_custom_value=True, scale=4),
+                                think=gr.Checkbox(label=f"{name} thinking", value=think, visible=prov == "local",
+                                                  scale=1))
+                    swapping = gr.Checkbox(label="Model swapping", value=s0.swapping,
+                                           info="Unload one role's model to load the other when both don't fit in VRAM.")
+                    load_md = gr.Markdown(load_times_md(core))
+                    with gr.Row():
+                        num_ctx = gr.Number(label="Context (tokens)", value=s0.num_ctx, precision=0)
+                        kv_cache = gr.Radio([("f16 (default)", "f16"), ("q8_0 (half the memory)", "q8_0")],
+                                            value=s0.kv_cache, label="KV cache")
                     gr.Markdown("**Installed**")
                     inst_df = gr.Dataframe(headers=["Name", "Size (GB)", "Tools"], value=[], interactive=False,
                                            show_label=False)
                     inst_pick = gr.Textbox(label="Selected installed model", interactive=False)
                     with gr.Row():
-                        use_btn = gr.Button("Use")
+                        use_t_btn = gr.Button("Use for Thorough")
+                        use_q_btn = gr.Button("Use for Quick")
                         del_btn = gr.Button("Delete", variant="stop")
                     gr.Markdown("**Find a model** (tool-capable models from ollama.com)")
                     with gr.Row():
@@ -2745,18 +2912,36 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
                         pull_pick_btn = gr.Button("Pull")
                     search_pick = gr.Textbox(label="Selected search result", interactive=False)
                     with gr.Row():
-                        name_box = gr.Textbox(label="Pull by name", placeholder="qwen3:8b", scale=4)
+                        name_box = gr.Textbox(label="Pull by name",
+                                              placeholder="qwen3:8b or hf.co/unsloth/Qwen3.8-27B-GGUF:Q8_0", scale=4)
                         pull_name_btn = gr.Button("Pull", scale=1)
                     pull_html = gr.HTML("")
                     cancel_btn = gr.Button("Cancel")
                     models_msg = gr.Markdown("")
+                with gr.Accordion("Cloud", open=False):
+                    gr.Markdown("Keys are stored in the system keyring and never saved to the config file. "
+                                "Leave a box blank to keep the stored key. Then pick the provider for a role above.")
+                    cloud_ui: dict[str, dict] = {}
+                    for pid in CLOUD_IDS:
+                        label = CLOUD_PROVIDERS[pid].label
+                        with gr.Row():
+                            key_box = gr.Textbox(label=f"{label} API key", type="password", value="", scale=4)
+                            test_cloud_btn = gr.Button("Test", scale=1)
+                        cloud_msg = gr.Markdown("")
+                        cloud_ui[pid] = dict(key=key_box, test=test_cloud_btn, msg=cloud_msg)
+                with gr.Accordion("Engine", open=True):
+                    eng_info = gr.Markdown(engine_info(core))
+                    with gr.Row():
+                        port = gr.Number(label="Port", value=s0.engine_port, precision=0)
+                        models_dir = gr.Textbox(label="Models folder", value=s0.engine_models_dir,
+                                                placeholder=str(data_dir() / "models"), info=MODELS_DIR_NOTE)
+                    with gr.Row():
+                        install_btn = gr.Button("Install engine")
+                        start_btn = gr.Button("Start engine")
+                        update_btn = gr.Button("Update engine")
+                    eng_status = gr.Markdown("")
                 with gr.Accordion("External Ollama", open=False):
                     ollama_url = gr.Textbox(label="URL", value=s0.ollama_url)
-                    ollama_model = gr.Textbox(label="Model", value=s0.ollama_model)
-                with gr.Accordion("Cloud", open=False):
-                    cloud_model = gr.Textbox(label="Model id", value=s0.cloud_model)
-                    api_key = gr.Textbox(label="API key", type="password", value="",
-                                         info="Stored in the system keyring. Never saved to the config file.")
                 theme = gr.Dropdown(list(THEMES), value=s0.theme if s0.theme in THEMES else "Soft",
                                     label="Theme (applies on restart)")
                 with gr.Row():
@@ -2769,26 +2954,64 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
         pull_timer = gr.Timer(1, active=False)
 
         # -- chat
-        def send_handler(q, c):
-            yield from chat_send(core, q, c)  # a real generator function: Gradio streams only those
+        def send_handler(q, c, m):
+            yield from chat_send(core, q, c, (m or "Auto").lower())  # a real generator function: Gradio streams only those
 
-        send_io = dict(fn=send_handler, inputs=[box, chat_state], outputs=[chatbot, box, chat_state])
+        send_io = dict(fn=send_handler, inputs=[box, chat_state, mode_radio], outputs=[chatbot, box, chat_state])
         box.submit(**send_io)
         send.click(**send_io)
         new_chat.click(lambda: chat_new(core), outputs=[chatbot, box, chat_state])
 
+        # -- role controls
+        role_outputs = [c for r in ROLES for c in (role_ui[r]["provider"], role_ui[r]["model"], role_ui[r]["think"])]
+
+        def local_model_updates(names: list[str] | None = None):
+            """Refresh the model lists of roles on the local backend (cloud lists need a click, not a load)."""
+            s = core.get_settings()
+            out = []
+            for r in ROLES:
+                if role(s, r)[0] != "local":
+                    out.append(gr.skip())
+                    continue
+                choices = names if names is not None else role_model_choices(core, "local")
+                out.append(gr.Dropdown(choices=choices))
+            return out
+
+        def provider_changed(provider):
+            choices = role_model_choices(core, provider)
+            return gr.Dropdown(choices=choices, value=choices[0] if choices else None), gr.Checkbox(visible=provider == "local")
+
+        for r in ROLES:
+            role_ui[r]["provider"].change(provider_changed, inputs=[role_ui[r]["provider"]],
+                                          outputs=[role_ui[r]["model"], role_ui[r]["think"]])
+
+        def preset_handler(name):
+            def run():
+                v = preset_values(name)
+                return [x for r in ROLES for x in (v[f"{r}_provider"], v[f"{r}_model"],
+                                                   gr.Checkbox(value=v[f"{r}_think"], visible=True))]
+            return run
+
+        for btn, name in ((preset_a, "A"), (preset_b, "B"), (preset_c, "C")):
+            btn.click(preset_handler(name), outputs=role_outputs)
+        swapping.change(lambda v: gr.Button(interactive=preset_b_interactive(v)), inputs=[swapping],
+                        outputs=[preset_b])
+
         # -- status
         def tick():
             text, show, every = status_view(core, pulls)
-            return text, gr.Button(visible=show), gr.Timer(every, active=True), engine_info(core)
+            return text, gr.Button(visible=show), gr.Timer(every, active=True), load_times_md(core), engine_info(core)
 
-        status_timer.tick(tick, outputs=[status_md, pull_rec, status_timer, eng_info])
+        status_timer.tick(tick, outputs=[status_md, pull_rec, status_timer, load_md, eng_info])
 
         def pull_tick():
             html, msg, rows, active = pull_view(core, pulls)
-            return html, msg, rows, gr.Timer(1, active=active)
+            names = [_plain_model_name(x[0]) for x in rows] if isinstance(rows, list) else None
+            return (html, msg, rows, gr.Timer(1, active=active),
+                    *(local_model_updates(names) if names is not None else [gr.skip()] * len(ROLES)))
 
-        pull_timer.tick(pull_tick, outputs=[pull_html, models_msg, inst_df, pull_timer])
+        pull_timer.tick(pull_tick, outputs=[pull_html, models_msg, inst_df, pull_timer,
+                                            role_ui["thorough"]["model"], role_ui["quick"]["model"]])
 
         def start_pull(name):
             err = pulls.start(name)
@@ -2814,15 +3037,22 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
         index_timer.tick(index_tick, outputs=[index_status, stats_md, index_log])
 
         # -- models
-        def refresh_installed():
-            rows, note = installed_view(core)
-            return rows, note
-
         def pick_installed(evt: gr.SelectData):
-            return evt.row_value[0]
+            return _plain_model_name(evt.row_value[0])
 
         inst_df.select(pick_installed, outputs=[inst_pick])
-        use_btn.click(lambda n: use_model(core, n), inputs=[inst_pick], outputs=[models_msg])
+
+        def use_for(role_name):
+            def run(n):
+                msg = use_model(core, n, role_name)
+                if not msg.endswith(f"now uses {_plain_model_name(n)}."):
+                    return msg, gr.skip(), gr.skip(), gr.skip()
+                return msg, "local", _plain_model_name(n), gr.Checkbox(visible=True)
+            return run
+
+        for btn, r in ((use_t_btn, "thorough"), (use_q_btn, "quick")):
+            ui = role_ui[r]
+            btn.click(use_for(r), inputs=[inst_pick], outputs=[models_msg, ui["provider"], ui["model"], ui["think"]])
 
         def do_delete(n):
             msg = delete_model(core, n)
@@ -2843,33 +3073,64 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
 
         search_df.select(pick_result, outputs=[search_pick, size_dd])
 
+        # -- cloud
+        def cloud_tester(pid):
+            def run(key, t_provider, q_provider):
+                msg, models = cloud_test(core, pid, key)
+                out = [msg, "" if models else gr.skip()]
+                out += [gr.Dropdown(choices=models) if models and p == pid else gr.skip()
+                        for p in (t_provider, q_provider)]
+                return out
+            return run
+
+        for pid, ui in cloud_ui.items():
+            ui["test"].click(cloud_tester(pid),
+                             inputs=[ui["key"], role_ui["thorough"]["provider"], role_ui["quick"]["provider"]],
+                             outputs=[ui["msg"], ui["key"], role_ui["thorough"]["model"], role_ui["quick"]["model"]])
+
         # -- engine
         def engine_handler(action: str):
             def run():
                 yield from engine_action(core, action)
             return run
 
+        def refresh_gpus():
+            choices, ticked, note = gpu_view(core)
+            return gr.CheckboxGroup(choices=choices, value=ticked), note
+
         for btn, action in ((install_btn, "install"), (start_btn, "start"), (update_btn, "update")):
             btn.click(engine_handler(action), outputs=[eng_status]).then(
-                lambda: engine_info(core), outputs=[eng_info])
+                lambda: engine_info(core), outputs=[eng_info]).then(refresh_gpus, outputs=[gpus, gpu_note])
 
         # -- settings
-        form = [provider, port, models_dir, ollama_url, ollama_model, cloud_model, api_key, theme]
-        save_btn.click(lambda *v: save_ui_settings(core, *v), inputs=form, outputs=[settings_msg, api_key])
+        parts = dict(backend=backend, port=port, models_dir=models_dir, ollama_url=ollama_url, num_ctx=num_ctx,
+                     kv_cache=kv_cache, gpus=gpus, cpu_only=cpu_only, swapping=swapping, theme=theme,
+                     **{f"{r}_{f}": role_ui[r][f] for r in ROLES for f in ("provider", "model", "think")},
+                     **{f"{pid}_key": ui["key"] for pid, ui in cloud_ui.items()})
+        form = [parts[k] for k in SETTINGS_KEYS]
+        key_boxes = [cloud_ui[pid]["key"] for pid in CLOUD_IDS]
 
-        def test_connection(*v):
-            msg, key = save_ui_settings(core, *v)
-            return f"{msg} {core.status().text}", key
+        def save_handler(*vals):
+            return (save_ui_settings(core, dict(zip(SETTINGS_KEYS, vals))), *[""] * len(CLOUD_IDS))
 
-        test_btn.click(test_connection, inputs=form, outputs=[settings_msg, api_key])
+        save_btn.click(save_handler, inputs=form, outputs=[settings_msg, *key_boxes])
+
+        def test_connection(*vals):
+            msg, *keys = save_handler(*vals)
+            return f"{msg} {core.status().text}", *keys
+
+        test_btn.click(test_connection, inputs=form, outputs=[settings_msg, *key_boxes])
 
         def on_load():
             rows, note = installed_view(core)
             text, show, every = status_view(core, pulls)
+            choices, ticked, gnote = gpu_view(core)
             return (text, gr.Button(visible=show), rows, note, _stats_text(core), engine_info(core),
-                    gr.Tabs(selected=selected_tab(job)))
+                    gr.Tabs(selected=selected_tab(job)), gr.CheckboxGroup(choices=choices, value=ticked), gnote,
+                    load_times_md(core), *local_model_updates())
 
-        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info, tabs])
+        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info, tabs, gpus,
+                                    gpu_note, load_md, role_ui["thorough"]["model"], role_ui["quick"]["model"]])
     return demo
 
 

@@ -9,7 +9,8 @@ import requests
 
 import app
 from app import (NO_TOOLS_WARNING, SEARCH_FALLBACK, THEMES, ChatState, IndexJob, PullManager, build_ui, chat_send,
-                 delete_model, engine_action, index_run, index_view, installed_rows, main, parse_args, pull_view,
+                 cloud_test, delete_model, engine_action, gpu_choices, index_run, index_view, installed_rows,
+                 load_times_md, main, parse_args, preset_b_interactive, preset_values, pull_view, role_model_choices,
                  save_ui_settings, search_models, selected_tab, status_view, use_model)
 
 
@@ -180,25 +181,6 @@ def test_search_models_rows(ext_core, monkeypatch):
     assert rows == [["qwen3", "0.6b, 8b", "Qwen 3 models"]] and note == ""
 
 
-def test_save_settings_keeps_key_out_of_config(tmp_home, monkeypatch):
-    store = {}
-    monkeypatch.setattr(app.keyring, "set_password", lambda svc, user, pw: store.update({(svc, user): pw}))
-    core = app.Core(home=tmp_home)
-    msg, key_box = save_ui_settings(core, "Cloud", 11435, "", "http://localhost:11434", "m", "gpt-x", "sk-secret", "Ocean")
-    assert store == {("SmolAgent", "cloud_api_key"): "sk-secret"}
-    assert key_box == ""
-    assert "sk-secret" not in (tmp_home / "config.json").read_text()
-    s = json.loads((tmp_home / "config.json").read_text())
-    assert s["provider"] == "cloud" and s["theme"] == "Ocean" and s["cloud_model"] == "gpt-x"
-    assert "sk-secret" not in msg
-
-
-def test_save_settings_blank_key_does_not_touch_keyring(tmp_home, monkeypatch):
-    monkeypatch.setattr(app.keyring, "set_password", lambda *a: pytest.fail("keyring touched"))
-    core = app.Core(home=tmp_home)
-    save_ui_settings(core, "Built-in engine", 11435, "", "http://localhost:11434", "m", "", "", "Soft")
-
-
 def test_ui_serves_over_http(core_with_sample):
     demo = build_ui(core_with_sample)
     _, url, _ = demo.launch(server_name="127.0.0.1", prevent_thread_lock=True, quiet=True, ssr_mode=False)
@@ -256,18 +238,6 @@ def test_pull_view_refreshes_rows_once_when_done(ext_core):
 
 
 # ---- model actions ----
-def test_use_model_sets_engine_model(tmp_home):
-    core = app.Core(home=tmp_home)
-    assert use_model(core, "foo:1b") == "Using foo:1b."
-    assert core.get_settings().engine_model == "foo:1b"
-    assert "Click a row" in use_model(core, "")
-
-
-def test_use_model_sets_ollama_model(ext_core):
-    use_model(ext_core, "foo:1b")
-    assert ext_core.get_settings().ollama_model == "foo:1b"
-
-
 def test_delete_model_removes_it(ext_core):
     pm = PullManager(ext_core)
     pm.start("tiny:1b")
@@ -725,3 +695,244 @@ def test_engine_selftest_sets_both_roles(tmp_home, monkeypatch):
     assert main(["--engine-selftest", "--model", "tiny:1b"]) == 0
     s = next(x for x in seen if isinstance(x, app.Settings))
     assert s.thorough_model == s.quick_model == "tiny:1b" and s.roles_set is True and "thorough" in seen
+
+
+# ---- Task 6: settings and chat UI ----
+class InlineThread:
+    """Stands in for threading.Thread: runs the target at start(), so tests need no sleeping."""
+    started: list = []
+
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None, **_):
+        self.target, self.args, self.kwargs, self.daemon = target, args, kwargs or {}, daemon
+
+    def start(self):
+        InlineThread.started.append(self)
+        self.target(*self.args, **self.kwargs)
+
+
+def _gpu_core(tmp_home):
+    gpus = [app.GpuInfo("GPU-3090", "NVIDIA GeForce RTX 3090", 24576, "4", "8", False),
+            app.GpuInfo("GPU-4070", "NVIDIA GeForce RTX 4070", 12282, "4", "16", True)]
+    core = app.Core(home=tmp_home, detect=lambda: gpus)
+    core._apply_gpus()
+    return core
+
+
+def test_gpu_choices_labels(tmp_home):
+    core = _gpu_core(tmp_home)
+    assert gpu_choices(core) == [("NVIDIA GeForce RTX 3090 · 24 GB · PCIe 4.0 x8", "GPU-3090"),
+                                 ("NVIDIA GeForce RTX 4070 · 12 GB · PCIe 4.0 x16 · 🖥", "GPU-4070")]
+    assert gpu_choices(app.Core(home=tmp_home / "other")) == []
+
+
+def test_save_no_gpu_ticked_means_cpu_only(tmp_home):
+    core = _gpu_core(tmp_home)
+    msg = save_ui_settings(core, {"gpus": [], "cpu_only": False})
+    assert "No GPU ticked, so CPU only is on." in msg
+    assert core.get_settings().cpu_only is True
+    assert json.loads((tmp_home / "config.json").read_text())["cpu_only"] is True
+
+
+def test_save_keeps_absent_gpus_and_replaces_present_ones(tmp_home):
+    core = _gpu_core(tmp_home)
+    s = core.get_settings()
+    s.gpus = ["GPU-gone", "GPU-3090", "GPU-4070"]
+    core.set_settings(s)
+    save_ui_settings(core, {"gpus": ["GPU-4070"]})
+    assert core.get_settings().gpus == ["GPU-4070", "GPU-gone"] and core.get_settings().cpu_only is False
+
+
+def test_save_all_ticked_with_default_keeps_all_gpus_mode(tmp_home):
+    core = _gpu_core(tmp_home)
+    s = core.get_settings()
+    s.gpus = None
+    core.set_settings(s)
+    save_ui_settings(core, {"gpus": ["GPU-3090", "GPU-4070"]})
+    assert core.get_settings().gpus is None
+
+
+def test_save_roles_and_preload_started(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home)
+    calls = []
+    monkeypatch.setattr(core, "preload_roles", lambda: calls.append(1))
+    monkeypatch.setattr(app.threading, "Thread", InlineThread)
+    InlineThread.started.clear()
+    msg = save_ui_settings(core, {"quick_model": "small:1b", "quick_provider": "local", "quick_think": True})
+    assert msg.startswith("Saved.")
+    s = core.get_settings()
+    assert app.role(s, "quick") == ("local", "small:1b", True)
+    assert calls == [1] and InlineThread.started[0].daemon is True
+    save_ui_settings(core, {"theme": "Ocean"})  # theme only: nothing to reload
+    assert calls == [1] and core.get_settings().theme == "Ocean"
+    save_ui_settings(core, {"num_ctx": 8192})
+    assert calls == [1, 1] and core.get_settings().num_ctx == 8192
+
+
+def test_save_cloud_role_without_model_is_kept_and_explained(tmp_home):
+    core = app.Core(home=tmp_home)
+    msg = save_ui_settings(core, {"thorough_provider": "anthropic", "thorough_model": ""})
+    assert "Thorough: pick a model first." in msg
+    assert app.role(core.get_settings(), "thorough")[0] == "local"
+
+
+def test_save_backend_port_dir_url(tmp_home):
+    core = app.Core(home=tmp_home)
+    save_ui_settings(core, {"backend": "External Ollama", "port": 12000, "models_dir": " D:/m ",
+                            "ollama_url": "http://h:1", "kv_cache": "q8_0"})
+    s = core.get_settings()
+    assert (s.provider, s.engine_port, s.engine_models_dir, s.ollama_url, s.kv_cache) == \
+        ("ollama", 12000, "D:/m", "http://h:1", "q8_0")
+
+
+def test_save_cloud_key_goes_to_keyring_not_config(tmp_home, monkeypatch):
+    store = {}
+    monkeypatch.setattr(app.keyring, "set_password", lambda svc, user, pw: store.update({(svc, user): pw}))
+    core = app.Core(home=tmp_home)
+    msg = save_ui_settings(core, {"anthropic_key": "sk-secret", "openai_key": "", "theme": "Ocean"})
+    assert store == {("SmolAgent", "anthropic_api_key"): "sk-secret"}
+    assert "sk-secret" not in (tmp_home / "config.json").read_text() and "sk-secret" not in msg
+    save_ui_settings(core, {"anthropic_key": ""})  # blank keeps the stored key
+    assert store == {("SmolAgent", "anthropic_api_key"): "sk-secret"}
+
+
+def test_preset_values_and_b_interactive():
+    assert preset_values("B")["quick_model"] == "qwen3.8:27b-q4_K_M"
+    assert preset_values("A") == {"thorough_provider": "local", "thorough_model": "qwen3.8:27b-q8_0",
+                                  "thorough_think": True, "quick_provider": "local",
+                                  "quick_model": "qwen3:8b", "quick_think": False}
+    assert preset_b_interactive(False) is False and preset_b_interactive(True) is True
+
+
+def test_load_times_md_hint(tmp_home):
+    core = app.Core(home=tmp_home)
+    core.load_times = {"thorough": 7.8, "quick": 25.0}
+    md = load_times_md(core)
+    assert "Thorough: 7.8 s" in md and "Quick: 25.0 s" in md and "slow drive" in md
+    s = core.get_settings()
+    s.swapping = False
+    core.set_settings(s)
+    assert "slow drive" not in load_times_md(core)
+    core.load_times = {"thorough": 7.8}
+    assert "slow drive" not in load_times_md(core)
+
+
+def test_cloud_test_messages(tmp_home, monkeypatch):
+    store = {}
+    monkeypatch.setattr(app.keyring, "set_password", lambda svc, user, pw: store.update({(svc, user): pw}))
+    monkeypatch.setattr(app.keyring, "get_password", lambda svc, user: store.get((svc, user)))
+    core = app.Core(home=tmp_home)
+    seen = []
+    monkeypatch.setattr(app, "list_cloud_models", lambda p, k, **kw: seen.append((p, k)) or ["m1", "m2"])
+    assert cloud_test(core, "openai", " sk-x ") == ("Connected · 2 models", ["m1", "m2"])
+    assert store == {("SmolAgent", "openai_api_key"): "sk-x"} and seen == [("openai", "sk-x")]
+    assert cloud_test(core, "openai", "")[0] == "Connected · 2 models" and seen[-1] == ("openai", "sk-x")
+
+    def bad(p, k, **kw):
+        raise app.CloudError("OpenAI rejected the API key.")
+    monkeypatch.setattr(app, "list_cloud_models", bad)
+    assert cloud_test(core, "openai", "") == ("OpenAI rejected the API key.", [])
+    assert cloud_test(core, "gemini", "")[1] == [] and "key" in cloud_test(core, "gemini", "")[0]
+
+
+def test_role_model_choices(ext_core, monkeypatch):
+    PullManager(ext_core).start("tiny:1b")
+    assert _wait_for(lambda: "tiny:1b" in role_model_choices(ext_core, "local"))
+    monkeypatch.setattr(app, "cloud_key", lambda p: None)
+    assert role_model_choices(ext_core, "anthropic") == []
+    monkeypatch.setattr(app, "cloud_key", lambda p: "sk")
+    monkeypatch.setattr(app, "list_cloud_models", lambda p, k, **kw: ["c1"])
+    assert role_model_choices(ext_core, "anthropic") == ["c1"]
+
+    def bad(p, k, **kw):
+        raise app.CloudError("down")
+    monkeypatch.setattr(app, "list_cloud_models", bad)
+    assert role_model_choices(ext_core, "anthropic") == []
+
+
+def test_role_model_choices_local_without_backend_is_empty(tmp_home):
+    assert role_model_choices(app.Core(home=tmp_home), "local") == []
+
+
+def test_installed_rows_marks_hf_experimental(ext_core, monkeypatch):
+    infos = [app.ModelInfo("hf.co/u/m:Q8_0", 2_000_000_000, None), app.ModelInfo("hf.co/u/ok:Q4", 1, True),
+             app.ModelInfo("qwen3:8b", 5_000_000_000, False)]
+    monkeypatch.setattr(app.Models, "installed", lambda self: infos)
+    assert [r[0] for r in installed_rows(ext_core)] == ["hf.co/u/m:Q8_0 (experimental)", "hf.co/u/ok:Q4", "qwen3:8b"]
+
+
+def test_use_model_per_role(tmp_home):
+    core = app.Core(home=tmp_home)
+    before = app.role(core.get_settings(), "thorough")
+    assert use_model(core, "a:1", "quick") == "Quick now uses a:1."
+    s = core.get_settings()
+    assert app.role(s, "quick") == ("local", "a:1", False) and app.role(s, "thorough") == before
+    assert use_model(core, "b:2", "thorough") == "Thorough now uses b:2."
+    assert "Click a row" in use_model(core, "", "quick")
+
+
+def test_use_model_overrides_cloud_role(tmp_home):
+    core = app.Core(home=tmp_home)
+    s = core.get_settings()
+    s.thorough_provider, s.thorough_model = "anthropic", "claude-x"
+    core.set_settings(s)
+    use_model(core, "hf.co/u/m:Q8_0 (experimental)", "thorough")
+    assert app.role(core.get_settings(), "thorough")[:2] == ("local", "hf.co/u/m:Q8_0")
+
+
+def test_chat_send_shows_header_and_mode(sample_home):
+    from conftest import CITES_P1_P2, ScriptedModel
+    core = app.Core(home=sample_home, model=ScriptedModel(answer=CITES_P1_P2))
+    chat = ChatState(core.new_session())
+    msgs, _, _ = drain(chat_send(core, "torque spec?", chat, mode="quick"))[-1]
+    answer = next(m for m in msgs if "sample.pdf, p.1" in str(m["content"]))
+    assert answer["content"].startswith("*Quick · ") and "\n\n" in answer["content"]
+    assert answer["content"].rstrip().endswith("(sample.pdf, p.2).")
+
+
+def test_status_view_shows_notices(ext_core):
+    ext_core.notices.extend(["Using all 2 GPUs: A, B.", "Second."])
+    text, _, _ = status_view(ext_core, PullManager(ext_core))
+    assert "ℹ Using all 2 GPUs: A, B." in text and "ℹ Second." in text
+
+
+def test_settings_has_no_deprecated_v1_fields():
+    s = app.Settings()
+    for name in ("engine_model", "ollama_model", "cloud_model"):
+        assert not hasattr(s, name)
+
+
+def test_v1_names_only_in_config_section():
+    import re
+    src = open(app.__file__, encoding="utf-8").read()
+    rest = src[src.index("# ===== INGEST ====="):]
+    assert not re.search(r"\b(engine_model|ollama_model|cloud_model|cloud_api_key)\b", rest)
+
+
+def _components(demo, kind, **props):
+    return [b for b in demo.blocks.values() if isinstance(b, kind)
+            and all(getattr(b, k, None) == v for k, v in props.items())]
+
+
+def test_build_ui_settings_and_chat_controls(core_with_sample):
+    demo = build_ui(core_with_sample)
+    mode = next(b for b in demo.blocks.values() if isinstance(b, gr.Radio) and b.value == "Auto")
+    assert [c[0] for c in mode.choices] == ["Auto", "Quick", "Thorough"]
+    labels = {getattr(b, "label", None) for b in demo.blocks.values()}
+    for want in ("Thorough provider", "Thorough model", "Thorough thinking", "Quick provider", "Quick model",
+                 "Quick thinking", "Model swapping", "CPU only", "GPUs", "Local backend"):
+        assert want in labels, want
+    btns = {b.value for b in demo.blocks.values() if isinstance(b, gr.Button)}
+    assert {"Pull role models", "Use for Thorough", "Use for Quick"} <= btns
+    assert "Use" not in btns
+    backend = next(b for b in demo.blocks.values() if getattr(b, "label", None) == "Local backend")
+    assert [c[0] for c in backend.choices] == ["Built-in engine", "External Ollama"]
+
+
+def test_build_ui_hides_thinking_for_cloud_roles(tmp_home):
+    core = app.Core(home=tmp_home)
+    s = core.get_settings()
+    s.thorough_provider, s.thorough_model = "anthropic", "claude-x"
+    core.set_settings(s)
+    demo = build_ui(core)
+    think = {b.label: b for b in demo.blocks.values() if isinstance(b, gr.Checkbox)}
+    assert think["Thorough thinking"].visible is False and think["Quick thinking"].visible is True
