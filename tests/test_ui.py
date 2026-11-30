@@ -890,7 +890,7 @@ def test_chat_send_shows_header_and_mode(sample_home):
 
 
 def test_status_view_shows_notices(ext_core):
-    ext_core.notices.extend(["Using all 2 GPUs: A, B.", "Second."])
+    ext_core.gpu_notices.extend(["Using all 2 GPUs: A, B.", "Second."])
     text, _, _ = status_view(ext_core, PullManager(ext_core))
     assert "ℹ Using all 2 GPUs: A, B." in text and "ℹ Second." in text
 

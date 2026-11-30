@@ -1628,6 +1628,13 @@ class Models:
 NOTICE_NO_FIT = ("Thorough and Quick don't both fit in VRAM and swapping is off. "
                  "Pick preset A or C in Settings, or turn swapping on.")
 SLOW_LOAD_S = 20
+SLOW_NOTICE_PREFIX = "Loading took "
+
+
+def slow_load_notice(seconds: float) -> str:
+    """The one wording of the slow-load hint (preload, ask-time swap and Settings all use it)."""
+    return (f"{SLOW_NOTICE_PREFIX}{seconds:.0f} s. If your models are on a slow drive, turn Model swapping "
+            "off in Settings.")
 
 
 @dataclass(frozen=True)
@@ -1662,12 +1669,19 @@ class RoleSlots:
         return all(n in loaded and (not self.gpu or loaded[n].size_vram >= loaded[n].size)
                    for n in names)
 
-    def preload(self, thorough: str | None, quick: str | None, swapping: bool) -> SlotReport:
+    def preload(self, thorough: str | None, quick: str | None, swapping: bool,
+                on_load: Callable[[str], None] | None = None) -> SlotReport:
+        """Load both role models; on_load(name) is called right before each load (for the banner)."""
+        def load(n: str) -> float:
+            if on_load is not None:
+                on_load(n)
+            return self.models.load(n, self.num_ctx)
+
         names: list[str] = []
         for n in (thorough, quick):
             if n is not None and n not in names:
                 names.append(n)
-        load_s = {n: self.models.load(n, self.num_ctx) for n in names}
+        load_s = {n: load(n) for n in names}
         notices: list[str] = []
         both_fit, resident = True, list(names)
         # One distinct local model: nothing to fit against (ruling R11).
@@ -1675,13 +1689,12 @@ class RoleSlots:
             both_fit = False
             for n in names:
                 self.models.unload(n)
-            load_s[thorough] = self.models.load(thorough, self.num_ctx)
+            load_s[thorough] = load(thorough)
             resident = [thorough]
             if not swapping:
                 notices.append(NOTICE_NO_FIT)
         if swapping and any(s > SLOW_LOAD_S for s in load_s.values()):
-            notices.append(f"Loading took {max(load_s.values()):.0f} s. If your models are on a slow "
-                           "drive, turn Model swapping off in Settings.")
+            notices.append(slow_load_notice(max(load_s.values())))
         return SlotReport(load_s, both_fit, resident, notices)
 
     def ensure(self, want: str, other: str | None, swapping: bool, both_fit: bool) -> Ensure:
@@ -1778,7 +1791,12 @@ class Core:
         self.engine = engine or Engine(self.home, self.settings)
         self._detect = detect  # test seam; only called from start_engine
         self._gpus: list[GpuInfo] = []
-        self.notices: list[str] = []
+        self.gpu_notices: list[str] = []  # one-time GPU notices (detection), kept for the session
+        self.load_notices: list[str] = []  # fit / load notices: each preload replaces them
+        # (base url, tagged model) -> "engine" | "ollama": models this session pinned (keep_alive -1)
+        self._pinned: dict[tuple[str, str], str] = {}
+        self.preload_thread: threading.Thread | None = None  # the last background preload (tests join it)
+        self.unload_thread: threading.Thread | None = None  # the last background unload (tests join it)
         # test seam, kept across set_settings(): `model` stands in for both roles, models_by_role per role
         self._injected: dict[str, Model] = {r: model for r in ROLES} if model is not None else {}
         self._injected.update(models_by_role or {})
@@ -1787,8 +1805,10 @@ class Core:
         self.load_times: dict[str, float] = {}  # role -> seconds its last load took
         self.both_fit: bool | None = None  # None = unknown (before a preload, or after settings changed)
         self._gen = 0  # bumped when a setting that affects model residency changes
-        self._slots_lock = threading.RLock()  # serialises preload and the ask-time ensure/load
+        self._safety_gen = -1  # the generation whose ask-time safety-net preload already ran
+        self._slots_lock = threading.RLock()  # serialises preload, the ask-time ensure/load and unloads
         self.loading_text: str | None = None  # banner text while a preload or swap runs
+        self.loading_since: float | None = None  # time.monotonic() when the current load started
         self._lock = threading.RLock()
         self._job_lock = threading.Lock()
         self._engine_job: str | None = None  # "installing" | "updating" | "starting" while one runs
@@ -1799,21 +1819,48 @@ class Core:
         return replace(self.settings)  # a copy: callers edit it, then hand it back to set_settings()
 
     def set_settings(self, s: Settings) -> None:
+        """Save and apply settings. Leaving the built-in engine stops it; models this session pinned that
+        are no longer a role model on the current backend are unloaded in the background (best effort)."""
+        stale = False
+        try:
+            with self._lock:
+                old = self.settings
+                s = replace(s)
+                save_settings(s)
+                self.settings = s
+                self.engine.settings = s
+                self._role_models.clear()
+                if self._residency_changed(old, s):
+                    self._gen += 1
+                    self.both_fit = None
+                keys = ("engine_port", "engine_models_dir", "gpus", "cpu_only", "kv_cache")
+                leaving = old.provider == "engine" and s.provider != "engine"
+                restart = (not leaving and any(getattr(s, k) != getattr(old, k) for k in keys)
+                           and self.engine.running())
+                if leaving or restart:
+                    self._forget_engine_pins()  # the engine takes its pinned models down with it
+                stale = bool(self._stale_pins())
+                if leaving:
+                    self.engine.stop()
+                elif restart:
+                    self.engine.gpu_visible = resolve_gpus(s, self._gpus).visible  # cached detection
+                    self.engine.stop()
+                    self.engine.start()
+        finally:  # an engine restart error still leaves the stale unloads to do
+            if stale:
+                self.unload_thread = threading.Thread(target=self._unload_stale, name="unload-stale",
+                                                      daemon=True)
+                self.unload_thread.start()
+
+    def update_settings(self, edit: Callable[[Settings], Settings | None]) -> tuple[Settings, Settings]:
+        """Read-modify-write of the settings under the settings lock, so a concurrent writer (GPU
+        detection at engine start) is never overwritten with stale values. Returns (old, new)."""
         with self._lock:
-            old = self.settings
-            s = replace(s)
-            save_settings(s)
-            self.settings = s
-            self.engine.settings = s
-            self._role_models.clear()
-            if self._residency_changed(old, s):
-                self._gen += 1
-                self.both_fit = None
-            keys = ("engine_port", "engine_models_dir", "gpus", "cpu_only", "kv_cache")
-            if any(getattr(s, k) != getattr(old, k) for k in keys) and self.engine.running():
-                self.engine.gpu_visible = resolve_gpus(s, self._gpus).visible  # cached detection
-                self.engine.stop()
-                self.engine.start()
+            old = self.get_settings()
+            new = self.get_settings()
+            new = edit(new) or new
+            self.set_settings(new)
+            return old, self.get_settings()
 
     @staticmethod
     def _residency_changed(old: Settings, new: Settings) -> bool:
@@ -1877,6 +1924,7 @@ class Core:
             if installed and _version_key(latest) <= _version_key(installed):
                 return installed
             was_running = self.engine.running()
+            self._forget_engine_pins()
             self.engine.stop()
             try:
                 self._install(latest, progress, phase)
@@ -1915,7 +1963,7 @@ class Core:
                 self.engine.settings = s
                 self._role_models.clear()
             self.engine.gpu_visible = choice.visible
-            self.notices.extend(choice.notices)
+            self.gpu_notices = self.gpu_notices + [n for n in choice.notices if n not in self.gpu_notices]
 
     def start_engine(self) -> str:
         with self._engine_op("starting"):
@@ -1925,28 +1973,71 @@ class Core:
             self._role_models.clear()
         return url
 
+    @property
+    def notices(self) -> list[str]:
+        """What the status banner shows below the status line: GPU notices, then the current load notices."""
+        return [*self.gpu_notices, *self.load_notices]
+
     def shutdown(self) -> None:
-        """Unload the role models from an external Ollama (best effort, 2 s limits), stop our engine,
-        close the library. The built-in engine takes its models down with it."""
-        if self.settings.provider == "ollama":
-            self._unload_roles(self.settings.ollama_url.rstrip("/"))
+        """Unload, from an external Ollama, the role models and every model this session pinned there
+        (best effort, 2 s limits); stop our engine (it takes its models down with it); close the library."""
+        s = self.settings
+        with self._lock:
+            by_base: dict[str, set[str]] = {}
+            for (base, model), kind in self._pinned.items():
+                if kind != "engine":
+                    by_base.setdefault(base, set()).add(model)
+            if s.provider == "ollama":
+                by_base.setdefault(s.ollama_url.rstrip("/"), set()).update(self._local_role_models())
+        for base, names in by_base.items():
+            self._unload_models(base, names)
         self.engine.stop()
         self.library.close()
 
-    def _unload_roles(self, base: str) -> None:
-        wanted = set(self._local_role_models())  # tagged names, as /api/ps reports them
+    # ---- pinned models (keep_alive -1) ----
+    def _pin(self, base: str, model: str, kind: str) -> None:
+        with self._lock:
+            self._pinned[(base, model)] = kind
+
+    def _forget_engine_pins(self) -> None:
+        """The engine is stopping or restarting: the models it had pinned go with it."""
+        with self._lock:
+            self._pinned = {k: v for k, v in self._pinned.items() if v != "engine"}
+
+    def _stale_pins(self) -> list[tuple[str, str]]:
+        """Pinned (base, model) pairs that are no longer a local role model on the current backend."""
+        with self._lock:
+            base = self._base_url()
+            want = set(self._local_role_models())
+            return [p for p in self._pinned if p[0] != base or p[1] not in want]
+
+    def _unload_stale(self) -> None:
+        """Background, best effort: unload the stale pins. Holds the slots lock, so it never races a
+        preload or an ask-time load, and re-checks staleness then (settings may have changed back)."""
+        with self._slots_lock:
+            with self._lock:
+                stale = self._stale_pins()
+                for p in stale:
+                    self._pinned.pop(p, None)
+            by_base: dict[str, set[str]] = {}
+            for base, model in stale:
+                by_base.setdefault(base, set()).add(model)
+            for base, names in by_base.items():
+                self._unload_models(base, names)
+
+    @staticmethod
+    def _unload_models(base: str, names: set[str], timeout: float = 2) -> None:
+        """Unload each of `names` (tagged) that /api/ps on `base` reports loaded. Best effort."""
         try:
-            r = requests.get(base + "/api/ps", timeout=2)
+            r = requests.get(base + "/api/ps", timeout=timeout)
             r.raise_for_status()
             loaded = [m.get("name") or m.get("model") or "" for m in r.json().get("models", [])]
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError, AttributeError):
             return
         for name in loaded:
-            if name in wanted:
-                try:
-                    requests.post(base + "/api/generate", json={"model": name, "keep_alive": 0}, timeout=2)
-                except requests.RequestException:
-                    pass
+            if name in names:
+                with contextlib.suppress(requests.RequestException):
+                    requests.post(base + "/api/generate", json={"model": name, "keep_alive": 0}, timeout=timeout)
 
     # ---- status / models ----
     def _base_url(self) -> str | None:
@@ -2041,8 +2132,9 @@ class Core:
             provider = roles[r][0]
             if provider in CLOUD_IDS and not cloud_key(provider):
                 return Status(False, f"Add your {CLOUD_PROVIDERS[provider].label} API key in Settings.")
-        if self.loading_text:
-            return Status(False, self.loading_text)
+        loading, since = self.loading_text, self.loading_since
+        if loading:
+            return Status(False, loading if since is None else f"{loading} {time.monotonic() - since:.1f} s")
         if base is not None:
             names = self._installed_names(base)
             if names is None:
@@ -2071,40 +2163,114 @@ class Core:
         return self.library.stats()
 
     # ---- roles: preload ----
-    def _slots(self, base: str) -> "RoleSlots":
-        s = self.settings
+    def _slots(self, base: str, s: Settings | None = None) -> "RoleSlots":
+        s = s or self.settings
         gpu = self.engine.gpu_visible not in (None, "-1") if s.provider == "engine" else False
         return RoleSlots(Models(base), s.num_ctx, gpu)
 
+    def _set_loading(self, text: str | None) -> None:
+        """Banner text for a load in progress (status() adds the elapsed seconds), or None when done."""
+        if text is None:
+            self.loading_text = None
+            self.loading_since = None
+        else:
+            self.loading_since = time.monotonic()
+            self.loading_text = text
+
+    def _add_load_notice(self, text: str) -> None:
+        """Add one load notice, de-duplicated; a slow-load hint replaces the previous one."""
+        slow = text.startswith(SLOW_NOTICE_PREFIX)
+        notes = [n for n in self.load_notices if not (slow and n.startswith(SLOW_NOTICE_PREFIX))]
+        self.load_notices = notes if text in notes else notes + [text]
+
+    @staticmethod
+    def _role_targets(s: Settings) -> dict[str, str | None]:
+        """role -> tagged local model, or None for a cloud role."""
+        return {r: _tagged(role(s, r)[1]) if role(s, r)[0] not in CLOUD_IDS else None for r in ROLES}
+
+    @staticmethod
+    def _roles_label(targets: dict[str, str | None], model: str) -> str:
+        """"Thorough", "Quick" or "Thorough and Quick": the roles that use `model`."""
+        return " and ".join(r.capitalize() for r in ROLES if targets[r] == model)
+
+    def _spill_notices(self, slots: "RoleSlots", resident: list[str], targets: dict[str, str | None]) -> list[str]:
+        """A notice for each resident role model that runs partly on the CPU (GPUs in use only)."""
+        if not slots.gpu or not resident:
+            return []
+        try:
+            loaded = {m.name: m for m in slots.models.loaded()}
+        except (ModelError, requests.RequestException, ValueError):
+            return []
+        out = []
+        for m in resident:
+            got = loaded.get(m)
+            if got is not None and got.size_vram < got.size:
+                out.append(f"{self._roles_label(targets, m)} model ({m}) doesn't fully fit in VRAM; "
+                           "part of it runs on the CPU (slower).")
+        return out
+
     def preload_roles(self) -> "SlotReport | None":
         """Load the role models and pin them. None (nothing done) when there's no local role or the
-        backend can't be reached; failures become a notice, never an exception."""
-        s = self.settings
+        backend can't be reached; failures become a notice, never an exception. Each call replaces the
+        load notices with its own."""
+        with self._lock:  # the settings and their generation, read together before waiting for the slots
+            s, gen = self.settings, self._gen
         base = self._base_url()
-        thorough, quick = (_tagged(role(s, r)[1]) if role(s, r)[0] not in CLOUD_IDS else None for r in ROLES)
-        if base is None or (thorough is None and quick is None):
-            self.both_fit = None
-            return None
-        first = ROLES[0] if thorough is not None else ROLES[1]
+        targets = self._role_targets(s)
+        thorough, quick = targets[ROLES[0]], targets[ROLES[1]]
         with self._slots_lock:  # ask() waits for us instead of racing our loads
-            gen = self._gen
-            self.loading_text = f"Loading {first.capitalize()} ({thorough or quick})…"
+            if base is None or (thorough is None and quick is None):
+                self.both_fit = None
+                self.load_notices = []
+                return None
+            for m in (thorough, quick):
+                if m is not None:
+                    self._pin(base, m, s.provider)
+            first = thorough or quick
+            self._set_loading(f"Loading {self._roles_label(targets, first)} ({first})…")
+            slots = self._slots(base, s)
             try:
-                report = self._slots(base).preload(thorough, quick, s.swapping)
+                report = slots.preload(thorough, quick, s.swapping, on_load=lambda m: self._set_loading(
+                    f"Loading {self._roles_label(targets, m)} ({m})…"))
             except requests.ConnectionError:
                 self.both_fit = None
+                self.load_notices = []
                 return None  # backend not reachable (yet): status() says so
             except (ModelError, requests.RequestException) as e:
                 self.both_fit = None
-                self.notices.append(f"Couldn't load the role models: {_one_line(e)}")
+                self.load_notices = [f"Couldn't load the role models: {_one_line(e)}"]
                 return None
             finally:
-                self.loading_text = None
+                self._set_loading(None)
             self.load_times = {r: report.load_s[m] for r, m in zip(ROLES, (thorough, quick))
                                if m in report.load_s}
             self.both_fit = report.both_fit if gen == self._gen else None  # settings changed meanwhile
-            self.notices.extend(report.notices)
+            notes = list(dict.fromkeys(report.notices + self._spill_notices(slots, report.resident, targets)))
+            self.load_notices = notes
             return report
+
+    def preload_async(self) -> threading.Thread:
+        """preload_roles() on a daemon thread, skipped while a local role model isn't installed (never
+        load what isn't there: the status line offers the pull). Returns the thread."""
+        def run() -> None:
+            try:
+                if not self.missing_role_models():
+                    self.preload_roles()
+            except Exception as e:  # a background preload must never take the app down
+                print(f"model preload failed: {_one_line(e)}", file=sys.stderr)
+
+        t = threading.Thread(target=run, name="role-preload", daemon=True)
+        self.preload_thread = t
+        t.start()
+        return t
+
+    def model_pulled(self, name: str) -> threading.Thread:
+        """A model was just pulled: forget its cached capabilities, then preload the roles once none is
+        missing (a pull of the last missing role model loads both, so role switches don't reload)."""
+        with self._lock:
+            for n in (name, _tagged(name), name.removesuffix(":latest")):
+                self._caps.pop(n, None)
+        return self.preload_async()
 
     # ---- chat ----
     def new_session(self) -> ChatSession:
@@ -2160,30 +2326,33 @@ class Core:
             raise EngineError(f"{model}: {NO_TOOLS_WARNING}")
         can_think = caps is not None and "thinking" in caps
         other = ROLES[1] if role_name == ROLES[0] else ROLES[0]
-        o_provider, o_model, _ = role(s, other)
+        o_provider, o_model, o_think = role(s, other)
         o_local = _tagged(o_model) if o_provider not in CLOUD_IDS and not self._injected.get(other) else None
         want = _tagged(model)
         with self._slots_lock:  # waits for an in-flight preload; its loads are then simply present
-            self.loading_text = f"Loading {role_name.capitalize()} ({want})…"
+            # Safety net: whether both role models fit is unknown (no preload since the roles changed),
+            # so find out once, the same way, instead of swapping blind on every role switch.
+            if (self.both_fit is None and o_local is not None and o_local != want
+                    and self._safety_gen != self._gen and self._is_installed(o_local, names)):
+                self._safety_gen = self._gen
+                self.preload_roles()  # re-entrant: _slots_lock is an RLock
+            self._set_loading(f"Loading {role_name.capitalize()} ({want})…")
             try:
-                ens = self._slots(base).ensure(want, o_local, s.swapping, bool(self.both_fit))
+                ens = self._slots(base, s).ensure(want, o_local, s.swapping, bool(self.both_fit))
             finally:
-                self.loading_text = None
-        if ens.load_s is not None:
-            with self._slots_lock:
+                self._set_loading(None)
+            self._pin(base, ens.model, s.provider)  # loaded now, or by the chat request (keep_alive -1)
+            if ens.load_s is not None:
                 self.load_times[role_name] = ens.load_s
                 if s.swapping and ens.load_s > SLOW_LOAD_S:
-                    note = (f"Loading took {ens.load_s:.0f} s. If your models are on a slow "
-                            "drive, turn Model swapping off in Settings.")
-                    if note not in self.notices:
-                        self.notices.append(note)
+                    self._add_load_notice(slow_load_notice(ens.load_s))
         if ens.fallback:
             used = other
             used_caps = self._capabilities(base, ens.model, 10)
             used_think = used_caps is not None and "thinking" in used_caps
             chat = self._model_for(used, base, used_think, ens.model)
-            return chat, (f"{role_name.capitalize()} model isn't loaded; "
-                          f"answered with {used.capitalize()} ({ens.model}).")
+            return chat, (f"{role_name.capitalize()} model isn't loaded; answered with {used.capitalize()} "
+                          f"({ens.model}), thinking {'on' if o_think and used_think else 'off'}.")
         return self._model_for(role_name, base, can_think), self._header(role_name, can_think)
 
     def ask(self, question: str, session: ChatSession, mode: str = "auto") -> Iterator[Event]:
@@ -2428,6 +2597,7 @@ class PullManager:
                         self.message += f" {NO_TOOLS_WARNING}"
                 except requests.RequestException:
                     pass  # capabilities unknown: don't alarm the user
+                self.core.model_pulled(name)  # preloads the roles once none is missing
         except (ModelError, EngineError) as e:
             self.message = f"Pull failed: {_one_line(e)}"
         except Exception as e:
@@ -2607,11 +2777,14 @@ def use_model(core: Core, name: str, role_name: str) -> str:
         return "Click a row in the table first."
     if role_name not in ROLES:
         return f"Unknown role: {role_name}."
-    s = core.get_settings()
-    setattr(s, f"{role_name}_provider", "local")
-    setattr(s, f"{role_name}_model", name)
-    s.roles_set = True
-    core.set_settings(s)
+
+    def edit(s: Settings) -> None:
+        setattr(s, f"{role_name}_provider", "local")
+        setattr(s, f"{role_name}_model", name)
+        s.roles_set = True
+
+    core.update_settings(edit)
+    core.preload_async()  # load both roles now, so the first role switch doesn't reload
     return f"{role_name.capitalize()} now uses {name}."
 
 
@@ -2657,13 +2830,15 @@ def preset_b_interactive(swapping: bool) -> bool:
 
 
 def load_times_md(core: Core) -> str:
-    lines = [f"{r.capitalize()}: {core.load_times[r]:.1f} s" for r in ROLES if r in core.load_times]
+    """Settings: each role's last load time, then the current fit / load notices (as in the Chat banner)."""
+    times = dict(core.load_times)  # a copy: an ask may record a load time while we read
+    lines = [f"{r.capitalize()}: {times[r]:.1f} s" for r in ROLES if r in times]
     if not lines:
-        return "Load times show here once the role models have loaded."
-    if core.get_settings().swapping and any(t > SLOW_LOAD_S for t in core.load_times.values()):
-        lines.append(f"Loading took over {SLOW_LOAD_S} s. If your models are on a slow drive, move them to an "
-                     "SSD or turn Model swapping off.")
-    return "\n\n".join(lines)
+        lines = ["Load times show here once the role models have loaded."]
+    notes = [n for n in core.load_notices if not n.startswith(SLOW_NOTICE_PREFIX)]
+    if core.get_settings().swapping and times and max(times.values()) > SLOW_LOAD_S:
+        notes.append(slow_load_notice(max(times.values())))
+    return "\n\n".join(lines + [f"ℹ {n}" for n in notes])
 
 
 def role_model_choices(core: Core, provider: str) -> list[str]:
@@ -2768,7 +2943,7 @@ def save_ui_settings(core: Core, v: dict) -> str:
     except EngineError as e:
         return " ".join([f"Saved, but the engine didn't restart: {e}"] + notes)
     if Core._residency_changed(old, s):
-        threading.Thread(target=core.preload_roles, daemon=True).start()
+        core.preload_async()
     return " ".join(["Saved."] + notes)
 
 

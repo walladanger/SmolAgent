@@ -433,7 +433,11 @@ def test_ask_fallback_header(sample_home, fake_ollama_url, monkeypatch):
     monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
     ev = list(core.ask("x", core.new_session(), mode="quick"))[-1]
     assert ev.kind == "answer"
-    assert ev.header == "Quick model isn't loaded; answered with Thorough (big)."
+    assert ev.header == "Quick model isn't loaded; answered with Thorough (big), thinking off."
+    _cfg(fake_ollama_url, {"models": {"a:1": {"capabilities": ["completion", "tools", "thinking"]}}})
+    monkeypatch.setattr(app.RoleSlots, "ensure", lambda self, *a, **k: app.Ensure("a:1", None, True))
+    ev = list(core.ask("x", core.new_session(), mode="quick"))[-1]
+    assert ev.header == "Quick model isn't loaded; answered with Thorough (a:1), thinking on."
 
 
 def test_ask_local_header_and_think_from_capabilities(sample_home, fake_ollama_url):
@@ -567,7 +571,7 @@ def test_shutdown_engine_provider_makes_no_unload_calls(tmp_home, fake_ollama_ur
     core.set_settings(s)
     stopped = []
     monkeypatch.setattr(core.engine, "stop", lambda: stopped.append(1))
-    monkeypatch.setattr(core, "_unload_roles", lambda base: pytest.fail("no unload on the built-in engine"))
+    monkeypatch.setattr(core, "_unload_models", lambda *a, **k: pytest.fail("no unload on the built-in engine"))
     core.shutdown()
     assert stopped == [1] and _fake_get(fake_ollama_url, "/_generates")["generates"] == []
 
@@ -644,11 +648,12 @@ def test_both_fit_reset_by_settings_and_next_ask_swaps(sample_home, fake_ollama_
     s.quick_model = "c:1"
     core.set_settings(s)
     assert core.both_fit is None
+    _join(core, "unload_thread")  # b:1 is no longer a role model: unloaded in the background
     before = len(_fake_get(fake_ollama_url, "/_generates")["generates"])
     ev = list(core.ask("x", core.new_session(), mode="quick"))[-1]
     assert ev.kind == "answer"
     gens = _fake_get(fake_ollama_url, "/_generates")["generates"][before:]
-    assert gens == [["a:1", 0], ["c:1", -1]]  # evicts the other resident model first (swapping on)
+    assert gens == [["a:1", -1], ["c:1", -1]] and core.both_fit is True  # fit unknown: preload, no blind swap
 
 
 def test_both_fit_none_when_preload_skipped_or_fails(tmp_home, fake_ollama_url):
@@ -660,3 +665,246 @@ def test_both_fit_none_when_preload_skipped_or_fails(tmp_home, fake_ollama_url):
     core.both_fit = True
     core.preload_roles()
     assert core.both_fit is None
+
+
+# ---- final fix wave (v0.2): preload after pull / Use for, notices, pinned models, spill, banner ----
+import time  # noqa: E402
+
+
+def _gens(url):
+    return _fake_get(url, "/_generates")["generates"]
+
+
+def _join(core, attr):
+    t = getattr(core, attr, None)
+    if t is not None:
+        t.join(10)
+        assert not t.is_alive()
+
+
+@pytest.mark.parametrize("swapping", [True, False])
+def test_pull_then_ask_switches_roles_without_reloads(sample_home, fake_ollama_url, monkeypatch, swapping):
+    core = _role_core(sample_home, fake_ollama_url, "big:1", "small:1")
+    s = core.get_settings()
+    s.swapping = swapping
+    core.set_settings(s)
+    monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
+    core.preload_roles()  # like Save after a preset, before the models are pulled
+    pm = app.PullManager(core)
+    for name in ("big:1", "small:1"):
+        assert pm.start(name) == ""
+        pm._thread.join(10)
+        _join(core, "preload_thread")
+    assert core.both_fit is True and core.notices == []
+    n = len(_gens(fake_ollama_url))
+    sess = core.new_session()
+    heads = [list(core.ask("q", sess, mode=m))[-1].header for m in ("thorough", "quick", "thorough")]
+    assert _gens(fake_ollama_url)[n:] == []  # no unload / reload between role switches
+    assert [h.split(" · ")[0] for h in heads] == ["Thorough", "Quick", "Thorough"]
+
+
+def test_use_for_preloads_roles(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "a:1")
+    assert app.use_model(core, "b:1", "quick") == "Quick now uses b:1."
+    _join(core, "preload_thread")
+    assert core.both_fit is True and _gens(fake_ollama_url) == [["a:1", -1], ["b:1", -1]]
+
+
+def test_pull_forgets_cached_capabilities(tmp_home, fake_ollama_url):
+    core = Core()
+    _ext(core, fake_ollama_url, "x:1", "x:1")
+    core._caps["x:1"] = ["completion"]  # cached before a re-pull
+    pm = app.PullManager(core)
+    pm.start("x:1")
+    pm._thread.join(10)
+    _join(core, "preload_thread")
+    assert "x:1" not in core._caps or "tools" in core._caps["x:1"]
+
+
+def test_ask_with_unknown_fit_preloads_once_before_ensure(sample_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = _role_core(sample_home, fake_ollama_url, "a:1", "b:1")
+    monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
+    assert core.both_fit is None
+    assert list(core.ask("x", core.new_session(), mode="quick"))[-1].kind == "answer"
+    assert _gens(fake_ollama_url) == [["a:1", -1], ["b:1", -1]] and core.both_fit is True
+    list(core.ask("y", core.new_session(), mode="thorough"))
+    assert _gens(fake_ollama_url) == [["a:1", -1], ["b:1", -1]]
+
+
+def test_failed_safety_net_preload_is_not_retried_every_ask(sample_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = _role_core(sample_home, fake_ollama_url, "a:1", "b:1")
+    monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
+    calls = []
+
+    def bad_preload(self, *a, **k):
+        calls.append(1)
+        raise app.ModelError("boom")
+    monkeypatch.setattr(app.RoleSlots, "preload", bad_preload)
+    for _ in range(2):
+        assert list(core.ask("x", core.new_session(), mode="quick"))[-1].kind == "answer"
+    assert calls == [1]
+
+
+def test_preload_reads_generation_with_settings_before_waiting(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    real, waiting = core._slots_lock, threading.Event()
+
+    class Signalling:  # tells the test when the preload reaches the slots lock
+        def __enter__(self):
+            waiting.set()
+            return real.__enter__()
+
+        def __exit__(self, *exc):
+            return real.__exit__(*exc)
+    with real:  # an ask holds the slots while the settings change
+        core._slots_lock = Signalling()
+        t = threading.Thread(target=core.preload_roles)
+        t.start()
+        assert waiting.wait(10)  # the preload has read its settings and now waits for the lock
+        s = core.get_settings()
+        s.num_ctx = 4096  # residency change: bumps the generation
+        core.set_settings(s)
+    t.join(10)
+    assert not t.is_alive() and core.both_fit is None  # a result for the old settings isn't kept
+
+
+def test_preload_notices_replace_dedupe_and_keep_gpu_notices(tmp_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"vram": 2500, "models": {"a:1": {"size": 2000}, "b:1": {"size": 1000}}})
+    core = Core(detect=lambda: _fake_gpus("aaa"))
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: fake_ollama_url)
+    core.start_engine()
+    gpu_notes = list(core.notices)
+    assert len(gpu_notes) == 1 and gpu_notes[0].startswith("Using all 1 GPU")
+    monkeypatch.setattr(core.engine, "running", lambda: True)
+    core.engine.url = fake_ollama_url
+    s = core.get_settings()
+    s.thorough_model, s.quick_model, s.swapping = "a:1", "nope:1", False
+    core.set_settings(s)
+    core.preload_roles()
+    core.preload_roles()  # failing twice: one notice
+    assert core.notices[:1] == gpu_notes and len(core.notices) == 2
+    assert core.notices[1].startswith("Couldn't load the role models")
+    s.quick_model = "b:1"
+    core.set_settings(s)
+    core.preload_roles()
+    core.preload_roles()  # don't both fit, swapping off: the advice once, the failure gone
+    assert core.notices == gpu_notes + [app.NOTICE_NO_FIT]
+    s.swapping = True
+    core.set_settings(s)
+    core.preload_roles()  # cause fixed: no stale advice
+    assert core.notices == gpu_notes
+
+
+def test_slow_load_notice_has_one_wording_and_is_replaced(sample_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"vram": 2500, "models": {"a:1": {"size": 2000, "load_ns": 25_000_000_000},
+                                                    "b:1": {"size": 1000, "load_ns": 21_000_000_000}}})
+    core = _role_core(sample_home, fake_ollama_url, "a:1", "b:1")
+    s = core.get_settings()
+    s.provider = "engine"
+    core.set_settings(s)
+    monkeypatch.setattr(core.engine, "running", lambda: True)
+    monkeypatch.setattr(core.engine, "installed_version", lambda: "v1")
+    core.engine.url, core.engine.gpu_visible = fake_ollama_url, "GPU-x"
+    monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
+    core.preload_roles()
+    assert [n for n in core.notices if "slow drive" in n] == [app.slow_load_notice(25)]
+    list(core.ask("x", core.new_session(), mode="quick"))  # swaps: unload a:1, load b:1 (21 s)
+    assert [n for n in core.notices if "slow drive" in n] == [app.slow_load_notice(21)]
+
+
+def test_role_change_unloads_models_this_session_pinned(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}, "c:1": {}, "other:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    core.preload_roles()
+    requests.post(fake_ollama_url + "/api/generate", json={"model": "other:1", "keep_alive": -1}, timeout=5)
+    s = core.get_settings()
+    s.quick_model = "c:1"
+    core.set_settings(s)
+    _join(core, "unload_thread")
+    unloads = [g for g in _gens(fake_ollama_url) if g[1] == 0]
+    assert unloads == [["b:1", 0]]  # not the remaining role model, not a model someone else loaded
+
+
+def test_backend_change_away_from_engine_stops_it(tmp_home, monkeypatch):
+    core = Core()
+    stops = []
+    monkeypatch.setattr(core.engine, "stop", lambda: stops.append(1))
+    s = core.get_settings()
+    s.theme = "Ocean"
+    core.set_settings(s)
+    assert stops == []
+    s.provider = "ollama"
+    core.set_settings(s)
+    assert stops == [1]
+
+
+def test_backend_change_away_from_external_unloads_its_models(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    core.preload_roles()
+    s = core.get_settings()
+    s.provider = "engine"
+    core.set_settings(s)
+    _join(core, "unload_thread")
+    assert [g for g in _gens(fake_ollama_url) if g[1] == 0] == [["a:1", 0], ["b:1", 0]]
+
+
+def test_shutdown_on_external_unloads_everything_this_session_pinned(tmp_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}, "c:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    core.preload_roles()
+    monkeypatch.setattr(core, "_unload_stale", lambda: None)  # the background unload hasn't run yet
+    s = core.get_settings()
+    s.quick_model = "c:1"
+    core.set_settings(s)
+    core.shutdown()
+    assert [g for g in _gens(fake_ollama_url) if g[1] == 0] == [["a:1", 0], ["b:1", 0]]
+
+
+def test_spill_notice_when_a_resident_model_is_partly_on_cpu(tmp_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"vram": 2000, "models": {"big:1": {"size": 3000}}})
+    core = Core()
+    s = core.get_settings()
+    s.provider, s.thorough_model, s.quick_model = "engine", "big:1", "big:1"
+    core.set_settings(s)
+    monkeypatch.setattr(core.engine, "running", lambda: True)
+    core.engine.url, core.engine.gpu_visible = fake_ollama_url, "GPU-x"
+    rep = core.preload_roles()
+    assert rep is not None and rep.both_fit is True  # one model: nothing to swap (R11)
+    note = "Thorough and Quick model (big:1) doesn't fully fit in VRAM; part of it runs on the CPU (slower)."
+    assert core.notices == [note]
+    assert note in app.load_times_md(core)
+    core.engine.gpu_visible = "-1"  # CPU only: nothing to say
+    core.preload_roles()
+    assert core.notices == []
+
+
+def test_status_banner_shows_elapsed_load_time(tmp_home, fake_ollama_url):
+    import re
+    _cfg(fake_ollama_url, {"models": {"a:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "a:1")
+    core._set_loading("Loading Thorough (a:1)…")
+    core.loading_since -= 7.8
+    m = re.fullmatch(r"Loading Thorough \(a:1\)… (\d+\.\d) s", core.status().text)
+    assert m and float(m.group(1)) >= 7.8
+
+
+def test_two_model_preload_names_the_role_loading(tmp_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    seen = []
+    real = app.Models.load
+    monkeypatch.setattr(app.Models, "load", lambda self, n, c: seen.append(core.loading_text) or real(self, n, c))
+    core.preload_roles()
+    assert seen == ["Loading Thorough (a:1)…", "Loading Quick (b:1)…"] and core.loading_text is None
