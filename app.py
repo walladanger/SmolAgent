@@ -982,7 +982,7 @@ Rules: every step cites a page you opened with read_page. Torques, sizes and cou
 order given; kit "steps" and "step" use those numbers. HOW-TO: steps in work order. DIAGNOSIS: steps are the
 likely causes, most likely first, each with "checks". LOOK-UP: kind "look", one step with the page."""
 
-ANSWER_KINDS = ("howto", "diag", "look")
+ANSWER_KINDS = ("howto", "diag", "look", "check")
 
 
 def _json_blob(raw) -> dict | None:
@@ -2572,6 +2572,117 @@ def locate_part(library: "Library", file: str, page: int, part: str = "", text: 
     return out
 
 
+# ---- attachments and point-and-ask (roadmap Stage 10) ----
+UPLOAD_MAX = 25 * 1024 * 1024
+UPLOAD_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "application/pdf": ".pdf"}
+_UPLOAD_ID = re.compile(r"^[0-9a-f]{12}\.(jpg|png|webp|pdf)$")
+NO_VISION_TEXT = ("None of your models can see photos. Pick a vision model (for example inkling-2-mini) for "
+                  "Thorough or as the two-model check partner in Settings → Models, or use a cloud model.")
+PHOTO_PROMPT = """The user attached {n} photo(s) of a car part (the first image{s}). Identify the part in the photo, then
+search the manuals and match it to a manual figure. {cands}Answer as kind "look": "value" = the part's name, one step with
+the manual page that shows it, and say in "intro" how sure you are and what told you."""
+SHEET_PROMPT = """The user attached a spec sheet "{name}". Its text:
+<<<
+{text}
+>>>
+Compare every value in it (torques, sizes, capacities, part numbers) against the manuals: search for each item, read
+the page, and answer with kind "check": one step per value, "title" = the item, "text" = "Sheet: <value> · Manual:
+<value>", "chips" = ["Match"] or ["Mismatch"] (or ["Not in the manual"]), and the page you read."""
+
+
+def save_upload(chat: str, data: bytes, ctype: str) -> str:
+    """Store an attachment under data_dir()/uploads/<chat>/; returns its id (file name)."""
+    if not re.fullmatch(r"[0-9a-f]{12}", chat or ""):
+        raise ValueError("unknown chat")
+    ext = UPLOAD_TYPES.get((ctype or "").split(";")[0].strip().lower())
+    if ext is None:
+        raise ValueError("Attach a photo (JPEG, PNG, WebP) or a PDF.")
+    if not data or len(data) > UPLOAD_MAX:
+        raise ValueError("Attachments must be under 25 MB.")
+    if ext == ".pdf" and not data.startswith(b"%PDF"):
+        raise ValueError("That file isn't a PDF.")
+    folder = data_dir() / "uploads" / chat
+    folder.mkdir(parents=True, exist_ok=True)
+    uid = secrets.token_hex(6) + ext
+    (folder / uid).write_bytes(data)
+    return uid
+
+
+def upload_path(chat: str, uid: str) -> Path | None:
+    if not re.fullmatch(r"[0-9a-f]{12}", chat or "") or not _UPLOAD_ID.match(uid or ""):
+        return None
+    p = data_dir() / "uploads" / chat / uid
+    return p if p.is_file() else None
+
+
+def spec_sheet_text(path: Path, limit: int = 8000) -> str:
+    import pymupdf as fitz
+
+    with fitz.open(path) as doc:
+        text = "\n".join(p.get_text() for p in doc)
+    text = re.sub(r"[ \t]+", " ", text).strip()
+    return text[:limit] + ("\n[…truncated]" if len(text) > limit else "")
+
+
+def describe_point(library: "Library", file: str, page: int, x: float, y: float,
+                   ocr_boxes_fn: Callable | None = ocr_boxes) -> str:
+    """Words for a point the user clicked on a page (UNIT_DPI coordinates): the figure it is in and the
+    nearest legend number with its name, when the page has a legend."""
+    import pymupdf as fitz
+
+    k = UNIT_DPI / 72
+    px, py = x / k, y / k
+    where = f"at point ({round(x)}, {round(y)}) on {file} p.{page}"
+    with fitz.open(library.pdf_path(file)) as doc:
+        p = doc[page - 1]
+        figs = figure_boxes(p)
+        fig = next((f for f in figs if f.x <= px <= f.x + f.w and f.y <= py <= f.y + f.h), None)
+        if fig is None:
+            return where + " (outside the figures, on the page text)"
+        meta = page_meta(library, file, page)
+        code = next((m["code"] for m in meta["figures"] if abs(m["x"] - fig.x * k) < 3 and abs(m["y"] - fig.y * k) < 3), "")
+        where += f" inside figure {code}" if code else " inside a figure"
+        legend = {li["n"]: li for li in meta.get("legend", [])}
+        if not legend or ocr_boxes_fn is None:
+            return where
+        gray, png, s = _figure_crop(p, fig)
+        cx, cy = (px - fig.x) * s, (py - fig.y) * s
+        best = None
+        try:
+            boxes = ocr_boxes_fn(png)
+        except Exception:
+            boxes = []
+        for text, x0, y0, x1, y1 in boxes:
+            if _DIGITS_RE.match(text) and int(text) in legend:
+                d = np.hypot((x0 + x1) / 2 - cx, (y0 + y1) / 2 - cy)
+                if best is None or d < best[0]:
+                    best = (d, int(text))
+        if best is not None and best[0] < max(gray.shape) * 0.25:
+            li = legend[best[1]]
+            where += f", nearest legend item {li['n']} {li['name']}"
+            if li.get("notes"):
+                where += f" ({'; '.join(li['notes'][:2])})"
+    return where
+
+
+def point_text(library: "Library", ref: dict) -> str:
+    """One line for the prompt about something the user pointed at (roadmap Stage 10, step 4)."""
+    kind = ref.get("kind")
+    label = str(ref.get("label") or "")[:200]
+    if kind == "page":
+        try:
+            spot = describe_point(library, str(ref["file"]), int(ref["page"]), float(ref["x"]), float(ref["y"]))
+        except Exception:
+            spot = f"on {ref.get('file')} p.{ref.get('page')}"
+        return f"The user pointed {spot}."
+    if kind == "step":
+        pg = ref.get("page") or {}
+        where = f" ({pg.get('file')} p.{pg.get('page')})" if pg.get("file") else ""
+        text = str(ref.get("text") or "")[:400]
+        return f"The user pointed at {label}{where}: \"{text}\"." if text else f"The user pointed at {label}{where}."
+    return f"The user pointed at: {label}."
+
+
 def _version_key(v: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", v))
 
@@ -3332,25 +3443,125 @@ class Core:
                           f"({ens.model}), thinking {'on' if o_think and used_think else 'off'}.")
         return self._model_for(role_name, base, can_think), self._header(role_name, can_think)
 
-    def ask(self, question: str, session: ChatSession, mode: str = "auto", structured: bool = False) -> Iterator[Event]:
+    def _task_for(self, question: str, attachments: list[dict] | None, refs: list[dict] | None):
+        """(task text, PIL images) for a question with attachments and pointed-at things (Stage 10)."""
+        from PIL import Image
+
+        extra, images = [], []
+        for r in (refs or [])[:6]:
+            extra.append(point_text(self.library, r))
+        photos = [a for a in attachments or [] if a.get("kind") == "image"]
+        for a in attachments or []:
+            if a.get("kind") == "pdf":
+                try:
+                    extra.append(SHEET_PROMPT.format(name=a.get("name", "sheet.pdf"), text=spec_sheet_text(Path(a["path"]))))
+                except Exception as e:
+                    extra.append(f"(The attached PDF {a.get('name')} could not be read: {_one_line(e)}.)")
+        for a in photos[:4]:
+            im = Image.open(a["path"]).convert("RGB")
+            im.thumbnail((1600, 1600))
+            images.append(im)
+        if images:
+            cands = self._candidate_figures(question)
+            caption = ""
+            if cands:
+                caption = ("The next images are candidate manual figures: " +
+                           "; ".join(f"image {len(images) + i + 1} = {f} p.{p} ({code or 'figure'})"
+                                     for i, (f, p, code, _) in enumerate(cands)) + ". ")
+                images.extend(im for *_, im in cands)
+            extra.append(PHOTO_PROMPT.format(n=len(photos[:4]), s="s" if len(photos) > 1 else "", cands=caption))
+        task = question.strip() or ("Explain this." if refs else "What is this?" if photos else "Check this against the manual.")
+        return (task + ("\n\n" + "\n\n".join(extra) if extra else "")), images
+
+    def _candidate_figures(self, question: str, n: int = 3) -> list[tuple[str, int, str, "object"]]:
+        """Up to n manual figures that the search finds for the question: (file, page, code, PIL crop)."""
+        import pymupdf as fitz
+        from PIL import Image
+
+        q = question.strip()
+        if len(_tokens(q)) < 2:
+            return []
+        out = []
+        for h in self.library.search(q, k=12):
+            if len(out) >= n:
+                break
+            if any(o[0] == h.file and o[1] == h.page for o in out):
+                continue
+            try:
+                with fitz.open(self.library.pdf_path(h.file)) as doc:
+                    pg = doc[h.page - 1]
+                    figs = figure_boxes(pg)
+                    if not figs:
+                        continue
+                    f = figs[0]
+                    pix = pg.get_pixmap(dpi=120, clip=fitz.Rect(f.x, f.y, f.x + f.w, f.y + f.h))
+                    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                meta = page_meta(self.library, h.file, h.page)
+                out.append((h.file, h.page, (meta["figures"] or [{}])[0].get("code", ""), im))
+            except Exception:
+                continue
+        return out
+
+    def _sees(self, which: str) -> bool:
+        """Can this role ("thorough"/"quick") or the check model take images?"""
+        injected = self._injected.get(which)
+        if injected is not None:
+            return bool(getattr(injected, "vision", False))
+        if which == "check":
+            name, provider = self.settings.check_model, "local"
+        else:
+            provider, name, _ = role(self.settings, which)
+        if provider in CLOUD_IDS:
+            return True
+        base = self._base_url()
+        caps = self._capabilities(base, name, 10) if base else None
+        return bool(caps) and "vision" in caps
+
+    def ask(self, question: str, session: ChatSession, mode: str = "auto", structured: bool = False,
+            attachments: list[dict] | None = None, refs: list[dict] | None = None) -> Iterator[Event]:
         if not self.library.page_counts():
             yield Event("error", EMPTY_LIBRARY_TEXT)
             return
-        if structured and self.settings.check_mode in ("review", "consensus"):
+        images: list = []
+        if attachments or refs:
+            try:
+                question, images = self._task_for(question, attachments, refs)
+            except Exception as e:
+                yield Event("error", f"Couldn't read the attachment: {_one_line(e)}")
+                return
+        if structured and self.settings.check_mode in ("review", "consensus") and not images:
             yield from self._ask_checked(question, session, mode)
             return
         role_name = route(question, mode)
-        try:
-            model, header = self._prepare(role_name)
-        except (EngineError, CloudError) as e:
-            yield Event("error", str(e))
-            return
-        except (ModelError, requests.RequestException) as e:
-            yield Event("error", f"Couldn't load the {role_name.capitalize()} model: {_one_line(e)}")
-            return
-        except Exception as e:
-            yield Event("error", self._answer_error(role_name, e))
-            return
+        if images:  # photos need a model that can see (Thorough, else the check partner)
+            role_name = "thorough"
+            try:
+                if self._sees("thorough"):
+                    model, header = self._prepare("thorough")
+                elif self._sees("check"):
+                    model, name = self._prepare_check()
+                    header = f"Photo · {name}"
+                else:
+                    yield Event("error", NO_VISION_TEXT)
+                    return
+            except (EngineError, CloudError) as e:
+                yield Event("error", str(e))
+                return
+            except Exception as e:
+                yield Event("error", self._answer_error(role_name, e))
+                return
+        else:
+            try:
+                model, header = self._prepare(role_name)
+            except (EngineError, CloudError) as e:
+                yield Event("error", str(e))
+                return
+            except (ModelError, requests.RequestException) as e:
+                yield Event("error", f"Couldn't load the {role_name.capitalize()} model: {_one_line(e)}")
+                return
+            except Exception as e:
+                yield Event("error", self._answer_error(role_name, e))
+                return
         try:
             if session.agent is None or session.structured != structured:
                 session.agent = build_agent(self.library, model, structured)
@@ -3361,7 +3572,7 @@ class Core:
             answer = None
             read: set[tuple[str, int]] = set()
             counts = self.library.page_counts()
-            for item in session.agent.run(question, stream=True, reset=False):
+            for item in session.agent.run(question, stream=True, reset=False, images=images or None):
                 if isinstance(item, ToolCall):
                     text = self._step_text(item)
                     if text:
@@ -3822,18 +4033,26 @@ class Chats:
         tmp.write_text(json.dumps({"id": run.id, "messages": run.messages}), "utf-8")
         os.replace(tmp, self.dir / f"{run.id}.json")
 
-    def ask(self, run: ChatRun, question: str, mode: str) -> None:
+    def ask(self, run: ChatRun, question: str, mode: str, attachments: list[dict] | None = None,
+            refs: list[dict] | None = None) -> None:
         """Start a turn on a worker thread. Caller has checked run.busy."""
         with run.cond:
             run.busy = True
             run.events = []
-        run.messages.append({"who": "me", "text": question})
+        me = {"who": "me", "text": question}
+        if attachments:
+            me["att"] = [{"id": a["id"], "name": a["name"], "kind": a["kind"]} for a in attachments]
+        if refs:
+            me["refs"] = [{"label": str(r.get("label") or "")[:200], "kind": r.get("kind")} for r in refs]
+        run.messages.append(me)
+        focus = next(({"file": r.get("file"), "page": r.get("page"), "x": r.get("x"), "y": r.get("y")}
+                      for r in refs or [] if r.get("kind") == "page"), None)
         started = time.monotonic()
 
         def work() -> None:
             searched: list[str] = []
             try:
-                for ev in self.core.ask(question, run.session, mode, structured=True):
+                for ev in self.core.ask(question, run.session, mode, structured=True, attachments=attachments, refs=refs):
                     if ev.kind == "step":
                         plain = re.sub(r"^\[[^\]]+\] ", "", ev.text)  # "[model] searched …" in a two-model check
                         if plain.startswith("searched ") and plain[len("searched "):].strip('"') not in searched:
@@ -3842,6 +4061,11 @@ class Chats:
                     elif ev.kind == "answer":
                         msg = {"who": "bot", "header": ev.header, "data": ev.data,
                                "secs": round(time.monotonic() - started), "searched": searched}
+                        if focus:
+                            msg["focus"] = focus
+                        if refs or attachments:
+                            msg["badge"] = ("Pointed question" if refs else "Photo"
+                                            if any(a["kind"] == "image" for a in attachments or []) else "Spec sheet")
                         run.messages.append(msg)
                         run.push({"kind": "answer", **msg})
                     else:
@@ -3976,6 +4200,14 @@ class Server:
                                            "pulls": server.pulls})
                     if url.path == "/api/models":
                         return self._json(models_dict(server.core))
+                    if url.path.startswith("/api/upload/"):
+                        parts = url.path.split("/")[3:]
+                        path = upload_path(*parts) if len(parts) == 2 else None
+                        if path is None:
+                            return self._json({"error": "no such attachment"}, 404)
+                        ctype = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+                                 ".pdf": "application/pdf"}[path.suffix]
+                        return self._send(200, path.read_bytes(), ctype)
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
                     if url.path == "/api/figure-for":
@@ -4084,6 +4316,19 @@ class Server:
                 url = urlparse(self.path)
                 if not url.path.startswith("/api/") or not self._authorised(parse_qs(url.query)):
                     return self._json({"error": "forbidden"}, 403)
+                if url.path == "/api/upload":  # raw body (ruling R16): ?chat=<id>&name=<file name>
+                    q = parse_qs(url.query)
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > UPLOAD_MAX:
+                        return self._json({"error": "Attachments must be under 25 MB."}, 413)
+                    data = self.rfile.read(n) if n else b""
+                    chat = (q.get("chat") or [""])[0]
+                    name = Path((q.get("name") or ["attachment"])[0]).name[:120] or "attachment"
+                    try:
+                        uid = save_upload(chat, data, self.headers.get("Content-Type") or "")
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
+                    return self._json({"id": uid, "name": name, "kind": "pdf" if uid.endswith(".pdf") else "image"})
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
@@ -4092,7 +4337,7 @@ class Server:
                 if url.path == "/api/ask":
                     question = str(body.get("question") or "").strip() if isinstance(body, dict) else ""
                     mode = body.get("mode") if isinstance(body, dict) else None
-                    if not question:
+                    if not question and not (isinstance(body, dict) and (body.get("attachments") or body.get("refs"))):
                         return self._json({"error": "empty question"}, 400)
                     if mode not in ("auto", "quick", "thorough"):
                         mode = "auto"
@@ -4100,7 +4345,17 @@ class Server:
                     with run.cond:
                         if run.busy:
                             return self._json({"error": "still answering the last question"}, 409)
-                    server.chats.ask(run, question[:4000], mode)
+                    atts = []
+                    for a in (body.get("attachments") or [])[:6] if isinstance(body.get("attachments"), list) else []:
+                        uid = a.get("id") if isinstance(a, dict) else None
+                        path = upload_path(run.id, str(uid or ""))
+                        if path is None:
+                            return self._json({"error": "attachment not found: upload it to this chat first"}, 400)
+                        atts.append({"id": uid, "path": str(path), "name": str(a.get("name") or uid)[:120],
+                                     "kind": "pdf" if path.suffix == ".pdf" else "image"})
+                    refs = [r for r in (body.get("refs") or []) if isinstance(r, dict)][:6] \
+                        if isinstance(body.get("refs"), list) else []
+                    server.chats.ask(run, question[:4000], mode, atts, refs)
                     return self._json({"chat": run.id})
                 if url.path == "/api/window":
                     file, page = (body.get("file"), body.get("page")) if isinstance(body, dict) else (None, None)

@@ -14,7 +14,7 @@
 - [x] Stage 7: Markup placement (where the orange ring goes)
 - [x] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
 - [x] Stage 9: Dual model consensus
-- [ ] Stage 10: Attachments and point-and-ask
+- [x] Stage 10: Attachments and point-and-ask
 - [ ] Stage 11: Web extras (community tips, owner experiences)
 - [ ] Stage 12: Context meter and GPU telemetry
 - [ ] Stage 13: Library screen and setup wizard
@@ -22,7 +22,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 10** (update this line when a stage is ticked).
+Current stage pointer: **Stage 11** (update this line when a stage is ticked).
 
 ---
 
@@ -153,6 +153,8 @@ Rulings made while building (record here, carry on):
   SmolAgent never goes online. The owner turns them on in Settings → Web extras.
 - R15 (Stage 9) Consensus GPU placement uses Ollama's scheduler on the one engine (each model on the card
   with most free memory) instead of two engine instances; owner confirms with nvidia-smi in Stage 15.
+- R16 (Stage 10) Uploads are one raw file per POST (Content-Type header, `?name=`), not multipart: the standard
+  library has no multipart parser any more (`cgi` removed in 3.13) and the UI sends one file at a time.
 - R14 (Stage 7) Ring placement without a vision model uses the manual itself: solid arrowheads for
   "-arrow(s)-" steps, else the part's legend number followed along its leader line, else the figure.
 
@@ -577,7 +579,7 @@ As built (2026-11-30):
 
 ---
 
-## Stage 10: Attachments and point-and-ask  [ ]
+## Stage 10: Attachments and point-and-ask  [x]
 
 **Steps**
 1. `POST /api/upload` (multipart, ≤ 25 MB; images JPEG/PNG/WebP; PDFs) stored under
@@ -593,8 +595,30 @@ As built (2026-11-30):
    point (712, 722) on p.40 inside figure A46-0087, nearest legend item …"); answer zooms there.
 
 **Done when**
-- [ ] A phone photo of a caliper gets matched to the FN3 overview; a spec sheet with a wrong torque is
-  flagged; pointing at a pin on p.40 gives an answer about guide pins.
+- [x] A phone photo of a caliper gets matched to the FN3 overview; a spec sheet with a wrong torque is
+  flagged; pointing at a pin on p.40 gives an answer about guide pins. (Flow checked with scripted models;
+  the real vision model's matching is an owner check in Stage 15.)
+
+As built (2026-11-30):
+- `POST /api/upload?chat=&name=` takes the raw file body (ruling R16: no multipart parser in the standard library
+  since Python 3.13; one file per request is simpler): JPEG/PNG/WebP/PDF, ≤ 25 MB, PDFs must start with
+  `%PDF`; stored as `data_dir()/uploads/<chat>/<random>.<ext>`; `GET /api/upload/<chat>/<id>` serves it back
+  (thumbnails after a reload). `POST /api/ask` takes `attachments: [{id, name}]` (must belong to that chat)
+  and `refs`; the question may be empty when something is attached or pointed at.
+- Photos (`Core._task_for`): images go to the agent (`agent.run(images=…)`) with a prompt to identify the
+  part and match a manual figure, plus up to 3 candidate figure crops found by searching the question.
+  Model: Thorough if it can see (Ollama capability `vision`, or any cloud model), else the two-model check
+  partner, else a clear message (`NO_VISION_TEXT`). Answers are kind `look` with badge "Photo".
+- Spec sheets: PDF text (≤ 8000 chars) goes into the prompt with instructions to answer kind `check` (new
+  answer kind): one step per value, chip Match / Mismatch / Not in the manual, shown as the step's level
+  (red Mismatch, green Match).
+- Point-and-ask: refs `{kind: step|page|text}`; `point_text()` turns them into prompt lines;
+  `describe_point()` names the figure under a page click and the nearest legend number via OCR ("…inside
+  figure N46-10100, nearest legend item 10 Guide Pins (30 Nm)"). The answer carries `focus` and the
+  viewer opens on the pointed spot with a "You pointed here" ring. Chat history keeps attachments and
+  pointed chips.
+- Browser-checked on the real Brake manual: photo of the caliper → Photo answer; pointing next to the
+  guide pin on the FN3 overview → the prompt named item 10 Guide Pins. 6 new tests (`tests/test_attach.py`).
 
 ---
 
@@ -700,3 +724,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 7 | see git log | locate_part (vision / arrows / legend leader / figure), /api/locate, notes from the step, AI-diagram ring; 8 tests; checked on the real Brake manual. |
 | 2026-11-30 | 8 | see git log | Settings v3 + migration, preset cards, models/engine/keys endpoints, real-mode Settings UI; 10 tests; browser-checked with fake Ollama. |
 | 2026-11-30 | 9 | see git log | Two-model consensus (parallel answers, diff, page-quoted debate, 3 rounds) and review; UI agreement block; 7 tests; browser-checked. |
+| 2026-11-30 | 10 | see git log | Uploads (raw body), photos to a vision model with candidate figures, spec sheets as kind check, point-and-ask with legend item under the click; 6 tests; browser-checked. |
