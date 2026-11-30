@@ -1,6 +1,7 @@
 """SmolAgent: agentic search over car-repair PDFs (single-file app)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import io
@@ -127,20 +128,30 @@ def migrate_v1(raw: dict) -> tuple[dict, str | None]:
 
 THOROUGH_WORDS = ("why", "diagnos", "intermittent", "noise", "won't start", "wont start", "no start",
                   "misfir", "stall", "leak", "smell", "vibrat", "warning light", "check engine",
-                  "fault", "symptom", "code")
+                  "fault", "symptom", "code", "light on", "lights on")
 QUICK_WORDS = ("where is", "where's", "torque", "capacity", "spec", "part number", "fuse",
                "how much", "what size", "location", "gap", "pressure", "interval")
+ROUTE_STEMS = ("diagnos", "misfir", "vibrat")  # any ending: diagnose, misfiring, vibration
 OBD_CODE = re.compile(r"\b[PBCU][0-9A-F]{4}\b", re.I)
+
+
+def _words_re(words: tuple[str, ...]) -> re.Pattern:
+    """Whole words or phrases (ruling R18), each also matching its plural "s" ("specs", "codes"); a stem
+    in ROUTE_STEMS needs only a word start. So "spec" isn't found in "inspect", nor "code" in "decoder"."""
+    alts = "|".join(re.escape(w) + ("" if w in ROUTE_STEMS else r"s?\b") for w in words)
+    return re.compile(rf"\b(?:{alts})", re.I)
+
+
+THOROUGH_RE, QUICK_RE = _words_re(THOROUGH_WORDS), _words_re(QUICK_WORDS)
 
 
 def route(question: str, mode: str) -> str:
     """Pick a role: explicit mode wins; auto = Thorough for fault codes/symptoms, Quick for lookups."""
     if mode in ROLES:
         return mode
-    q = question.lower()
-    if OBD_CODE.search(question) or any(w in q for w in THOROUGH_WORDS):
+    if OBD_CODE.search(question) or THOROUGH_RE.search(question):
         return "thorough"
-    return "quick" if any(w in q for w in QUICK_WORDS) else "thorough"
+    return "quick" if QUICK_RE.search(question) else "thorough"
 
 
 def _config_path() -> Path:
@@ -166,7 +177,8 @@ def load_settings() -> Settings:
             raise ValueError("config is not an object")
     except (OSError, ValueError):
         return Settings()
-    migrated = raw.get("config_version", 1) < CONFIG_VERSION
+    ver = raw.get("config_version", 1)
+    migrated = not isinstance(ver, int) or ver < CONFIG_VERSION  # a non-number version is treated as v1
     if migrated:
         raw, move_key = migrate_v1(raw)
         if move_key:
@@ -174,7 +186,8 @@ def load_settings() -> Settings:
     known = {f.name for f in fields(Settings)}
     s = Settings(**{k: v for k, v in raw.items() if k in known})
     if migrated:
-        save_settings(s)
+        with contextlib.suppress(OSError):  # best effort: a read-only folder must not stop the app
+            save_settings(s)
     return s
 
 
@@ -1711,7 +1724,6 @@ class RoleSlots:
 
 
 # ===== CORE =====
-import contextlib  # noqa: E402
 from dataclasses import field, replace  # noqa: E402
 
 from smolagents.memory import FinalAnswerStep, ToolCall  # noqa: E402

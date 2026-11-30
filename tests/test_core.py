@@ -576,12 +576,19 @@ def test_shutdown_engine_provider_makes_no_unload_calls(tmp_home, fake_ollama_ur
     assert stopped == [1] and _fake_get(fake_ollama_url, "/_generates")["generates"] == []
 
 
-def test_core_starts_from_v1_config(tmp_home):
+def test_core_starts_from_v1_config(tmp_home, monkeypatch):
+    monkeypatch.setattr(app.keyring, "get_password", lambda *a: None)
     tmp_home.mkdir(parents=True, exist_ok=True)
     (tmp_home / "config.json").write_text(json.dumps(
-        {"provider": "cloud", "cloud_model": "anthropic/claude-x", "theme": "Ocean"}))
+        {"provider": "cloud", "cloud_model": "anthropic/claude-x", "theme": "Ocean", "pdf_folder": "D:/Manuals",
+         "num_ctx": 16384}))
     core = Core(home=tmp_home)
-    assert core.status().text and app.role(core.get_settings(), "thorough")[0] == "anthropic"
+    s = core.get_settings()
+    assert app.role(s, "thorough") == ("anthropic", "claude-x", True) and app.role(s, "quick")[0] == "anthropic"
+    assert s.pdf_folder == "D:/Manuals" and s.theme == "Ocean" and s.num_ctx == 32768 and s.provider == "engine"
+    assert core.status() == Status(False, "Add your Anthropic (Claude) API key in Settings.")
+    saved = json.loads((tmp_home / "config.json").read_text())
+    assert saved["config_version"] == 2 and saved["pdf_folder"] == "D:/Manuals" and "cloud_model" not in saved
 
 
 # ---- Task 5 fix round 1: :latest canonicalisation, preload/ask serialisation, both_fit reset ----

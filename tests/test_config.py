@@ -114,6 +114,37 @@ def test_load_settings_survives_keyring_errors(tmp_home, monkeypatch):
     ("p0420", "auto", "thorough"),
     ("torque for caliper bolts", "thorough", "thorough"),
     ("why noise", "quick", "quick"),
+    # R18: whole words (plus a plural s), so "spec" inside "inspect" or "fuse" inside "refuse" don't count
+    ("how do I inspect the brake pads", "auto", "thorough"),
+    ("low oil pressure light on", "auto", "thorough"),
+    ("oil pressure warning lights on at idle", "auto", "thorough"),
+    ("the radio refuses to turn on", "auto", "thorough"),
+    ("brake fluid specs", "auto", "quick"),
+    ("it stalls at idle, what's the fuel pressure", "auto", "thorough"),
+    ("vibration at 60, what's the tyre pressure", "auto", "thorough"),
+    ("decoder location", "auto", "quick"),
 ])
 def test_route(q, mode, expected):
     assert route(q, mode) == expected
+
+
+# ---- final fix wave (v0.2): M1 ----
+@pytest.mark.parametrize("ver", ["2", 2.5, None, [2]])
+def test_load_settings_non_int_version_is_treated_as_v1(tmp_home, monkeypatch, ver):
+    monkeypatch.setattr(app.keyring, "get_password", lambda *a: None)
+    tmp_home.mkdir(parents=True, exist_ok=True)
+    (tmp_home / "config.json").write_text(json.dumps({"config_version": ver, "theme": "Ocean"}))
+    s = load_settings()
+    assert s.config_version == 2 and s.theme == "Ocean"
+    assert json.loads((tmp_home / "config.json").read_text())["config_version"] == 2
+
+
+def test_load_settings_survives_save_error_after_migration(tmp_home, monkeypatch):
+    _v1_cloud(tmp_home)
+    monkeypatch.setattr(app.keyring, "get_password", lambda *a: None)
+
+    def read_only(s):
+        raise PermissionError("read-only config folder")
+    monkeypatch.setattr(app, "save_settings", read_only)
+    s = load_settings()
+    assert s.config_version == 2 and s.thorough_provider == "anthropic" and s.theme == "Ocean"
