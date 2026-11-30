@@ -135,3 +135,26 @@ def test_page_endpoints(page_server):
 def test_page_endpoint_rejects(page_server, path):
     srv, base = page_server
     assert requests.get(base + path, headers={app.TOKEN_HEADER: srv.token}, timeout=10).status_code == 404
+
+
+def test_window_endpoint_and_manuals(page_server):
+    srv, base = page_server
+    h = {app.TOKEN_HEADER: srv.token}
+    st = requests.get(base + "/api/state", headers=h, timeout=10).json()
+    assert st["manuals"] == {"Brake System.pdf": 1}
+    r = requests.post(base + "/api/window", json={"file": "Brake System.pdf", "page": 1}, headers=h, timeout=5).json()
+    assert r["opened"] is False and "/api/page/Brake%20System.pdf/1" in r["url"]
+    opened = []
+    srv.open_window = lambda link, title: opened.append((link, title))
+    assert requests.post(base + "/api/window", json={"file": "Brake System.pdf", "page": 1}, headers=h, timeout=5).json()["opened"]
+    assert opened[0][1] == "Brake System p.1"
+    assert requests.post(base + "/api/window", json={"file": "x.pdf", "page": 1}, headers=h, timeout=5).status_code == 404
+
+
+def test_meta_has_text_lines(tmp_home, legend_pdf):
+    class Lib:
+        def pdf_path(self, f):
+            return legend_pdf
+
+    meta = app.page_meta(Lib(), "overview.pdf", 1, ocr=None)
+    assert any(ln[0] == round(43 * 110 / 72) for ln in meta["lines"])

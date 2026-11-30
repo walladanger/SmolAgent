@@ -2082,7 +2082,7 @@ def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], l
     pdf = library.pdf_path(file)
     cache = data_dir() / "page_cache"
     cache.mkdir(parents=True, exist_ok=True)
-    out = cache / f"{_file_tag(pdf)}_{page}.meta.json"
+    out = cache / f"{_file_tag(pdf)}_{page}.meta2.json"
     if out.exists():
         try:
             return json.loads(out.read_text("utf-8"))
@@ -2107,6 +2107,11 @@ def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], l
             "figures": [{"x": round(f.x * k), "y": round(f.y * k), "w": round(f.w * k), "h": round(f.h * k),
                          "code": f.code} for f in figs],
             "legend": [asdict(i) for i in legend],
+            # text lines [x, y, w, h]: the viewer frames a figure together with the instructions beside it
+            "lines": [[round(ln["bbox"][0] * k), round(ln["bbox"][1] * k), round((ln["bbox"][2] - ln["bbox"][0]) * k),
+                       round((ln["bbox"][3] - ln["bbox"][1]) * k)]
+                      for b in p.get_text("dict")["blocks"] for ln in b.get("lines", [])
+                      if "".join(sp["text"] for sp in ln["spans"]).strip()],
         }
     tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(meta), "utf-8")
@@ -2859,6 +2864,7 @@ def state_dict(core: "Core", with_status: bool = True) -> dict:
         "vram_gb": round(vram, 1),
         "notices": core.notices,
         "library": core.library_stats(),
+        "manuals": core.library.page_counts(),
         "keys": {p: bool(cloud_key(p)) for p in CLOUD_IDS},
     }
     if with_status:
@@ -2987,6 +2993,7 @@ class Server:
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.chats = Chats(core)
+        self.open_window: Callable[[str, str], None] | None = None  # set by main(): opens a pywebview window
 
     def start(self) -> str:
         server = self
@@ -3125,6 +3132,18 @@ class Server:
                             return self._json({"error": "still answering the last question"}, 409)
                     server.chats.ask(run, question[:4000], mode)
                     return self._json({"chat": run.id})
+                if url.path == "/api/window":
+                    file, page = (body.get("file"), body.get("page")) if isinstance(body, dict) else (None, None)
+                    counts = server.core.library.page_counts()
+                    if file not in counts or not isinstance(page, int) or not 1 <= page <= counts[file]:
+                        return self._json({"error": "no such page"}, 404)
+                    from urllib.parse import quote
+
+                    link = (f"http://127.0.0.1:{server.port}/api/page/{quote(file)}/{page}?dpi=200&t={server.token}")
+                    if server.open_window is None:
+                        return self._json({"opened": False, "url": link})
+                    server.open_window(link, f"{Path(file).stem} p.{page}")
+                    return self._json({"opened": True})
                 if url.path == "/api/chat/new":
                     return self._json({"chat": server.chats.get(None).id})
                 if url.path == "/api/settings":
@@ -4839,6 +4858,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.ui == "html":
         server = Server(core, ui_dir())
         url = server.start()
+        if not args.no_window:
+            def _open_window(link: str, title: str) -> None:
+                import webview
+
+                webview.create_window(title, link, width=900, height=1100)
+
+            server.open_window = _open_window
         _background_startup(core, job)
         try:
             _show(url, args.no_window, 1400, 900)

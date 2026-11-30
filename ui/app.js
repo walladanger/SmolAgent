@@ -226,9 +226,10 @@ if(t.id==='vIn'){zoomAt(1.25,stage.clientWidth/2,stage.clientHeight/2);return}
 if(t.id==='vOut'){zoomAt(.8,stage.clientWidth/2,stage.clientHeight/2);return}
 if(t.id==='vFit'){fit();return}
 if(t.id==='vMk'){S.mk=!S.mk;t.setAttribute('aria-pressed',S.mk);drawSheet();return}
-if(t.id==='vPrev'){pageNav(-1);return}
-if(t.id==='vNext'){pageNav(1);return}
+if(t.id==='vPrev'){DEMO?pageNav(-1):realNav(-1);return}
+if(t.id==='vNext'){DEMO?pageNav(1):realNav(1);return}
 if(t.id==='vMax'){const on=$('#v-chat').classList.toggle('vmax');t.setAttribute('aria-pressed',on);t.setAttribute('aria-label',on?'Back to chat':'Expand viewer');requestAnimationFrame(fit);return}
+if(t.id==='vWin'&&!DEMO){const p=S.v&&S.v.kind==='pg'&&PAGES[S.v.id];if(!p||!p.doc){toast('Open a manual page first');return}api('/api/window',{method:'POST',body:JSON.stringify({file:p.doc,page:p.pg})}).then(r=>{if(r.opened)toast('Opened in its own window');else window.open(r.url,'_blank')}).catch(e=>toast(e.message));return}
 if(t.id==='vWin'){let ok=false;try{const u=URL.createObjectURL(new Blob([sheet.innerHTML],{type:'image/svg+xml'}));ok=!!window.open(u,'_blank')}catch(_){}toast(ok?'Opened in a new window':'In the app this opens the page in its own window you can move to another screen');return}
 if(t.id==='vHide'){$('#v-chat').classList.add('nov');$('#v-chat').classList.remove('vmax');return}
 if(t.id==='vShow'){$('#v-chat').classList.remove('nov');requestAnimationFrame(fit);return}
@@ -337,12 +338,16 @@ let PAGE_SEQ=5000;const PAGE_KEY={};
 const pageKey=async(file,page)=>{const k=file+'|'+page;if(PAGE_KEY[k])return PAGE_KEY[k];const id=++PAGE_SEQ;PAGE_KEY[k]=id;
   let m={w:910,h:1287,title:'',figures:[],legend:[]};try{m=await api(`/api/page/${encodeURIComponent(file)}/${page}/meta`)}catch(e){}
   PAGES[id]={doc:file,pg:page,fig:(m.figures||[]).map(f=>f.code).filter(Boolean).join(' / '),title:m.title||`${file.replace(/\.pdf$/i,'')} page ${page}`,
-    img:`/api/page/${encodeURIComponent(file)}/${page}?dpi=200&t=${encodeURIComponent(TOKEN)}`,w:m.w,h:m.h,legend:m.legend||[],
+    img:`/api/page/${encodeURIComponent(file)}/${page}?dpi=200&t=${encodeURIComponent(TOKEN)}`,w:m.w,h:m.h,legend:m.legend||[],lines:m.lines||[],
     figs:(m.figures||[]).map(f=>[f.x,f.y,f.w,f.h,f.code||'Figure'])};
   return id};
+const focusBox=(p,f)=>{const [x,y,w,h]=f;let x0=x,y0=y,x1=x+w,y1=y+h;
+  (p.lines||[]).forEach(([lx,ly,lw,lh])=>{const cy=ly+lh/2;const beside=cy>=y-10&&cy<=y+h&&lx+lw<=x+10;const above=ly+lh<=y&&ly+lh>=y-140&&lx<x+w;
+    if(beside||above){x0=Math.min(x0,lx);y0=Math.min(y0,ly);x1=Math.max(x1,lx+lw);y1=Math.max(y1,ly+lh)}});
+  const pad=24;return [Math.max(0,x0-pad),Math.max(0,y0-pad),Math.min(p.w,x1+pad)-Math.max(0,x0-pad),Math.min(p.h,y1+pad)-Math.max(0,y0-pad)]};
 const markFor=(pid,st,i)=>{const p=PAGES[pid];if(!p||!p.figs||!p.figs.length)return null;const f=p.figs[Math.min(i,p.figs.length-1)],[x,y,w,h]=f;
   const lab=[st.part?st.part[0].toUpperCase()+st.part.slice(1):st.title,st.text].filter(Boolean).join('\n');
-  return {cx:x+w/2,cy:y+h/2,rx:w*0.42,ry:h*0.42,label:lab,lx:Math.max(20,x-330),ly:y+h/2,fs:12,wrap:40,fig:[Math.max(0,x-480),Math.max(0,y-80),w+500,h+140]}};
+  return {cx:x+w/2,cy:y+h/2,rx:w*0.42,ry:h*0.42,label:lab,lx:Math.max(20,x-330),ly:y+h/2,fs:12,wrap:40,fig:focusBox(p,f)}};
 const figIndexFor=(pid,st)=>{const p=PAGES[pid];if(!p||!p.figs)return 0;const want=(st.part||st.title||'').toLowerCase();
   const li=(p.legend||[]).find(l=>want&&(want.includes(l.name.toLowerCase())||l.name.toLowerCase().includes(want)));return 0+(li?0:0)};
 const fromData=async(m)=>{const d=m.data||{},[role,model]=(m.header||'Thorough · ').split(' · ');
@@ -357,6 +362,7 @@ const fromData=async(m)=>{const d=m.data||{},[role,model]=(m.header||'Thorough �
   if(base.kind==='look'){const pid=ids[0]||srcIds[0];return {...base,value:d.value||'',d:d.intro||(steps[0]&&steps[0].text)||'',pg:pid,mk:pid&&steps[0]?markFor(pid,steps[0],0):undefined,noPage:!pid}}
   return {...base,items,kit}};
 let CHAT=null;
+const realNav=async d=>{if(!S.v||S.v.kind!=='pg')return;const p=PAGES[S.v.id];const n=(S.real&&S.real.manuals||{})[p.doc]||0;const to=p.pg+d;if(!p.doc||to<1||(n&&to>n))return;openV('pg:'+await pageKey(p.doc,to),null)};
 const showChat=async(msgs)=>{S.msgs=[];S.done.clear();try{JSON.parse(localStorage.getItem('smolagent.done.'+CHAT)||'[]').forEach(x=>S.done.add(x))}catch(e){}for(const m of msgs){if(m.who==='me')S.msgs.push({who:'me',text:m.text});else if(m.who==='error')S.msgs.push({who:'error',text:m.text});else if(m.who==='bot')S.msgs.push({who:'bot',a:await fromData(m)})}renderMsgs();$('#msgs').scrollTop=1e9};
 const realAsk=async q=>{q=q.trim();if(S.busy||!q)return;const mode=$('input[name=mode]:checked').value;
   S.msgs.push({who:'me',text:q});const w={who:'work',role:mode==='quick'?'Quick':mode==='thorough'?'Thorough':'Auto',model:'',t:0,lines:['Sent to SmolAgent']};S.msgs.push(w);S.busy='Answering…';pill();renderMsgs();$('#msgs').scrollTop=1e9;
