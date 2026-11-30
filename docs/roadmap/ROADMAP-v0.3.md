@@ -22,7 +22,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 15** (Stage 14 built; its Windows CI run is the owner's first Stage 15 check).
+Current stage pointer: **Stage 15: owner acceptance** (`docs/ACCEPTANCE-v0.3.md`; Stage 14's Windows CI run is its first check).
 
 ---
 
@@ -773,6 +773,10 @@ Checklist for the owner (Warwick) on his PC:
 - [ ] Context meter and GPU readout live.
 - [ ] Release: owner creates `v0.3.0` in GitHub UI from `main` after the PR from `build/v0.3` merges.
 
+Prepared (2026-11-30): the step-by-step version of this list is `docs/ACCEPTANCE-v0.3.md` (with what to look for
+and the open owner checks from Stages 7–14); release notes and the pull-request text are in
+`docs/RELEASE-NOTES-v0.3.0.md`.
+
 ---
 
 ## Backlog after v0.3.0 (do NOT start before Stage 15 is done and pushed)
@@ -805,3 +809,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 12 | see git log | Context meter from engine token counts + 85% summarising; /api/gpu live telemetry for ticked GPUs; 6 tests; browser-checked. |
 | 2026-11-30 | 13 | see git log | Library screen (picker, background index with progress, manuals table), first-run wizard with real downloads and indexing; 4 tests; browser-checked from an empty data folder. |
 | 2026-11-30 | 14 (built) | see git log | Gradio removed, fonts bundled, page-render selftest, headless UI smoke test in CI; CI run pending (owner). |
+| 2026-11-30 | 15 (prepared) | see git log | Acceptance guide, release notes and PR text for the owner. |
