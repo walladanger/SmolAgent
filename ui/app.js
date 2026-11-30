@@ -1,5 +1,7 @@
 
 {
+const TOKEN=new URLSearchParams(location.search).get('t');
+const DEMO=!TOKEN||new URLSearchParams(location.search).has('demo');
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ic=n=>`<svg class="ic" aria-hidden="true"><use href="#i-${n}"/></svg>`;
@@ -330,8 +332,6 @@ dv.addEventListener('keydown',e=>{const cur=parseFloat(getComputedStyle(vc).getP
 dv.addEventListener('dblclick',()=>{vc.style.setProperty('--split','46%');fit()});
 const ro=new ResizeObserver(()=>{if(S.vfig&&S.vf&&S.vf[0]===S.z&&S.vf[1]===S.tx&&S.vf[2]===S.ty){layout();zoomTo(S.vfig)}else fit()});ro.observe(stage);
 addEventListener('hashchange',()=>setView(location.hash.slice(1)));
-const TOKEN=new URLSearchParams(location.search).get('t');
-const DEMO=!TOKEN||new URLSearchParams(location.search).has('demo');
 const api=async(path,opt={})=>{const headers={'X-SmolAgent-Token':TOKEN||'',...(opt.headers||{})};if(!(opt.body instanceof FormData))headers['Content-Type']='application/json';const r=await fetch(path,{...opt,headers});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j};
 const PRESET_IDS={both:'both',swap:'swap',long:'one',card:'card',xchk:'xchk'};
 const applyState=st=>{const s=st.settings;S.real=st;
