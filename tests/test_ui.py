@@ -1,5 +1,6 @@
 import json
 import sys
+import threading
 import time
 import types
 
@@ -1020,3 +1021,116 @@ def test_help_facts_model_sizes_external_and_restarts():
     assert "restarts by itself" in full["port"] and "restarts by itself" in full["models_dir"]
     for short, hover, _ in app.HELP.values():
         assert len(short) <= 90 and len(hover) <= 300
+
+
+# ---- final fix wave (v0.2): GPU list vs Save, lost update, cloud provider pick, key → model list ----
+def _fn(demo, name):
+    return next(f for f in demo.fns.values() if f.fn.__name__ == name)
+
+
+def _call(demo, name, overrides=None):
+    """Call a Blocks handler the way Gradio would, with each input's rendered value unless overridden
+    (by elem_id). Returns (fn, outputs as a tuple)."""
+    fn = _fn(demo, name)
+    overrides = overrides or {}
+    vals = [overrides.get(getattr(c, "elem_id", None), c.value) for c in fn.inputs]
+    out = fn.fn(*vals)
+    return fn, out if isinstance(out, tuple) else (out,)
+
+
+def _out(fn, out, elem_id):
+    return out[[getattr(c, "elem_id", None) for c in fn.outputs].index(elem_id)]
+
+
+def _two_gpus():
+    return [app.GpuInfo("GPU-a", "RTX 3090", 24576, "4", "8", False),
+            app.GpuInfo("GPU-b", "RTX 3090", 24576, "4", "8", False)]
+
+
+def test_save_with_gpu_list_empty_at_render_keeps_gpus_and_cpu_only(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home, detect=_two_gpus)
+    demo = build_ui(core)  # fresh install: the engine hasn't started, so no GPU is listed yet
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: "http://x")
+    core.start_engine()  # detection finishes after the page rendered
+    before = core.get_settings()
+    _, out = _call(demo, "save_handler", {"set-theme": "Ocean"})  # an unrelated Save
+    s = core.get_settings()
+    assert s.gpus == before.gpus == ["GPU-a", "GPU-b"] and s.cpu_only is False and s.theme == "Ocean"
+    assert "CPU only" not in out[0]
+
+
+def test_save_auto_cpu_only_updates_the_checkbox(tmp_home):
+    core = _gpu_core(tmp_home)
+    demo = build_ui(core)  # GPUs detected before render: the form shows them
+    fn, out = _call(demo, "save_handler", {"set-gpus": []})
+    assert "No GPU ticked, so CPU only is on." in out[0] and core.get_settings().cpu_only is True
+    cpu = _out(fn, out, "set-cpu_only")
+    assert (cpu.value if isinstance(cpu, gr.Checkbox) else cpu) is True
+    gpus = _out(fn, out, "set-gpus")
+    assert isinstance(gpus, gr.CheckboxGroup) and gpus.value == []
+
+
+def test_status_tick_refreshes_the_gpu_list_once_detected(tmp_home, monkeypatch):
+    core = app.Core(home=tmp_home, detect=_two_gpus)
+    demo = build_ui(core)
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: "http://x")
+    core.start_engine()
+    fn, out = _call(demo, "tick")
+    gpus = _out(fn, out, "set-gpus")
+    assert isinstance(gpus, gr.CheckboxGroup) and [u for _, u in gpus.choices] == ["GPU-a", "GPU-b"]
+    assert gpus.value == ["GPU-a", "GPU-b"]
+    cpu = _out(fn, out, "set-cpu_only")
+    assert (cpu.value if isinstance(cpu, gr.Checkbox) else cpu) is False
+    rendered = next(o for c, o in zip(fn.outputs, out) if isinstance(c, gr.State))
+    assert rendered == ["GPU-a", "GPU-b"]
+    state = next(c for c in fn.inputs if isinstance(c, gr.State))
+    out2 = fn.fn(*[rendered if c is state else c.value for c in fn.inputs])
+    assert not isinstance(_out(fn, out2, "set-gpus"), gr.CheckboxGroup)  # unchanged list: no re-render
+
+
+def test_save_merges_onto_settings_changed_by_gpu_detection(tmp_home, monkeypatch):
+    found = {"gpus": _two_gpus()[:1]}
+    core = app.Core(home=tmp_home, detect=lambda: found["gpus"])
+    monkeypatch.setattr(core.engine, "start", lambda *a, **k: "http://x")
+    core.start_engine()
+    assert core.get_settings().gpus == ["GPU-a"]
+    found["gpus"] = _two_gpus()  # a second GPU shows up at the next engine start
+    real, writer = core.gpus, {}
+
+    def gpus_during_concurrent_start():
+        if "t" not in writer:  # the engine (re)starts while Save is between its read and its write
+            writer["t"] = threading.Thread(target=core.start_engine)
+            writer["t"].start()
+            writer["t"].join(0.5)  # unlocked Save: it finishes here; locked Save: it waits for us
+        return real()
+    monkeypatch.setattr(core, "gpus", gpus_during_concurrent_start)
+    save_ui_settings(core, {"theme": "Ocean"})
+    writer["t"].join(10)
+    s = core.get_settings()
+    assert s.theme == "Ocean" and s.gpus == ["GPU-a", "GPU-b"] and s.gpus_known == ["GPU-a", "GPU-b"]
+
+
+def test_picking_a_cloud_provider_leaves_the_model_blank(core_with_sample, monkeypatch):
+    monkeypatch.setattr(app, "role_model_choices", lambda core, p: ["gpt-3.5-turbo-instruct", "gpt-5"])
+    demo = build_ui(core_with_sample)
+    model, think = _fn(demo, "provider_changed").fn("openai")
+    assert model.choices == [("gpt-3.5-turbo-instruct",) * 2, ("gpt-5",) * 2] and model.value is None
+    assert think.visible is False
+    model, think = _fn(demo, "provider_changed").fn("local")
+    assert model.value == "gpt-3.5-turbo-instruct" and think.visible is True
+
+
+def test_save_with_a_new_cloud_key_refreshes_that_providers_model_lists(tmp_home, monkeypatch):
+    store = {}
+    monkeypatch.setattr(app.keyring, "set_password", lambda svc, user, pw: store.update({(svc, user): pw}))
+    monkeypatch.setattr(app.keyring, "get_password", lambda svc, user: store.get((svc, user)))
+    monkeypatch.setattr(app, "list_cloud_models", lambda p, k, **kw: [f"{p}-m1", f"{p}-m2"])
+    core = app.Core(home=tmp_home)
+    demo = build_ui(core)
+    fn, out = _call(demo, "save_handler", {"set-anthropic_key": "sk-a", "set-thorough_provider": "anthropic",
+                                           "set-thorough_model": None})
+    assert "Thorough: pick a model first." in out[0]
+    t = _out(fn, out, "set-thorough_model")
+    assert isinstance(t, gr.Dropdown) and [c[0] for c in t.choices] == ["anthropic-m1", "anthropic-m2"]
+    assert not isinstance(_out(fn, out, "set-quick_model"), gr.Dropdown)  # Quick is local: left alone
+    assert "sk-a" not in (tmp_home / "config.json").read_text()

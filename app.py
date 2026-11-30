@@ -2877,12 +2877,9 @@ def cloud_test(core: Core, provider: str, key: str) -> tuple[str, list[str]]:
     return f"Connected · {len(models)} models", models
 
 
-def save_ui_settings(core: Core, v: dict) -> str:
-    """Save the Settings form. `v` holds SAVE_KEYS; a missing key leaves that setting alone and a
-    blank API key keeps the stored one. Returns the message to show."""
-    s = core.get_settings()
-    old = core.get_settings()
-    notes: list[str] = []
+def _apply_form(s: Settings, v: dict, present: list[str], notes: list[str]) -> None:
+    """Edit `s` in place from the Settings form values `v` (see save_ui_settings); notes collect messages."""
+    old = replace(s)
     if "backend" in v:
         s.provider = PROVIDER_LABELS.get(v["backend"], v["backend"]) if v["backend"] else s.provider
         if s.provider not in PROVIDER_LABELS.values():
@@ -2901,9 +2898,13 @@ def save_ui_settings(core: Core, v: dict) -> str:
         s.kv_cache = v["kv_cache"]
     if "cpu_only" in v:
         s.cpu_only = bool(v["cpu_only"])
-    present = [g.uuid for g in core.gpus()]
-    if "gpus" in v and present:
-        ticked = [u for u in present if u in (v["gpus"] or [])]
+    # Only the GPUs the form actually showed take its ticks; one it never rendered (detected after the
+    # page loaded) keeps its saved state, so nothing rendered means nothing changes.
+    shown = [u for u in present if u in (v.get("gpus_rendered", present) or [])]
+    if "gpus" in v and shown:
+        current = present if s.gpus is None else s.gpus
+        form = v["gpus"] or []
+        ticked = [u for u in present if (u in form if u in shown else u in current)]
         absent = [u for u in (s.gpus or []) if u not in present]  # a reseated card comes back ticked
         if s.gpus is None and len(ticked) == len(present):
             s.gpus = None
@@ -2929,22 +2930,64 @@ def save_ui_settings(core: Core, v: dict) -> str:
         s.swapping = bool(v["swapping"])
     if v.get("theme") in THEMES:
         s.theme = v["theme"]
+    s.roles_set = s.roles_set or any(role(s, r) != role(old, r) for r in ROLES)
+
+
+def save_ui_settings(core: Core, v: dict) -> str:
+    """Save the Settings form. `v` holds SAVE_KEYS, plus "gpus_rendered" (the GPU UUIDs the form showed;
+    missing = every GPU present). A missing key leaves that setting alone and a blank API key keeps the
+    stored one. The form is merged onto the current settings under Core's lock, so a concurrent writer
+    (GPU detection at engine start) isn't overwritten. Returns the message to show."""
+    notes: list[str] = []
+    key_notes: list[str] = []
     for p in CLOUD_IDS:
         key = (v.get(f"{p}_key") or "").strip()
         if key:
             try:
                 set_cloud_key(p, key)
-                notes.append(f"{CLOUD_PROVIDERS[p].label} key stored in the system keyring.")
+                key_notes.append(f"{CLOUD_PROVIDERS[p].label} key stored in the system keyring.")
             except Exception as e:  # noqa: BLE001
-                notes.append(f"Couldn't store the {CLOUD_PROVIDERS[p].label} key: {_one_line(e)}")
-    s.roles_set = s.roles_set or any(role(s, r) != role(old, r) for r in ROLES)
+                key_notes.append(f"Couldn't store the {CLOUD_PROVIDERS[p].label} key: {_one_line(e)}")
+
+    def edit(s: Settings) -> None:
+        notes.clear()
+        _apply_form(s, v, [g.uuid for g in core.gpus()], notes)
+
     try:
-        core.set_settings(s)
+        old, new = core.update_settings(edit)
     except EngineError as e:
-        return " ".join([f"Saved, but the engine didn't restart: {e}"] + notes)
-    if Core._residency_changed(old, s):
+        return " ".join([f"Saved, but the engine didn't restart: {e}"] + notes + key_notes)
+    if Core._residency_changed(old, new):
         core.preload_async()
-    return " ".join(["Saved."] + notes)
+    return " ".join(["Saved."] + notes + key_notes)
+
+
+def saved_key_model_choices(core: Core, v: dict) -> dict[str, list[str] | None]:
+    """After a Save: role -> its provider's live model list, for each role whose form provider is a cloud
+    provider whose key this Save stored (spec §8: the list loads once a key is saved). None = leave the
+    role's list alone (also when the list can't be fetched)."""
+    lists: dict[str, list[str]] = {}
+    out: dict[str, list[str] | None] = {}
+    for r in ROLES:
+        p = v.get(f"{r}_provider")
+        if p in CLOUD_IDS and (v.get(f"{p}_key") or "").strip():
+            if p not in lists:
+                lists[p] = role_model_choices(core, p)
+            out[r] = lists[p] or None
+        else:
+            out[r] = None
+    return out
+
+
+def gpu_refresh(core: Core, rendered: list[str] | None) -> tuple[list[tuple[str, str]], list[str], str, bool,
+                                                                  list[str]] | None:
+    """(choices, ticked, note, cpu only, uuids) to re-render the GPU picker when the detected GPUs differ
+    from the `rendered` ones; None when they match (or `rendered` is unknown)."""
+    present = [g.uuid for g in core.gpus()]
+    if rendered is None or list(rendered) == present:
+        return None
+    choices, ticked, note = gpu_view(core)
+    return choices, ticked, note, core.get_settings().cpu_only, [u for _, u in choices]
 
 
 def engine_info(core: Core) -> str:
@@ -3265,6 +3308,7 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
 
     with gr.Blocks(title="SmolAgent", analytics_enabled=False) as demo:
         chat_state = gr.State(None)
+        gpus_rendered = gr.State([u for _, u in gpu_choice_list])  # the GPU UUIDs this page's picker shows
         help_btns: dict[str, gr.Button] = {}
 
         def hbtn(key: str) -> gr.Button:
@@ -3453,7 +3497,8 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
 
         def provider_changed(provider):
             choices = role_model_choices(core, provider)
-            return gr.Dropdown(choices=choices, value=choices[0] if choices else None), gr.Checkbox(visible=provider == "local")
+            pick = choices[0] if choices and provider == "local" else None  # cloud: the user picks (R19)
+            return gr.Dropdown(choices=choices, value=pick), gr.Checkbox(visible=provider == "local")
 
         for r in ROLES:
             role_ui[r]["provider"].input(provider_changed,  # user edits only: presets/Use-for set it programmatically
@@ -3473,11 +3518,23 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
                         outputs=[preset_b])
 
         # -- status
-        def tick():
-            text, show, every = status_view(core, pulls)
-            return text, gr.Button(visible=show), gr.Timer(every, active=True), load_times_md(core), engine_info(core)
+        def gpu_updates(rendered):
+            """(picker, note, CPU only, rendered uuids) updates: a re-render only when the GPUs changed."""
+            got = gpu_refresh(core, rendered)
+            if got is None:
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip()
+            choices, ticked, note, cpu, uuids = got
+            return gr.CheckboxGroup(choices=choices, value=ticked), note, cpu, uuids
 
-        status_timer.tick(tick, outputs=[status_md, pull_rec, status_timer, load_md, eng_info])
+        gpu_outputs = [gpus, gpu_note, cpu_only, gpus_rendered]
+
+        def tick(rendered=None):
+            text, show, every = status_view(core, pulls)
+            return (text, gr.Button(visible=show), gr.Timer(every, active=True), load_times_md(core),
+                    *gpu_updates(rendered), engine_info(core))
+
+        status_timer.tick(tick, inputs=[gpus_rendered],
+                          outputs=[status_md, pull_rec, status_timer, load_md, *gpu_outputs, eng_info])
 
         def pull_tick():
             html, msg, rows, active = pull_view(core, pulls)
@@ -3569,13 +3626,13 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
                 yield from engine_action(core, action)
             return run
 
-        def refresh_gpus():
-            choices, ticked, note = gpu_view(core)
-            return gr.CheckboxGroup(choices=choices, value=ticked), note
+        def refresh_gpus(rendered):
+            return gpu_updates(rendered)
 
         for btn, action in ((install_btn, "install"), (start_btn, "start"), (update_btn, "update")):
             btn.click(engine_handler(action), outputs=[eng_status]).then(
-                lambda: engine_info(core), outputs=[eng_info]).then(refresh_gpus, outputs=[gpus, gpu_note])
+                lambda: engine_info(core), outputs=[eng_info]).then(refresh_gpus, inputs=[gpus_rendered],
+                                                                    outputs=gpu_outputs)
 
         # -- help panel
         def show_help(key):
@@ -3592,19 +3649,28 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
                      kv_cache=kv_cache, gpus=gpus, cpu_only=cpu_only, swapping=swapping, theme=theme,
                      **{f"{r}_{f}": role_ui[r][f] for r in ROLES for f in ("provider", "model", "think")},
                      **{f"{pid}_key": ui["key"] for pid, ui in cloud_ui.items()})
-        form = [parts[k] for k in SAVE_KEYS]
+        form = [parts[k] for k in SAVE_KEYS] + [gpus_rendered]
         key_boxes = [cloud_ui[pid]["key"] for pid in CLOUD_IDS]
+        role_models = [role_ui[r]["model"] for r in ROLES]
+        save_outputs = [settings_msg, *key_boxes, *gpu_outputs, *role_models]
 
         def save_handler(*vals):
-            return (save_ui_settings(core, dict(zip(SAVE_KEYS, vals))), *[""] * len(CLOUD_IDS))
+            v = dict(zip(SAVE_KEYS + ("gpus_rendered",), vals))
+            msg = save_ui_settings(core, v)
+            choices, ticked, note = gpu_view(core)  # the saved state, e.g. CPU only switched on for you
+            lists = saved_key_model_choices(core, v)
+            return (msg, *[""] * len(CLOUD_IDS),
+                    gr.CheckboxGroup(choices=choices, value=ticked), note, core.get_settings().cpu_only,
+                    [u for _, u in choices],
+                    *[gr.Dropdown(choices=lists[r]) if lists[r] is not None else gr.skip() for r in ROLES])
 
-        save_btn.click(save_handler, inputs=form, outputs=[settings_msg, *key_boxes])
+        save_btn.click(save_handler, inputs=form, outputs=save_outputs)
 
         def test_connection(*vals):
-            msg, *keys = save_handler(*vals)
-            return f"{msg} {core.status().text}", *keys
+            msg, *rest = save_handler(*vals)
+            return f"{msg} {core.status().text}", *rest
 
-        test_btn.click(test_connection, inputs=form, outputs=[settings_msg, *key_boxes])
+        test_btn.click(test_connection, inputs=form, outputs=save_outputs)
 
         def on_load():
             rows, note = installed_view(core)
@@ -3612,10 +3678,11 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
             choices, ticked, gnote = gpu_view(core)
             return (text, gr.Button(visible=show), rows, note, _stats_text(core), engine_info(core),
                     gr.Tabs(selected=selected_tab(job)), gr.CheckboxGroup(choices=choices, value=ticked), gnote,
-                    load_times_md(core), *local_model_updates())
+                    core.get_settings().cpu_only, [u for _, u in choices], load_times_md(core),
+                    *local_model_updates())
 
-        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info, tabs, gpus,
-                                    gpu_note, load_md, role_ui["thorough"]["model"], role_ui["quick"]["model"]])
+        demo.load(on_load, outputs=[status_md, pull_rec, inst_df, models_msg, stats_md, eng_info, tabs,
+                                    *gpu_outputs, load_md, role_ui["thorough"]["model"], role_ui["quick"]["model"]])
     return demo
 
 
