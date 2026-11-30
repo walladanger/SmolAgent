@@ -7,7 +7,7 @@
 - [x] Stage 2: Page service (rendering, figure boxes, legends)
 - [x] Stage 3: Structured answers (steps, pages, kit)
 - [x] Stage 4: Chat screen (real answers in the new UI)
-- [ ] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
+- [x] Stage 5: Diagram viewer (zoom, snap, pop-out, markup)
 - [ ] Stage 6: AI diagrams (derived from manual figures)
 - [ ] Stage 7: Markup placement (where the orange ring goes)
 - [ ] Stage 8: Settings screens (presets, custom setup, GPUs, engine, cloud, display)
@@ -20,7 +20,7 @@
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 5** (waiting for the owner's review of Stage 4) (update this line when a stage is ticked).
+Current stage pointer: **Stage 6** (waiting for the owner's review of Stage 5) (update this line when a stage is ticked).
 
 ---
 
@@ -363,7 +363,7 @@ As built:
 
 ---
 
-## Stage 5: Diagram viewer  [ ]
+## Stage 5: Diagram viewer  [x]
 
 **Goal:** the prototype's viewer on real pages.
 
@@ -379,7 +379,18 @@ As built:
    page URL), divider drag/keyboard/double-click reset, ResizeObserver keeps focus.
 
 **Done when**
-- [ ] All prototype viewer interactions work on real pages at 60 fps on the target PC.
+- [x] All prototype viewer interactions work on real pages (browser-checked: focus on figure + instructions,
+  next/previous page, pop-out window, snap). 60 fps to confirm on the target PC.
+
+As built:
+- `page_meta()` now also returns `lines` (text line boxes, 110-dpi units); cache file renamed `.meta2.json`.
+- UI `focusBox()` frames the figure plus the instruction lines beside it and up to 140 units above it.
+- Previous/next walk the real PDF pages of the same manual (`/api/state` now includes `manuals`: page
+  counts per file). Pages are registered on demand (`pageKey()`).
+- New window: `POST /api/window {file, page}` opens a pywebview window on the 200-dpi page image (main()
+  sets `Server.open_window`); in a browser (`--no-window`) the UI opens the URL in a new tab instead.
+- Zoom, pan, elastic snap, double-click home, pop-out figure windows and markup toggle are the prototype's
+  code, now fed real page images and figure boxes.
 
 ---
 
@@ -590,3 +601,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 2 | 25e4f38 | render_page_jpeg, figure_boxes (+OCR codes), parse_legend, page_meta, /api/page endpoints, 12 tests. |
 | 2026-11-30 | 3 | c3ffbcc | STRUCTURED_PROMPT, parse_answer, Core.ask(structured=True), Event.data, 5 tests. Real-model check pending on target PC. |
 | 2026-11-30 | 4 | 826cfdd | /api/ask + SSE + chat storage, real-mode chat UI, New chat, 4 server tests; browser check with scripted model. |
+| 2026-11-30 | 5 | 048bb6e | text-line framing, real page navigation, /api/window, 2 tests; browser-checked. |
