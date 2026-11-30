@@ -17,12 +17,12 @@
 - [x] Stage 10: Attachments and point-and-ask
 - [x] Stage 11: Web extras (community tips, owner experiences)
 - [x] Stage 12: Context meter and GPU telemetry
-- [ ] Stage 13: Library screen and setup wizard
+- [x] Stage 13: Library screen and setup wizard
 - [ ] Stage 14: Remove Gradio, packaging, CI
 - [ ] Stage 15: Acceptance on the target PC and v0.3.0 release
 
 Branch: `build/v0.3` (off `main` at 369c4a1, which is v0.2 merged).
-Current stage pointer: **Stage 13** (update this line when a stage is ticked).
+Current stage pointer: **Stage 14** (update this line when a stage is ticked).
 
 ---
 
@@ -155,6 +155,8 @@ Rulings made while building (record here, carry on):
   with most free memory) instead of two engine instances; owner confirms with nvidia-smi in Stage 15.
 - R16 (Stage 10) Uploads are one raw file per POST (Content-Type header, `?name=`), not multipart: the standard
   library has no multipart parser any more (`cgi` removed in 3.13) and the UI sends one file at a time.
+- R17 (Stage 13) Index and setup progress are polled through `/api/state` (1 s while running), like model
+  downloads, instead of a second SSE stream: one mechanism, survives page reloads.
 - R14 (Stage 7) Ring placement without a vision model uses the manual itself: solid arrowheads for
   "-arrow(s)-" steps, else the part's legend number followed along its leader line, else the figure.
 
@@ -692,7 +694,7 @@ As built (2026-11-30):
 
 ---
 
-## Stage 13: Library screen and setup wizard  [ ]
+## Stage 13: Library screen and setup wizard  [x]
 
 **Steps**
 1. Library: folder picker (pywebview file dialog through `POST /api/pick-folder`), manuals table
@@ -701,7 +703,28 @@ As built (2026-11-30):
    as the prototype; downloads with progress and resume.
 
 **Done when**
-- [ ] Fresh install on a clean Windows user goes from wizard to first answer without touching Settings.
+- [x] Fresh install goes from wizard to first answer without touching Settings (empty data folder, fake
+  Ollama). On a clean Windows user account: owner, Stage 15.
+
+As built (2026-11-30):
+- Library: `GET /api/library` (folder, manuals with pages / diagram pages / indexed date via `Library.manuals()`,
+  stats); `POST /api/library/index {folder}` starts a background index (`Server.start_index`; saves the folder
+  in settings); progress, percentage and the result ("Done: 1 added…", skipped files) in
+  `/api/state.index_task`, polled every second while it runs (ruling R17: polling like the downloads, no
+  second SSE channel). `POST /api/pick-folder` opens the Windows folder dialog through pywebview
+  (`Server.pick_folder`, set in `main()`); without a window (`--no-window`) it answers 501 and the UI asks for
+  the path instead. Startup indexing (HTML UI) runs through the same task, so the Library shows it.
+- Library screen (real mode): folder field + "Choose folder…" + "Index this folder / Check for new PDFs",
+  live progress, manuals table with "Open" (opens page 1 in the viewer).
+- Setup wizard: opens by itself on first run (`setup_done` false and no manuals). Engine cards (+ Ollama
+  address and Test for "My own Ollama"), GPUs, preset cards, Download (`POST /api/setup/download`: installs and
+  starts the built-in engine when needed, waiting for a startup install already running, then downloads every
+  missing role / check model with per-item progress in `/api/state.setup_task`), Ready (manuals folder +
+  index; "Start chatting" stays disabled until a manual is indexed, then sets `setup_done`).
+  "Run setup again" in Settings opens it any time.
+- Browser-checked from an empty data folder with the fake Ollama: wizard → download → index the Brake manual →
+  first answer (30 Nm), without opening Settings. 4 new tests (`tests/test_library.py`). A clean Windows user
+  account is the owner's check in Stage 15.
 
 ---
 
@@ -764,3 +787,4 @@ Checklist for the owner (Warwick) on his PC:
 | 2026-11-30 | 10 | see git log | Uploads (raw body), photos to a vision model with candidate figures, spec sheets as kind check, point-and-ask with legend item under the click; 6 tests; browser-checked. |
 | 2026-11-30 | 11 | see git log | WebSearch (DuckDuckGo / Brave), robots-respecting fetch, Quick-model tips/experiences with source links, contradiction filter, 30-day cache, no network when off; 8 tests; browser-checked. |
 | 2026-11-30 | 12 | see git log | Context meter from engine token counts + 85% summarising; /api/gpu live telemetry for ticked GPUs; 6 tests; browser-checked. |
+| 2026-11-30 | 13 | see git log | Library screen (picker, background index with progress, manuals table), first-run wizard with real downloads and indexing; 4 tests; browser-checked from an empty data folder. |

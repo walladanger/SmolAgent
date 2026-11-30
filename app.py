@@ -81,6 +81,7 @@ class Settings:
     web_tips: bool = False  # Web extras: both off = SmolAgent never goes online (ruling R13)
     web_exp: bool = False
     web_car: str = ""  # the car for web searches; "" = read from the manual's page header
+    setup_done: bool = False  # the first-run wizard was finished (roadmap Stage 13)
     ui_glass: bool = True  # Display
     ui_fade: bool = True
 
@@ -718,6 +719,14 @@ class Library:
         if r is None:
             raise KeyError(file)
         return Path(r[0])
+
+    def manuals(self) -> list[dict]:
+        """Indexed manuals for the Library screen: pages, pages with diagrams (OCR text), when indexed."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT f.file, f.pages, f.indexed_at, (SELECT COUNT(*) FROM pages p WHERE p.file=f.file AND "
+                "p.diagram_text<>'') FROM files f ORDER BY f.file").fetchall()
+        return [{"file": r[0], "pages": r[1], "indexed": r[2], "diagram_pages": r[3]} for r in rows]
 
     def stats(self) -> dict:
         with self._lock:
@@ -4411,6 +4420,103 @@ class Server:
         self.open_window: Callable[[str, str], None] | None = None  # set by main(): opens a pywebview window
         self.pulls: dict[str, dict] = {}  # model name -> {done, total, status, error, finished}
         self.engine_task: dict = {}  # {action, text, pct, error, finished}
+        self.index_task: dict = {}  # {folder, text, pct, report, error, finished}
+        self.setup_task: dict = {}  # {items: [{name, pct, status, error}], finished, error}
+        self.pick_folder: Callable[[], str | None] | None = None  # set by main(): the Windows folder picker
+
+    # ---- Library and first-run setup (roadmap Stage 13) ----
+    def start_index(self, folder: str) -> str | None:
+        folder = folder.strip().strip('"')
+        if not folder or not Path(folder).is_dir():
+            return "That folder doesn't exist. Pick the folder that holds your PDF manuals."
+        if self.index_task and not self.index_task.get("finished"):
+            return "Indexing is already running."
+        task = {"folder": folder, "text": "Indexing…", "pct": 0, "report": None, "error": None, "finished": False}
+        self.index_task = task
+        self.core.update_settings(lambda st: replace(st, pdf_folder=folder))
+
+        def progress(name: str, done: int, total: int, page: int | None = None, pages: int | None = None) -> None:
+            if page is None:
+                task.update(text=f"Indexed {name} ({done}/{total})", pct=int(done * 100 / total) if total else 100)
+            else:
+                frac = (done + (page / pages if pages else 0)) / total if total else 0
+                task.update(text=f"Reading {name}: page {page} of {pages} ({done + 1}/{total} files)", pct=int(frac * 100))
+
+        def run() -> None:
+            try:
+                r = self.core.index_folder(folder, progress)
+                task["report"] = {"added": r.added, "updated": r.updated, "removed": r.removed,
+                                  "skipped": [list(x) for x in r.skipped], "no_text_pages": len(r.no_text_pages)}
+                n = len(r.added) + len(r.updated)
+                task["text"] = (f"Done: {len(r.added)} added, {len(r.updated)} updated, {len(r.removed)} removed"
+                                + (f", {len(r.skipped)} skipped" if r.skipped else "") + "." if n or r.removed or r.skipped
+                                else "Done: no new or changed PDFs.")
+                task["pct"] = 100
+            except Exception as e:
+                task["error"] = f"Indexing failed: {_one_line(e)}"
+            finally:
+                task["finished"] = True
+
+        threading.Thread(target=run, name="index", daemon=True).start()
+        return None
+
+    def start_setup_download(self) -> str | None:
+        """Wizard step 4: install + start the built-in engine if needed, then download the missing models."""
+        if self.setup_task and not self.setup_task.get("finished"):
+            return "The download is already running."
+        s = self.core.get_settings()
+        want = [m for r in ROLES for p, m, _ in [role(s, r)] if p == "local"]
+        if s.check_mode != "off":
+            want.append(s.check_model)
+        want = list(dict.fromkeys(m for m in want if m))
+        items = ([{"name": "engine", "pct": 0, "status": "waiting", "error": None}]
+                 if s.provider == "engine" else []) + [{"name": m, "pct": 0, "status": "waiting", "error": None} for m in want]
+        task = {"items": items, "finished": False, "error": None}
+        self.setup_task = task
+
+        def run() -> None:
+            try:
+                if s.provider == "engine":
+                    it = items[0]
+                    while self.core.engine_job():  # the startup install may already be running
+                        it["status"] = f"{self.core.engine_job()}…"
+                        time.sleep(0.5)
+                    it["status"] = "installing"
+
+                    def prog(*a) -> None:
+                        if len(a) >= 3 and a[2]:
+                            it["pct"] = int(a[1] * 100 / a[2])
+                        elif len(a) == 1:
+                            it["status"] = str(a[0])
+                    self.core.install_engine(prog, phase=prog)
+                    if not self.core.engine.running():
+                        it["status"] = "starting"
+                        self.core.start_engine()
+                    it.update(pct=100, status="running")
+                models = self.core.models()
+                have = {m.name for m in models.installed()}
+                for it in items:
+                    if it["name"] == "engine":
+                        continue
+                    if it["name"] in have or _tagged(it["name"]) in have:
+                        it.update(pct=100, status="already downloaded")
+                        continue
+                    it["status"] = "downloading"
+                    try:
+                        for pr in models.pull(it["name"]):
+                            if pr.total:
+                                it["pct"] = max(it["pct"], int(pr.completed * 100 / pr.total))
+                        it.update(pct=100, status="downloaded")
+                    except Exception as e:
+                        it.update(status="failed", error=_one_line(e))
+                self.core.preload_async()
+            except Exception as e:
+                task["error"] = _one_line(e)
+            finally:
+                task["finished"] = True
+
+        threading.Thread(target=run, name="setup-download", daemon=True).start()
+        return None
 
     # ---- background work for Settings (roadmap Stage 8) ----
     def start_pull(self, name: str) -> str | None:
@@ -4510,7 +4616,12 @@ class Server:
                         return self._json({"error": "forbidden"}, 403)
                     if url.path == "/api/state":
                         return self._json({**state_dict(server.core), "engine_task": server.engine_task,
-                                           "pulls": server.pulls})
+                                           "pulls": server.pulls, "index_task": server.index_task,
+                                           "setup_task": server.setup_task})
+                    if url.path == "/api/library":
+                        return self._json({"folder": server.core.get_settings().pdf_folder,
+                                           "manuals": server.core.library.manuals(),
+                                           "stats": server.core.library_stats()})
                     if url.path == "/api/models":
                         return self._json(models_dict(server.core))
                     if url.path == "/api/gpu":
@@ -4693,6 +4804,16 @@ class Server:
                     return self._json({"chat": server.chats.get(None).id})
                 if not isinstance(body, dict):
                     return self._json({"error": "expected an object"}, 400)
+                if url.path == "/api/library/index":
+                    err = server.start_index(str(body.get("folder") or server.core.get_settings().pdf_folder or ""))
+                    return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
+                if url.path == "/api/pick-folder":
+                    if server.pick_folder is None:
+                        return self._json({"error": "no folder picker here: type the folder path"}, 501)
+                    return self._json({"folder": server.pick_folder()})
+                if url.path == "/api/setup/download":
+                    err = server.start_setup_download()
+                    return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
                 if url.path == "/api/preset":
                     try:
                         new = apply_html_preset(server.core.get_settings(), str(body.get("id") or ""))
@@ -6404,7 +6525,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _background_startup(core: Core, job: IndexJob) -> None:
+def _background_startup(core: Core, job: "IndexJob | None", index: Callable[[str], object] | None = None) -> None:
     """Thread A: install (if needed) then start the engine. Thread B: index the PDF folder. They run in
     parallel. Indexing runs at every startup: it is incremental (cheap once done) and so also resumes
     an interrupted first run. The UI opens on the Library tab only when the library was empty."""
@@ -6436,7 +6557,10 @@ def _background_startup(core: Core, job: IndexJob) -> None:
     elif s.provider == "ollama":
         threading.Thread(target=ollama_job, name="role-preload", daemon=True).start()
     if s.pdf_folder and Path(s.pdf_folder).is_dir():
-        job.start(s.pdf_folder, first_run=not core.library.page_counts())
+        if index is not None:  # HTML UI: the Library screen shows this run's progress
+            index(s.pdf_folder)
+        elif job is not None:
+            job.start(s.pdf_folder, first_run=not core.library.page_counts())
 
 
 def _show(url: str, no_window: bool, width: int = 1200, height: int = 850) -> None:
@@ -6478,7 +6602,18 @@ def main(argv: list[str] | None = None) -> int:
                 webview.create_window(title, link, width=900, height=1100)
 
             server.open_window = _open_window
-        _background_startup(core, job)
+
+            def _pick_folder() -> str | None:
+                import webview
+
+                if not webview.windows:
+                    return None
+                kind = getattr(getattr(webview, "FileDialog", None), "FOLDER", None) or webview.FOLDER_DIALOG
+                got = webview.windows[0].create_file_dialog(kind)
+                return got[0] if got else None
+
+            server.pick_folder = _pick_folder
+        _background_startup(core, None, server.start_index)
         try:
             _show(url, args.no_window, 1400, 900)
         finally:
