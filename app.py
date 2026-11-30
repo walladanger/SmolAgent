@@ -126,12 +126,14 @@ def migrate_v1(raw: dict) -> tuple[dict, str | None]:
     return out, move_key
 
 
-THOROUGH_WORDS = ("why", "diagnos", "intermittent", "noise", "won't start", "wont start", "no start",
+THOROUGH_WORDS = ("why", "diagnos", "intermittent", "nois", "won't start", "wont start", "no start",
                   "misfir", "stall", "leak", "smell", "vibrat", "warning light", "check engine",
                   "fault", "symptom", "code", "light on", "lights on")
 QUICK_WORDS = ("where is", "where's", "torque", "capacity", "spec", "part number", "fuse",
                "how much", "what size", "location", "gap", "pressure", "interval")
-ROUTE_STEMS = ("diagnos", "misfir", "vibrat")  # any ending: diagnose, misfiring, vibration
+# Stems keep only a left boundary, so any ending matches (R23): diagnose, misfiring, vibration, stalling,
+# leaking, smelly, noise/noisy/noises, intermittently, faulty.
+ROUTE_STEMS = ("diagnos", "misfir", "vibrat", "stall", "leak", "smell", "nois", "intermittent", "fault")
 OBD_CODE = re.compile(r"\b[PBCU][0-9A-F]{4}\b", re.I)
 
 
@@ -2305,13 +2307,15 @@ class Core:
         t.start()
         return t
 
-    def model_pulled(self, name: str) -> threading.Thread:
-        """A model was just pulled: forget its cached capabilities, then preload the roles once none is
-        missing (a pull of the last missing role model loads both, so role switches don't reload)."""
+    def model_pulled(self, name: str) -> threading.Thread | None:
+        """A model was just pulled: forget its cached capabilities. Only when it is one of the local role
+        models, preload the roles (once none is missing, a pull of the last missing role model loads both,
+        so role switches don't reload). Any other pull leaves the loaded models alone (R24)."""
         with self._lock:
             for n in (name, _tagged(name), name.removesuffix(":latest")):
                 self._caps.pop(n, None)
-        return self.preload_async()
+            is_role_model = _tagged(name) in self._local_role_models()
+        return self.preload_async() if is_role_model else None
 
     # ---- chat ----
     def new_session(self) -> ChatSession:
@@ -2829,8 +2833,9 @@ def use_model(core: Core, name: str, role_name: str) -> str:
         setattr(s, f"{role_name}_model", name)
         s.roles_set = True
 
-    core.update_settings(edit)
-    core.preload_async()  # load both roles now, so the first role switch doesn't reload
+    old, new = core.update_settings(edit)
+    if role(old, role_name)[:2] != role(new, role_name)[:2]:  # same model again: nothing to reload (R24)
+        core.preload_async()  # load both roles now, so the first role switch doesn't reload
     return f"{role_name.capitalize()} now uses {name}."
 
 

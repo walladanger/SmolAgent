@@ -123,6 +123,14 @@ def test_load_settings_survives_keyring_errors(tmp_home, monkeypatch):
     ("it stalls at idle, what's the fuel pressure", "auto", "thorough"),
     ("vibration at 60, what's the tyre pressure", "auto", "thorough"),
     ("decoder location", "auto", "quick"),
+    # R23: inflected symptom words still count (stems keep only a left boundary)
+    ("stalling, what is the idle speed spec", "auto", "thorough"),
+    ("leaking coolant, what is the coolant capacity", "auto", "thorough"),
+    ("faulty sensor location", "auto", "thorough"),
+    ("intermittently cuts out, fuel pressure?", "auto", "thorough"),
+    ("noisy wheel bearing torque", "auto", "thorough"),
+    ("noise from the wheel bearing, torque?", "auto", "thorough"),
+    ("noises when braking, pad gap", "auto", "thorough"),
 ])
 def test_route(q, mode, expected):
     assert route(q, mode) == expected

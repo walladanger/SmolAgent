@@ -945,3 +945,41 @@ def test_cloud_401_without_litellm_type_is_explained_and_other_errors_unchanged(
     core = _cloud_core(sample_home, monkeypatch, ConnectionError("refused"))
     text = list(core.ask("why?", core.new_session()))[-1].text
     assert text.startswith("Couldn't get an answer from the model:") and "refused" in text
+
+
+# ---- follow-up (R24): preload only when the role models actually changed ----
+def _record_preloads(core, monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "preload_async", lambda: calls.append(1))
+    return calls
+
+
+def test_pull_of_non_role_model_clears_caps_but_does_not_preload(tmp_home, fake_ollama_url, monkeypatch):
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1", "b:1")
+    calls = _record_preloads(core, monkeypatch)
+    core._caps["other:1"] = ["completion"]
+    core.model_pulled("other:1")
+    assert calls == [] and "other:1" not in core._caps
+
+
+@pytest.mark.parametrize("pulled", ["a:1", "qwen3", "qwen3:latest"])
+def test_pull_of_role_model_preloads(tmp_home, fake_ollama_url, monkeypatch, pulled):
+    core = Core()
+    _ext(core, fake_ollama_url, "a:1" if pulled == "a:1" else "qwen3:latest", "b:1")
+    calls = _record_preloads(core, monkeypatch)
+    core._caps[pulled] = ["completion"]
+    core.model_pulled(pulled)
+    assert calls == [1] and pulled not in core._caps
+
+
+def test_use_for_same_model_does_not_preload_but_a_different_one_does(tmp_home, fake_ollama_url, monkeypatch):
+    core = Core()
+    s = _ext(core, fake_ollama_url, "a:1", "a:1")
+    s.thorough_provider = s.quick_provider = "local"
+    core.set_settings(s)
+    calls = _record_preloads(core, monkeypatch)
+    assert app.use_model(core, "a:1", "quick") == "Quick now uses a:1."
+    assert calls == []
+    assert app.use_model(core, "b:1", "quick") == "Quick now uses b:1."
+    assert calls == [1]
