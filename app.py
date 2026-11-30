@@ -1751,6 +1751,11 @@ def _version_key(v: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", v))
 
 
+def _tagged(name: str) -> str:
+    """Ollama always reports tagged names: a bare role model "qwen3" is "qwen3:latest" on the wire."""
+    return name if ":" in name else f"{name}:latest"
+
+
 def _one_line(e: BaseException) -> str:
     msg = " ".join(str(e).split())
     return (msg or type(e).__name__)[:300]
@@ -1783,7 +1788,9 @@ class Core:
         self._role_models: dict[str, tuple[tuple, Model]] = {}  # role -> (cache key, model)
         self._caps: dict[str, list[str]] = {}  # model name -> /api/show capabilities (successes only)
         self.load_times: dict[str, float] = {}  # role -> seconds its last load took
-        self.both_fit = True
+        self.both_fit: bool | None = None  # None = unknown (before a preload, or after settings changed)
+        self._gen = 0  # bumped when a setting that affects model residency changes
+        self._slots_lock = threading.RLock()  # serialises preload and the ask-time ensure/load
         self.loading_text: str | None = None  # banner text while a preload or swap runs
         self._lock = threading.RLock()
         self._job_lock = threading.Lock()
@@ -1802,11 +1809,20 @@ class Core:
             self.settings = s
             self.engine.settings = s
             self._role_models.clear()
+            if self._residency_changed(old, s):
+                self._gen += 1
+                self.both_fit = None
             keys = ("engine_port", "engine_models_dir", "gpus", "cpu_only", "kv_cache")
             if any(getattr(s, k) != getattr(old, k) for k in keys) and self.engine.running():
                 self.engine.gpu_visible = resolve_gpus(s, self._gpus).visible  # cached detection
                 self.engine.stop()
                 self.engine.start()
+
+    @staticmethod
+    def _residency_changed(old: Settings, new: Settings) -> bool:
+        keys = ("provider", "ollama_url", "num_ctx", "swapping", "gpus", "cpu_only", "kv_cache")
+        roles = tuple(f"{r}_{f}" for r in ROLES for f in ("provider", "model", "think"))
+        return any(getattr(old, k) != getattr(new, k) for k in keys + roles)
 
     # ---- engine lifecycle ----
     @contextlib.contextmanager
@@ -1894,6 +1910,9 @@ class Core:
                 s.thorough_model, s.quick_model = default_roles(gb)
                 s.roles_set = True
             if s != self.settings:
+                if self._residency_changed(self.settings, s):
+                    self._gen += 1
+                    self.both_fit = None
                 save_settings(s)
                 self.settings = s
                 self.engine.settings = s
@@ -1918,7 +1937,7 @@ class Core:
         self.library.close()
 
     def _unload_roles(self, base: str) -> None:
-        wanted = set(self._local_role_models())
+        wanted = set(self._local_role_models())  # tagged names, as /api/ps reports them
         try:
             r = requests.get(base + "/api/ps", timeout=2)
             r.raise_for_status()
@@ -1952,8 +1971,8 @@ class Core:
         out: list[str] = []
         for r in ROLES:
             provider, model, _ = role(self.settings, r)
-            if provider not in CLOUD_IDS and model and model not in out:
-                out.append(model)
+            if provider not in CLOUD_IDS and model and _tagged(model) not in out:
+                out.append(_tagged(model))
         return out
 
     def _installed_names(self, base: str, timeout: float = STATUS_TIMEOUT) -> set[str] | None:
@@ -1967,7 +1986,7 @@ class Core:
 
     @staticmethod
     def _is_installed(model: str, names: set[str]) -> bool:
-        return bool({model, f"{model}:latest"} & names)
+        return _tagged(model) in names or model in names
 
     def _capabilities(self, base: str, model: str, timeout: float = STATUS_TIMEOUT) -> list[str] | None:
         """/api/show capabilities, cached per model name; None when unknown (not cached)."""
@@ -2065,24 +2084,30 @@ class Core:
         backend can't be reached; failures become a notice, never an exception."""
         s = self.settings
         base = self._base_url()
-        thorough, quick = (role(s, r)[1] if role(s, r)[0] not in CLOUD_IDS else None for r in ROLES)
+        thorough, quick = (_tagged(role(s, r)[1]) if role(s, r)[0] not in CLOUD_IDS else None for r in ROLES)
         if base is None or (thorough is None and quick is None):
+            self.both_fit = None
             return None
         first = ROLES[0] if thorough is not None else ROLES[1]
-        self.loading_text = f"Loading {first.capitalize()} ({thorough or quick})…"
-        try:
-            report = self._slots(base).preload(thorough, quick, s.swapping)
-        except requests.ConnectionError:
-            return None  # backend not reachable (yet): status() says so
-        except (ModelError, requests.RequestException) as e:
-            self.notices.append(f"Couldn't load the role models: {_one_line(e)}")
-            return None
-        finally:
-            self.loading_text = None
-        self.load_times = {r: report.load_s[m] for r, m in zip(ROLES, (thorough, quick)) if m in report.load_s}
-        self.both_fit = report.both_fit
-        self.notices.extend(report.notices)
-        return report
+        with self._slots_lock:  # ask() waits for us instead of racing our loads
+            gen = self._gen
+            self.loading_text = f"Loading {first.capitalize()} ({thorough or quick})…"
+            try:
+                report = self._slots(base).preload(thorough, quick, s.swapping)
+            except requests.ConnectionError:
+                self.both_fit = None
+                return None  # backend not reachable (yet): status() says so
+            except (ModelError, requests.RequestException) as e:
+                self.both_fit = None
+                self.notices.append(f"Couldn't load the role models: {_one_line(e)}")
+                return None
+            finally:
+                self.loading_text = None
+            self.load_times = {r: report.load_s[m] for r, m in zip(ROLES, (thorough, quick))
+                               if m in report.load_s}
+            self.both_fit = report.both_fit if gen == self._gen else None  # settings changed meanwhile
+            self.notices.extend(report.notices)
+            return report
 
     # ---- chat ----
     def new_session(self) -> ChatSession:
@@ -2139,19 +2164,22 @@ class Core:
         can_think = caps is not None and "thinking" in caps
         other = ROLES[1] if role_name == ROLES[0] else ROLES[0]
         o_provider, o_model, _ = role(s, other)
-        o_local = o_model if o_provider not in CLOUD_IDS and not self._injected.get(other) else None
-        self.loading_text = f"Loading {role_name.capitalize()} ({model})…"
-        try:
-            ens = self._slots(base).ensure(model, o_local, s.swapping, self.both_fit)
-        finally:
-            self.loading_text = None
+        o_local = _tagged(o_model) if o_provider not in CLOUD_IDS and not self._injected.get(other) else None
+        want = _tagged(model)
+        with self._slots_lock:  # waits for an in-flight preload; its loads are then simply present
+            self.loading_text = f"Loading {role_name.capitalize()} ({want})…"
+            try:
+                ens = self._slots(base).ensure(want, o_local, s.swapping, bool(self.both_fit))
+            finally:
+                self.loading_text = None
         if ens.load_s is not None:
-            self.load_times[role_name] = ens.load_s
-            if s.swapping and ens.load_s > SLOW_LOAD_S:
-                note = (f"Loading took {ens.load_s:.0f} s. If your models are on a slow "
-                        "drive, turn Model swapping off in Settings.")
-                if note not in self.notices:
-                    self.notices.append(note)
+            with self._slots_lock:
+                self.load_times[role_name] = ens.load_s
+                if s.swapping and ens.load_s > SLOW_LOAD_S:
+                    note = (f"Loading took {ens.load_s:.0f} s. If your models are on a slow "
+                            "drive, turn Model swapping off in Settings.")
+                    if note not in self.notices:
+                        self.notices.append(note)
         if ens.fallback:
             used = other
             used_caps = self._capabilities(base, ens.model, 10)

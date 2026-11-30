@@ -578,3 +578,85 @@ def test_core_starts_from_v1_config(tmp_home):
         {"provider": "cloud", "cloud_model": "anthropic/claude-x", "theme": "Ocean"}))
     core = Core(home=tmp_home)
     assert core.status().text and app.role(core.get_settings(), "thorough")[0] == "anthropic"
+
+
+# ---- Task 5 fix round 1: :latest canonicalisation, preload/ask serialisation, both_fit reset ----
+def test_bare_role_name_matches_latest_through_preload_and_shutdown(tmp_home, fake_ollama_url):
+    _cfg(fake_ollama_url, {"models": {"qwen3:latest": {}, "b:1": {}}})
+    core = Core()
+    _ext(core, fake_ollama_url, "qwen3", "b:1")
+    assert core.missing_role_models() == []
+    rep = core.preload_roles()
+    assert rep is not None and rep.both_fit is True and core.both_fit is True
+    assert core.load_times.keys() == {"thorough", "quick"}
+    gens = _fake_get(fake_ollama_url, "/_generates")["generates"]
+    assert gens == [["qwen3:latest", -1], ["b:1", -1]]  # loaded once each, no unload/swap
+    core.shutdown()
+    gens = _fake_get(fake_ollama_url, "/_generates")["generates"]
+    assert ["qwen3:latest", 0] in gens and ["b:1", 0] in gens
+
+
+def test_ask_waits_for_inflight_preload_and_keeps_loading_text(sample_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}}})
+    core = _role_core(sample_home, fake_ollama_url, "a:1", "b:1")
+    monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
+    order, started, gate, ensured = [], threading.Event(), threading.Event(), threading.Event()
+    real_preload = app.RoleSlots.preload
+
+    def slow_preload(self, *a, **k):
+        started.set()
+        assert gate.wait(10)
+        order.append("preload-end")
+        return real_preload(self, *a, **k)
+
+    def spy_ensure(self, want, other, swapping, both_fit):
+        order.append("ensure")
+        ensured.set()
+        return app.Ensure(want, None, False)
+    monkeypatch.setattr(app.RoleSlots, "preload", slow_preload)
+    monkeypatch.setattr(app.RoleSlots, "ensure", spy_ensure)
+    t1 = threading.Thread(target=core.preload_roles)
+    t1.start()
+    assert started.wait(10)
+    events = []
+    t2 = threading.Thread(target=lambda: events.extend(core.ask("x", core.new_session())))
+    t2.start()
+    assert not ensured.wait(0.5)  # ask is blocked behind the preload
+    assert core.loading_text == "Loading Thorough (a:1)…"  # and did not clear the preload's text
+    gate.set()
+    t1.join(10)
+    t2.join(10)
+    assert order == ["preload-end", "ensure"] and events[-1].kind == "answer"
+    assert core.loading_text is None and core.both_fit is True
+
+
+def test_both_fit_reset_by_settings_and_next_ask_swaps(sample_home, fake_ollama_url, monkeypatch):
+    _cfg(fake_ollama_url, {"models": {"a:1": {}, "b:1": {}, "c:1": {}}})
+    core = _role_core(sample_home, fake_ollama_url, "a:1", "b:1")
+    monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
+    assert core.both_fit is None
+    core.preload_roles()
+    assert core.both_fit is True
+    s = core.get_settings()
+    s.theme = "Dark"
+    core.set_settings(s)
+    assert core.both_fit is True  # unrelated setting: kept
+    s.quick_model = "c:1"
+    core.set_settings(s)
+    assert core.both_fit is None
+    before = len(_fake_get(fake_ollama_url, "/_generates")["generates"])
+    ev = list(core.ask("x", core.new_session(), mode="quick"))[-1]
+    assert ev.kind == "answer"
+    gens = _fake_get(fake_ollama_url, "/_generates")["generates"][before:]
+    assert gens == [["a:1", 0], ["c:1", -1]]  # evicts the other resident model first (swapping on)
+
+
+def test_both_fit_none_when_preload_skipped_or_fails(tmp_home, fake_ollama_url):
+    core = Core()
+    _ext(core, "http://127.0.0.1:9", "a:1", "b:1")
+    core.both_fit = True
+    assert core.preload_roles() is None and core.both_fit is None
+    _ext(core, fake_ollama_url, "nope:1", "nope:1")
+    core.both_fit = True
+    core.preload_roles()
+    assert core.both_fit is None
