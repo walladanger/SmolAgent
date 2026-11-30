@@ -936,3 +936,16 @@ def test_build_ui_hides_thinking_for_cloud_roles(tmp_home):
     demo = build_ui(core)
     think = {b.label: b for b in demo.blocks.values() if isinstance(b, gr.Checkbox)}
     assert think["Thorough thinking"].visible is False and think["Quick thinking"].visible is True
+
+
+def test_provider_listener_is_user_input_only_so_presets_and_use_for_keep_their_model(core_with_sample):
+    demo = build_ui(core_with_sample)
+    provs = {b._id for b in demo.blocks.values() if getattr(b, "label", None) in ("Thorough provider", "Quick provider")}
+    events = [t for f in demo.fns.values() if f.fn.__name__ == "provider_changed" for t in f.targets]
+    assert {i for i, _ in events} == provs and {e for _, e in events} == {"input"}
+
+
+def test_use_for_reports_success_from_settings_not_message_text(tmp_home):
+    core = app.Core(home=tmp_home)
+    msg = use_model(core, "x:1", "quick")
+    assert app.role(core.get_settings(), "quick")[:2] == ("local", "x:1") and msg

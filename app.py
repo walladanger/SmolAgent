@@ -2982,7 +2982,8 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
             return gr.Dropdown(choices=choices, value=choices[0] if choices else None), gr.Checkbox(visible=provider == "local")
 
         for r in ROLES:
-            role_ui[r]["provider"].change(provider_changed, inputs=[role_ui[r]["provider"]],
+            role_ui[r]["provider"].input(provider_changed,  # user edits only: presets/Use-for set it programmatically
+                                          inputs=[role_ui[r]["provider"]],
                                           outputs=[role_ui[r]["model"], role_ui[r]["think"]])
 
         def preset_handler(name):
@@ -3045,7 +3046,7 @@ def build_ui(core: Core, index_job: IndexJob | None = None) -> gr.Blocks:
         def use_for(role_name):
             def run(n):
                 msg = use_model(core, n, role_name)
-                if not msg.endswith(f"now uses {_plain_model_name(n)}."):
+                if role(core.get_settings(), role_name)[:2] != ("local", _plain_model_name(n)):
                     return msg, gr.skip(), gr.skip(), gr.skip()
                 return msg, "local", _plain_model_name(n), gr.Checkbox(visible=True)
             return run
