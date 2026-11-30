@@ -1175,3 +1175,12 @@ def test_selftest_fails_when_a_cloud_path_cannot_import(tmp_home, monkeypatch, e
     assert main(["--selftest"]) == 1
     log = (tmp_home / "logs" / "selftest.log").read_text()
     assert "selftest FAILED" in log and "cloud-imports" in log and "No module named" in log
+
+
+# ---- final fix wave (v0.2): I5 ----
+def test_help_engine_update_says_it_installs_the_newest_release():
+    short, hover, full = app.HELP["engine_actions"]
+    assert "tested version" not in hover and "the version SmolAgent was tested with." not in full
+    assert "newest Ollama release" in hover and app.ENGINE_PINNED in hover
+    assert "newest Ollama release" in full and app.ENGINE_PINNED in full
+    assert len(short) <= 90 and len(hover) <= 300

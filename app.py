@@ -3300,13 +3300,16 @@ HELP: dict[str, tuple[str, str, str]] = {
         "cannot search your manuals."),
     "engine_actions": _help(
         "Install, start or update the built-in engine.",
-        "Install downloads the built-in Ollama engine (about 1.5 GB). Start launches it. Update fetches the "
-        "tested version. Each runs in the background; progress shows underneath.",
-        "**Install engine** downloads the built-in Ollama (about 1.5 GB). **Start engine** launches it. "
-        "**Update engine** replaces it with the version SmolAgent was tested with.",
-        "Install on first run. Start if status says the engine is stopped. Update when SmolAgent asks for it "
-        "or a model will not load.",
-        "Install and update need internet and some minutes."),
+        "Install downloads the built-in Ollama engine (about 1.5 GB). Start launches it. Update installs the "
+        f"newest Ollama release (newer than the tested {ENGINE_PINNED}). Each runs in the background; progress "
+        "shows underneath.",
+        f"**Install engine** downloads the built-in Ollama (about 1.5 GB), the version SmolAgent was tested with "
+        f"({ENGINE_PINNED}). **Start engine** launches it. **Update engine** replaces it with the newest Ollama "
+        f"release, which is newer than the tested {ENGINE_PINNED}.",
+        "Install on first run. Start if status says the engine is stopped. Update when a new model needs a "
+        "newer Ollama, or a model will not load.",
+        "Install and update need internet and some minutes. An update brings Ollama's latest fixes and model "
+        "support, but that release has not been tested with SmolAgent."),
 }
 
 
