@@ -420,8 +420,8 @@ how long import jobs keep the previous source readable while re-importing.
 
 ## 10. Owner rulings
 
-- 2026-12-01 **Approved**, with the order: v0.4 Stage 0 (logs) → Stage 1 (bench baseline on v0.3) → **P1 and
-  P2** → v0.4 Stage 2 onward, with Stage 5–6 tools built on the database; P3 and P4 after Stage 6.
+- 2026-12-01 **Approved**, with the order: v0.4 Stage 0 (stress test, baseline on v0.3) → Stage 1 (logs) →
+  **P1 and P2** → v0.4 Stage 2 onward, with Stage 5–6 tools built on the database; P3 and P4 after Stage 6.
 - 2026-12-01 Clips must start at the exact point needed (section 6.4, "Exact clip start"), with a 3 s lead-in
   (1 s is too short).
 - 2026-12-01 The diagnostic pack is a live link to the decode repo, not a re-download per install (section 6.4).
