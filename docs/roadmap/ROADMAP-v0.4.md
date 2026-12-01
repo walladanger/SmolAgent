@@ -11,9 +11,9 @@
 - [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports
 - [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop
-- [ ] Stage 4: Free chat and follow-ups; step cards on demand
+- [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand
 - [ ] Stage 5: Vision: models see manual pages, figures and photos
-- [ ] Stage 6: More tools: web, calculator, vehicle notes, better manual tools
+- [ ] Stage 6: More tools: web research, engineering maths, data analysis, vehicle notes
 - [ ] Stage 7: Knowledge store v1: a database behind the tools (video-ready)
 - [ ] Stage 8: Model profiles and the unlocked specialist prompt
 - [ ] Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs
@@ -35,6 +35,13 @@ of the function doesn't work … enable true LLM inference and let the models ac
 capabilities." "I really want to expand on the consensus idea." "It's imperative I'm able to operate two
 local and two cloud." "I want to be able to keep adding a new model if I have extra GPUs."
 
+What the council is for (owner, 2026-12-01): the manuals are the truth ("the torque specs and data
+contained within is the 'truth'"); what matters is the questions they don't answer, "like upgrading the
+turbo with an aftermarket one. Agents have to search the web if not provided the information from the
+user. This is when the consensus agents really work, they have to use math, science, physics, mechanical
+engineering, web search and data analysis to figure out the answer to the question when the answer isn't
+in the manual."
+
 ## Hard requirements
 
 - **R1 Two local + two cloud at the same time.** On the owner's PC (2 × RTX 3090; RTX 4070 not used by
@@ -45,12 +52,24 @@ local and two cloud." "I want to be able to keep adding a new model if I have ex
   models running at once** (local + cloud), tested with simulated GPU inventories of 1, 2, 4 and 6 cards.
   When a model can't start right now, the UI says why (queued behind another model, needs a swap, won't fit).
 - **R3 The GUI stays.** It works well and is not redesigned. It only gains what the owner asked for: logs
-  panel, live answer/thinking/Stop, model panels, council progress.
-- **R4 The rules live in the app**, not in any harness: citations must be pages the model opened; values
-  and corrections need word-for-word quotes; web only when switched on; step-card schema.
+  panel, live answer/thinking/Stop, model panels, council progress, diagrams in answers and a job-sheet
+  export.
+- **R4 The rules live in the app**, not in any harness: a citation counts only if the model opened that
+  source (manual page or fetched web page); every value needs a word-for-word quote or a calculation the
+  app re-ran; assumptions are labelled as assumptions; manual data is the truth and outranks every other
+  source, so an answer that departs from it says so and why; web only when switched on; step-card schema.
 - **R5 Local-first.** VRAM is freed on close by choice; reloading models on a new session is accepted
   ("if I'm done with my session, I'm done"), so reload time on a new session is not a defect.
-- **Scope:** car-repair specialist, unlocked. Not a general assistant, not an MCP host.
+- **R6 Off-manual questions are first-class** (owner, 2026-12-01). When the manuals don't answer
+  (aftermarket parts, upgrades, modifications, failure analysis), the models work it out with web research,
+  maths, physics, mechanical engineering and data analysis. Sources in this order: what the owner
+  supplied, the manuals (stock specs anchor every calculation), the web, then calculation; assumptions
+  last and labelled. This is the council's main job (Stage 11). The app still **guides the owner through
+  the job** (owner, 2026-12-01: "it should still be able to guide you through the process, creating a step
+  by step diagram and other help"): step cards, diagrams, parts and tools lists, a torque table, and
+  checks before and after, with every step naming its source.
+- **Scope:** car-repair specialist, unlocked, including modifications and upgrades the manuals don't
+  cover (R6). Not a general assistant, not an MCP host.
 
 ## What the audit found (build/v0.3 at c0fb08e)
 
@@ -133,7 +152,9 @@ Recommended, waiting for the owner (recommended choice first):
 
 - **D2 Answer format:** streamed Markdown with citations; procedures/diagnoses turned into step cards by a
   second structured-output call (Ollama `format`, provider JSON schema), with a two-pass "answer, then
-  format" fallback for models that break schemas. *Alt:* a `show_steps` tool.
+  format" fallback for models that break schemas. Off-manual jobs get step cards too: each step names its
+  source and tier (D8), e.g. stock-part removal from the manual page, new-part fitting from the vendor's
+  instructions; a step with no source is marked "general practice". *Alt:* a `show_steps` tool.
 - **D3 Tool budget (owner asked for a slider, 2026-12-01):** the loop runs until the model stops calling
   tools or the answer passes its completion check, inside limits the owner sets **per model panel**:
   - **Max tool calls per answer** slider: 1–100 plus Unlimited. Suggested defaults 25 for local models and
@@ -146,11 +167,32 @@ Recommended, waiting for the owner (recommended choice first):
   - The same sliders set each council member's per-round budget (C3).
 - **D4 Thinking:** streamed into a collapsible Thinking panel; kept in the chat file and Models log; never
   sent back to the model on later turns.
-- **D5 Web:** `web_search`/`fetch_page` offered only while a Web switch is on; web facts labelled as web.
+- **D5 Web:** a Web switch, **on by default** (R6: agents search the web when neither the owner nor the
+  manuals give the answer); off keeps everything local and the model says when it would need the web. Web
+  facts carry source, date and a source tier (D8). *Alt:* off by default, with a one-click "search the
+  web" offered when the manuals don't answer.
 - **D6 Log exports:** Markdown, PDF (PyMuPDF), Word (`python-docx`), Excel (`openpyxl`), CSV, HTML, text,
   JSON Lines.
+- **D7 Calculation and data tools:** `calculate` (unit-aware arithmetic), `engineering` (documented
+  formulas with units and validity ranges) and `analyze` (Python for the owner's data in a Windows
+  AppContainer with no network capability and access only to a scratch folder, Job Object CPU/RAM/time
+  limits, import allow-list as a second layer). Every call is logged with its inputs so Core can re-run it.
+  *Alt:* `calculate` and `engineering` only, no free-form code.
+- **D8 Source tiers** for evidence, highest first: manual (truth) · owner's own data (datalogs,
+  measurements, photos) · a calculation the app re-ran with sourced inputs · manufacturer or vendor
+  datasheet · technical reference (standards, textbooks, engineering articles) · forum post or anecdote ·
+  labelled assumption (no weight).
+- **D9 Diagrams in answers:** the model fills a diagram spec by structured output (nodes, connections,
+  labels, step numbers; schema-checked in Core like step cards); Core turns it into Mermaid text and the
+  UI draws it with a vendored `mermaid.min.js` (MIT, a few MB, no build step). Kinds: the job as a
+  step-by-step flow (step numbers link to the step cards), layout and plumbing (parts and their
+  connections: oil feed and return, coolant, charge piping, vacuum), and wiring. Plus annotated images:
+  rings and labels on manual figures and on fetched vendor photos. An invalid spec falls back to a
+  numbered list. *Alt:* the model writes Mermaid directly (fluent for cloud models, more syntax errors
+  from small local ones).
 - **C1 Council tally:** done by code, never by a model. A claim is settled by evidence, not headcount;
-  weight = verified evidence × the model's measured reliability from the check set. *Alt:* unanimous.
+  weight = verified evidence × its source tier (D8) × the model's measured reliability from the check
+  set. *Alt:* unanimous.
 - **C2 Council final answer:** settled claims assembled by the member with the most verified claims; no
   "chair" model synthesises over unresolved evidence.
 - **C3 Council budgets:** per round and per member (time, tool calls, tokens, cloud cost) with an exceed
@@ -162,12 +204,27 @@ Recommended, waiting for the owner (recommended choice first):
   "most-evidenced" pick.
 - **C7 Default council size:** whatever panels the owner has set up (no cap); the UI shows an estimated
   time and cloud cost before starting.
+- **C8 When the council runs:** the Consensus switch has three positions: Off · **Auto** (the first model
+  answers; the council joins only when Core finds key claims with no manual evidence) · Always. Manual
+  look-ups stay one model plus a page check (owner: "they just have to look at the page").
 - **K1 Knowledge store timing:** v0.4 Stage 7 (recommended) or v0.5 with video.
 - **K2 Data types** for the knowledge store: the owner lists the kinds of data he has (manuals, tables,
   photos, notes, parts lists, wiring diagrams, video, …) at the start of Stage 7.
-- **B1 Check set:** about 40 VW CC questions with known pages, drafted by Claude from the owner's
-  manuals, answer keys confirmed by the owner; starts in Stage 2 and grows as each stage adds its cases.
-  It measures answer quality; speed and load are the stress test's job (Stage 0).
+- **B1 Check set** (answer quality; speed and load are the stress test's job, Stage 0). Two parts:
+  - **Manual set:** about 40 VW CC questions answered in the manuals (values, how-tos, where-is,
+    follow-up chains, figure-only values), drafted by Claude from the owner's manuals with the page and the
+    exact sentence; the owner confirms each key by looking at the page. Marked by code: value and unit,
+    page cited and opened, quote matches. A question the manuals don't cover passes only if the answer says
+    so and labels everything else as web, calculation or assumption.
+  - **Off-manual set** (owner's examples, e.g. an aftermarket turbo): marked four ways: calculation keys
+    (given the stated inputs, the number matches within a tolerance); checklists of what the answer must
+    cover, including the guidance (step cards with a source on every step, a valid diagram, parts, tools
+    and torque table); source checks (every quote is on a page the model fetched, every computed number
+    re-runs); and the owner's **blind side-by-side** of single model, majority vote and council (names
+    hidden), the main measure of whether the council earns its time.
+  - Half of each set is held back and never used while tuning prompts. The manual set starts in Stage 2,
+    the off-manual set in Stage 6; together they grow to about 100–120 questions before the Stage 11
+    decision.
 - **B2 Installer budget:** e.g. at most +40 MB and +0.5 s import for any new dependency.
 - **B3 ProofAgent red-team runs** against SmolAgent alongside the check set (dev only, never shipped).
 
@@ -339,8 +396,9 @@ parallel tools, budgets, cancel. Pick the default adapter by measurement.
    - **Every model request reconstructable from the log** (DeepSeek "model-visible means logged").
    - **Sub-agents with their own context** for long reads (e.g. "read this 40-page section and report the
      torque table"), returning a short report; the same mechanism runs council members.
-10. **Check set v1 (B1).** Cases with known answers that test function, not speed: a look-up, a how-to,
-    a follow-up chain, a structured answer, a figure-only value, a question the manuals don't cover.
+10. **Check set v1 (B1, manual set).** Cases with known answers that test function, not speed: a look-up,
+    a how-to, a follow-up chain, a structured answer, a figure-only value, a question the manuals don't
+    cover.
     Drafted by Claude from the owner's manuals; the owner confirms the answer keys. Later stages add theirs.
 
 **Done when.** All answers go through the AgentLoop; the default adapter is chosen by the scorecard;
@@ -359,34 +417,72 @@ smolagents and LiteLLM are gone; no check-set case and no stress-test number wor
 
 **Done when.** First words appear while the model is still writing; Stop works within 1 s.
 
-## Stage 4: Free chat and follow-ups; step cards on demand  [ ]
+## Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand  [ ]
 
 1. Default answer = streamed Markdown with citations; the model may explain, ask back or disagree.
-2. Step cards via structured output (D2); `parse_answer`'s page checks still apply; "Show as text" toggle.
-3. Follow-ups use the real message history; summarise oldest turns in the background past 70 % of context.
-4. The regex router goes; which model answers is set by the model panels (Stage 10).
+2. Step cards via structured output (D2); `parse_answer`'s page checks still apply to manual sources;
+   every step shows its source and tier (D8); "Show as text" toggle.
+3. **Diagrams** (D9) drawn in the answer: the job as a step-by-step flow linked to the step cards; layout
+   and plumbing; wiring. Invalid spec → numbered list.
+4. **Job help** around the cards, each item with its source: parts list (stock parts from the manuals,
+   new parts from the vendor), tools list, torque table (manual values for stock fasteners, vendor values
+   for new parts), time and difficulty (labelled as estimates), before-you-start checks, after-the-job
+   checks (leaks, first start, what to datalog).
+5. **Job sheet export**: step cards, diagrams and tables to PDF, Markdown or Word for use in the garage
+   (D6 formats).
+6. Follow-ups use the real message history; summarise oldest turns in the background past 70 % of context.
+7. The regex router goes; which model answers is set by the model panels (Stage 10).
 
-**Done when.** Check set: follow-up chains pass; ≥ 95 % schema-valid step cards; how-tos still get cards.
+**Done when.** Check set: follow-up chains pass; ≥ 95 % schema-valid step cards and diagram specs; how-tos
+still get cards; a manual job comes with a flow diagram, parts and tools lists and a torque table, and
+exports as a job sheet.
 
 ## Stage 5: Vision: models see manual pages, figures and photos  [ ]
 
 1. `view_page`, `view_figure` (crop + legend), `zoom` return images to vision-capable models only.
-2. `mark_part` lets the model place the orange ring itself; the locator stays for text-only models.
+2. `mark_part` lets the model place the orange ring and a label itself, on manual figures and on fetched
+   images (vendor install photos); the locator stays for text-only models.
 3. Image budget per turn (default 4); older images replaced by a placeholder line.
 4. Photo attachments compared against manual figures.
 
 **Done when.** Check set: a torque value shown only in a figure is read correctly; the photo case passes.
 
-## Stage 6: More tools  [ ]
+## Stage 6: More tools: web research, engineering maths, data analysis  [ ]
 
-1. Web (D5): `web_search`, `fetch_page` (robots check, private-address guard on every redirect).
-2. `calculate`: safe arithmetic and unit conversion (Nm/lb-ft, bar/psi, °C/°F, mm/in, L/qt).
-3. Vehicle notes: `remember`/`recall`, per car, confirmed by the owner, editable in Settings.
-4. Manual tools: manual filter on search, `read_pages`, exact-phrase `find_in_manual`, `table` extraction.
-5. Settings → Tools: on/off per tool.
+**Goal.** Give the models what off-manual questions need (R6): the web, real calculation and the owner's
+own data, with every result traceable.
 
-**Done when.** Check-set cases for web tips, unit conversion and remembered engine code pass; web tools are
-absent from the schema while Web is off.
+1. **Web** (D5): `web_search`; `fetch_page` and `fetch_pdf` (vendor datasheets) keep the fetched text so
+   Core can check quotes against it, and record URL, date and source tier (D8). Images on fetched pages
+   (compressor maps, dyno charts, diagrams) go to vision models through the same path as manual figures.
+   Robots check, private-address guard on every redirect, size and time limits.
+2. **`calculate`**: unit-aware arithmetic (Nm/lb-ft, bar/psi, °C/°F, mm/in, L/qt, g/s, lb/min, kg/h,
+   cc/min).
+3. **`engineering`** (D7): documented formulas with units and validity ranges, e.g. pressure ratio at
+   altitude; engine airflow from displacement, rpm, volumetric efficiency and boost; power from airflow and
+   air-fuel ratio; fuel flow and injector duty cycle; intercooler outlet temperature from efficiency;
+   torque and power; gearing and road speed; compression ratio. Each result returns the formula, the inputs
+   with units, and a warning when an input is outside the formula's valid range.
+4. **`analyze`** (D7): Python in the sandbox for the owner's data (datalogs as CSV, dyno files,
+   measurements). Returns text, tables and data series the UI draws as a chart in the answer. Sandbox
+   verified on the owner's PC.
+5. Every calculation and analysis call is logged with inputs and output so Core can re-run it (Stage 11).
+6. Owner data in: attach CSV logs alongside the existing photo attachments.
+7. Vehicle notes: `remember`/`recall`, per car, confirmed by the owner, editable in Settings (engine code,
+   stock or modified parts, tune, measurements).
+8. Manual tools: manual filter on search, `read_pages`, exact-phrase `find_in_manual`, `table` extraction.
+9. Settings → Tools: on/off per tool.
+10. **Check set: off-manual set v1 (B1)** starts here, from the owner's examples.
+
+**Tests.** Unit conversions; each formula against worked examples; out-of-range warnings; the sandbox
+blocks network, files outside scratch, disallowed imports and runaway CPU/RAM/time; a logged call re-runs
+to the same result; quote checks against fetched text.
+
+**Done when.** Check-set cases for web tips, unit conversion and remembered engine code pass; an
+off-manual case (e.g. aftermarket turbo sizing) is answered from the manual's stock specs, web sources and
+`engineering`, with every number re-runnable, and it comes with step cards, a diagram and a torque table
+(Stage 4) in which every step and value names its source; web tools are absent from the schema while Web
+is off.
 
 ## Stage 7: Knowledge store v1: a database behind the tools (video-ready)  [ ]
 
@@ -418,6 +514,11 @@ ids that render in the GUI.
    default for that model).
 2. System prompt: VW/Audi-literate specialist; manuals/store are the authority and always cited; general
    knowledge and web allowed and labelled; ask when ambiguous; use tools freely. Short and stable.
+   For off-manual questions (R6) an engineering method: state the goal; list knowns with sources (the
+   manual's stock specs first); state assumptions; compute with the tools, units always; sanity-check
+   against stock values and physical limits; give a range and the biggest uncertainty; list the risks
+   (fuelling, clutch, cooling, knock, reliability, emissions and legality) and what to measure on the car
+   to confirm.
 3. Thinking per model and per question (owner toggle + "think harder" for diagnosis).
 
 **Done when.** No model-specific failures in the check set for the owner's installed models.
@@ -472,7 +573,8 @@ llama.cpp and with one model on each engine (R1); a simulated 6-GPU inventory pl
 3. With two or more models, each panel has a **Purpose**: **Researcher** (answers), **Checker** (checks the
    researcher's answer against the cited sources with the same tools; corrections only with a quote), or
    **Council member**. One Researcher unless consensus is on.
-4. **Consensus** switch: every panel becomes a council member (Stage 11); off restores the purposes.
+4. **Consensus** switch, Off · Auto · Always (C8): when the council runs, every panel becomes a council
+   member (Stage 11); otherwise the purposes apply.
 5. Each panel has the **budget sliders** (D3: max tool calls, max time) with the model's recommended value
    marked; panels show profile details (Stage 8); saved panel sets replace presets; v0.3 settings migrate.
 
@@ -483,7 +585,9 @@ llama.cpp and with one model on each engine (R1); a simulated 6-GPU inventory pl
 
 **Goal.** The owner's design: every member researches and answers, every member checks the others'
 sources, they talk only to settle disagreements, at most three rounds, a model yields when the evidence
-says it is wrong, all surviving answers are shown if still split, and the owner watches it happen.
+says it is wrong, all surviving answers are shown if still split, and the owner watches it happen. Its
+main job is the questions the manuals don't answer (R6), where members reason with web sources, maths,
+physics, engineering and data analysis; manual look-ups need only one model and a page check (C8).
 
 **Why it is built this way.** Majority voting over independent answers accounts for most of the gains
 usually credited to multi-agent debate (Choi, Zhu & Li, NeurIPS 2025), and free debate makes models drop
@@ -492,28 +596,43 @@ Gains come from different model families (ReConcile) and from debate grounded in
 fetch themselves (Tool-MAD). The manuals and the knowledge store give this app that evidence. The
 **research jury** structure is ported from ProofAgent's evaluation jury: independent ballots, a blind
 re-vote before any debate, debate only on split items, a tally done by code, ballots that carry quotes.
+Off-manual questions have no page to settle a claim, so evidence widens to fetched web sources, re-run
+calculations and the owner's data, each with a tier (D8). Members disagree most here, so checking each
+other's sources and calculations has the most to catch. It cannot fix errors every member shares (all
+finding the same bad forum post), which is why tiers and re-runs matter and why the blind side-by-side
+(B1) decides whether the council beats a vote.
 
 **Protocol.**
 1. **Independent research.** Every member runs the full agent loop alone, scheduled by the placement
    manager (cloud in parallel; local models in parallel where each has its own card, otherwise queued).
-   Each answer is turned into **claims** (structured output): statement, value + unit, citations with
-   verbatim quotes.
-2. **Verification by Core.** A citation counts only if that member opened the source during its own run
-   and the quote matches the source text. Unverified claims carry no weight.
-3. **Alignment by Core.** Numbers and units normalised in code; a cheap model only matches non-numeric
-   claims. Claims all members agree on are settled at once.
+   Each answer is turned into **claims** (structured output): statement, value + unit (or range), and
+   its evidence: manual or web quotes, owner data, calculation ids, labelled assumptions.
+2. **Verification by Core.** A quote counts only if that member opened or fetched the source during its
+   own run and the quote matches the stored text. A calculation counts only if Core re-runs the logged call
+   and gets the same result, and every input traces to evidence or a labelled assumption. A claim that
+   departs from manual data is flagged and must say why the manual doesn't apply (e.g. an aftermarket
+   part). Unverified claims carry no weight; the rest are weighted by tier (D8).
+3. **Alignment by Core.** Numbers and units normalised in code; ranges compared by overlap; a cheap model
+   only matches non-numeric claims. Claims all members agree on are settled at once.
 4. **Blind re-check (round start).** For each disputed claim, every member sees the opposing **verified
    quotes only** (anonymised, C4), not the others' reasoning, may research again, and re-answers on its own.
 5. **Evidence-only debate (only stage where members talk).** For claims still split, a debate room
    limited to those claims, for members with debate seats (C5). Every message must carry a verified quote
    or new evidence, or a yield. A member may change its answer only by citing a new verified quote; Core
    rejects a change without new evidence (anti-sycophancy) and records every yield ("Answer B withdrew 25
-   Nm: p.41 says 35 Nm"). "No new evidence" ends a member's turn. Budgets per C3.
-6. **Tally by code (C1).** Weighted by verified evidence × measured reliability. Steps 4–6 form one
+   Nm: p.41 says 35 Nm"). "No new evidence" ends a member's turn. On off-manual claims members attack
+   inputs and assumptions: Core re-runs one member's calculation with another member's sourced inputs and
+   shows whether the conclusion still holds (e.g. "holds only if volumetric efficiency ≥ 0.9"). Budgets per
+   C3.
+6. **Tally by code (C1).** Weighted by verified evidence × source tier × measured reliability. Steps 4–6 form one
    round; **at most three rounds**.
 7. **Result.** All settled → one answer (C2) marked "agreed by N of N" with each claim's source and who
    confirmed it, plus the yields. Still split → **all surviving answers side by side** (C6) with their
-   quotes; settled claims above them.
+   quotes; settled claims above them. Off-manual answers come as a recommendation with ranges, the
+   assumptions, the sources by tier, the calculations (re-runnable), the risks and what to verify on the
+   car, plus the guidance (Stage 4): step cards, diagrams, parts, tools and torque table, each step marked
+   with its source and the members that confirmed it; a split shows the exact assumption or source the
+   members disagree on.
 8. **Progress panel.** One row per member (model, engine/GPU or cloud, phase, sources opened, tokens,
    time, cost); round x / 3; settled / disputed counters; budget bars; the live debate room; estimated
    time and cost before start (C7); Stop keeps what is settled.
@@ -524,12 +643,14 @@ re-vote before any debate, debate only on split items, a tally done by code, bal
 **Tests.** Fake backends: claim extraction; a ballot without a source-open tool call doesn't count; a
 fake quote is rejected; blind re-check hides reasoning and names; a flip without new evidence is
 rejected; yields recorded; three-round cap then side-by-side; tally weights; Stop keeps settled claims;
-an 8-member council (6 local on a simulated 6-GPU inventory + 2 cloud) completes with correct scheduling.
+a calculation that doesn't re-run is rejected; an input with no source or assumption label is rejected; a
+claim departing from manual data without a reason is flagged; re-run with swapped inputs; an 8-member
+council (6 local on a simulated 6-GPU inventory + 2 cloud) completes with correct scheduling.
 
-**Done when.** On the owner's PC a 4-member council (2 local + 2 cloud, R1) runs with every phase live;
-the check set compares best single model, majority vote and council on accuracy, and the stress test
-on time; the council is
-offered as a default only where it beats the vote.
+**Done when.** On the owner's PC a 4-member council (2 local + 2 cloud, R1) runs with every phase live,
+including an off-manual question (e.g. an aftermarket turbo); the check set compares best single model,
+majority vote and council (manual set by code; off-manual set by code checks and the owner's blind
+side-by-side) and the stress test compares time; Auto (C8) uses the council only where it beats the vote.
 
 ## Stage 12: Speed pass (measured by the stress test)  [ ]
 
@@ -543,11 +664,12 @@ session is not a target (R5).
 
 ## Stage 13: Acceptance on the owner's PC and v0.4.0 release  [ ]
 
-Owner runs the stress test, the check set and `docs/ACCEPTANCE-v0.4.md` (written in this stage): logs and exports; live
-streaming, Stop, thinking; follow-ups; photo and figure questions; web; unit conversion; vehicle notes;
-knowledge store citations; model panels on both engines; **R1** (2 local + 2 cloud at once) in checker and
-council set-ups; a 4-member council with a disputed claim. Release: owner creates `v0.4.0` in the GitHub
-UI; PR `build/v0.4` → `main` only when he says so.
+Owner runs the stress test, the check set and `docs/ACCEPTANCE-v0.4.md` (written in this stage): logs and
+exports; live streaming, Stop, thinking; follow-ups; photo and figure questions; web; unit conversion;
+engineering calculations and datalog analysis; vehicle notes; knowledge store citations; model panels on
+both engines; **R1** (2 local + 2 cloud at once) in checker and council set-ups; a 4-member council with a
+disputed claim and an off-manual engineering question (R6) that ends in step cards, a diagram and a job
+sheet. Release: owner creates `v0.4.0` in the GitHub UI; PR `build/v0.4` → `main` only when he says so.
 
 ## v0.5: Video in the knowledge store
 
@@ -583,4 +705,5 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | ce904c4 | Loop mechanics from opencode, DeepSeek Harness and ZCode (read in source) added to Stage 2; D3 changed to run-until-done with a completion check and a high hard cap. |
 | 2026-12-01 | plan | a3daecc | D3 becomes per-panel budget sliders (max tool calls 1–100/Unlimited, max time), wrap-up reminders at 50/80 %, Keep going; bench measures each model's recommended budget. |
 | 2026-12-01 | plan | 5400475 | Owner: bench first. Stage 0 is now the real-model bench (measures for itself), Stage 1 the logs panel. |
-| 2026-12-01 | plan | (this commit) | Owner: "benchmark" means stress test / performance meter. Stage 0 rewritten as a live performance meter + stress test (fixed workloads, concurrency ramp, R1 check, soak, safety limits); answer accuracy moves to a separate check set that starts in Stage 2. |
+| 2026-12-01 | plan | ecf9971 | Owner: "benchmark" means stress test / performance meter. Stage 0 rewritten as a live performance meter + stress test (fixed workloads, concurrency ramp, R1 check, soak, safety limits); answer accuracy moves to a separate check set that starts in Stage 2. |
+| 2026-12-01 | plan | (this commit) | Owner: the manuals are the truth; the council's main job is questions they don't answer (e.g. an aftermarket turbo), using web, maths, physics, engineering and data analysis. Added R6; R4 widened (re-run calculations, labelled assumptions, manual outranks all); D5 web on by default; D7 calculation and data tools; D8 source tiers; C8 council Off/Auto/Always; B1 split into manual and off-manual sets (blind side-by-side); Stage 6 adds web research, engineering formulas and sandboxed analysis; Stage 8 engineering method; Stage 11 verifies calculations and web quotes. Owner: it must still guide the job: D9 diagrams (spec → Mermaid), off-manual step cards with a source per step, job help (parts, tools, torque table, checks) and a job-sheet export in Stage 4. |
