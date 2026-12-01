@@ -67,7 +67,10 @@ in the manual."
   last and labelled. This is the council's main job (Stage 11). The app still **guides the owner through
   the job** (owner, 2026-12-01: "it should still be able to guide you through the process, creating a step
   by step diagram and other help"): step cards, diagrams, parts and tools lists, a torque table, and
-  checks before and after, with every step naming its source.
+  checks before and after, with every step naming its source. Method (owner, 2026-12-01): the manual
+  already holds most of what a job it doesn't cover needs ("all the information is in the manual to
+  complete a task that isn't in the manual … after research you'll gain the missing pieces"), so the stock
+  part's procedure, specs and torque values are the skeleton and research supplies the differences (D10).
 - **Scope:** car-repair specialist, unlocked, including modifications and upgrades the manuals don't
   cover (R6). Not a general assistant, not an MCP host.
 
@@ -190,6 +193,25 @@ Recommended, waiting for the owner (recommended choice first):
   rings and labels on manual figures and on fetched vendor photos. An invalid spec falls back to a
   numbered list. *Alt:* the model writes Mermaid directly (fluent for cloud models, more syntax errors
   from small local ones).
+- **D10 Off-manual jobs are built as manual + differences** (owner, 2026-12-01, bigger-turbo example):
+  1. **Skeleton from the manual:** the closest manual procedures (e.g. turbocharger removal and
+     installation, plus everything they refer to: heat shields, downpipe, oil and coolant lines, coolant
+     drain and refill) and the stock specs (part data, torque values, gaskets and one-time parts, fluids).
+  2. **Fitment first:** the new part's fitment list against the car's engine code and model year (vehicle
+     notes, or asked); a mismatch stops the job plan and says why. A retailer's vehicle filter is not
+     proof of fitment; the part maker's own list is.
+  3. **Research the differences:** the maker's install guide and kit contents; what differs from stock
+     (flanges, oil and coolant lines, inlet, outlet, actuator); new torque values; required supporting
+     changes (software tune, fuelling, intake, intercooler, clutch).
+  4. **The job as a diff:** every step tagged **Manual** (unchanged, with page), **Manual, changed** (what
+     changes and the source), **New** (source) or **Dropped** (why it no longer applies). The torque
+     table merges manual values for reused fasteners with the maker's values for new parts and flags any
+     conflict.
+  5. **Engineering check** that the part meets the goal (Stage 6 tools), and a **comparison table** when
+     there are several candidates: fitment, what's included, specs, supporting changes, install
+     differences, price with source and date.
+  A screenshot of a product listing is a valid starting point: a vision model reads the part names and
+  numbers from it and the research starts there.
 - **C1 Council tally:** done by code, never by a model. A claim is settled by evidence, not headcount;
   weight = verified evidence × its source tier (D8) × the model's measured reliability from the check
   set. *Alt:* unanimous.
@@ -216,7 +238,8 @@ Recommended, waiting for the owner (recommended choice first):
     exact sentence; the owner confirms each key by looking at the page. Marked by code: value and unit,
     page cited and opened, quote matches. A question the manuals don't cover passes only if the answer says
     so and labels everything else as web, calculation or assumption.
-  - **Off-manual set** (owner's examples, e.g. an aftermarket turbo): marked four ways: calculation keys
+  - **Off-manual set** (owner's examples; first case: a bigger turbo on the CC 2.0T, with a reference
+    answer Claude drafts by hand from the manual and research and the owner confirms): marked four ways: calculation keys
     (given the stated inputs, the number matches within a tolerance); checklists of what the answer must
     cover, including the guidance (step cards with a source on every step, a valid diagram, parts, tools
     and torque table); source checks (every quote is on a page the model fetched, every computed number
@@ -421,9 +444,11 @@ smolagents and LiteLLM are gone; no check-set case and no stress-test number wor
 
 1. Default answer = streamed Markdown with citations; the model may explain, ask back or disagree.
 2. Step cards via structured output (D2); `parse_answer`'s page checks still apply to manual sources;
-   every step shows its source and tier (D8); "Show as text" toggle.
-3. **Diagrams** (D9) drawn in the answer: the job as a step-by-step flow linked to the step cards; layout
-   and plumbing; wiring. Invalid spec → numbered list.
+   every step shows its source and tier (D8); off-manual jobs show the D10 tags (Manual · Manual, changed
+   · New · Dropped); "Show as text" toggle.
+3. **Diagrams** (D9) drawn in the answer: the job as a step-by-step flow linked to the step cards, with
+   manual, changed and new steps drawn differently; layout and plumbing; wiring. Invalid spec → numbered
+   list.
 4. **Job help** around the cards, each item with its source: parts list (stock parts from the manuals,
    new parts from the vendor), tools list, torque table (manual values for stock fasteners, vendor values
    for new parts), time and difficulty (labelled as estimates), before-you-start checks, after-the-job
@@ -470,7 +495,9 @@ own data, with every result traceable.
 6. Owner data in: attach CSV logs alongside the existing photo attachments.
 7. Vehicle notes: `remember`/`recall`, per car, confirmed by the owner, editable in Settings (engine code,
    stock or modified parts, tune, measurements).
-8. Manual tools: manual filter on search, `read_pages`, exact-phrase `find_in_manual`, `table` extraction.
+8. Manual tools: manual filter on search, `read_pages`, exact-phrase `find_in_manual`, `table` extraction,
+   and `follow_refs`: a procedure's cross-references (e.g. "remove the heat shield, see page Y") resolved
+   to the referenced pages, so the D10 skeleton is complete.
 9. Settings → Tools: on/off per tool.
 10. **Check set: off-manual set v1 (B1)** starts here, from the owner's examples.
 
@@ -478,11 +505,11 @@ own data, with every result traceable.
 blocks network, files outside scratch, disallowed imports and runaway CPU/RAM/time; a logged call re-runs
 to the same result; quote checks against fetched text.
 
-**Done when.** Check-set cases for web tips, unit conversion and remembered engine code pass; an
-off-manual case (e.g. aftermarket turbo sizing) is answered from the manual's stock specs, web sources and
-`engineering`, with every number re-runnable, and it comes with step cards, a diagram and a torque table
-(Stage 4) in which every step and value names its source; web tools are absent from the schema while Web
-is off.
+**Done when.** Check-set cases for web tips, unit conversion and remembered engine code pass; the first
+off-manual case (owner's example: a bigger turbo on the CC 2.0T, starting from a product-listing
+screenshot) is answered as a D10 job (manual skeleton, fitment check, researched differences, engineering
+check), with every number re-runnable and step cards, a diagram and a merged torque table (Stage 4) in
+which every step and value names its source; web tools are absent from the schema while Web is off.
 
 ## Stage 7: Knowledge store v1: a database behind the tools (video-ready)  [ ]
 
@@ -492,7 +519,8 @@ later), behind the same tools, so no harness or council code changes when the da
 **Steps.**
 1. Start with K2: the owner's list of data types and expected sizes.
 2. SQLite stays the system of record. Typed tables: documents → pages → regions (text, figure, table);
-   procedures and steps; specs (values with units, torque, capacities); parts; vehicle notes; photos and
+   procedures and steps (with step ids, so a D10 job can point at the manual step it keeps, changes or
+   drops); specs (values with units, torque, capacities); parts; vehicle notes; photos and
    media. Every row has a stable **evidence id** and a renderable source (page crop, photo, later a video
    segment with keyframe).
 3. The hybrid index (BM25 + embeddings + RRF) moves onto the store; choose a vector index that scales to
@@ -606,7 +634,8 @@ finding the same bad forum post), which is why tiers and re-runs matter and why 
 1. **Independent research.** Every member runs the full agent loop alone, scheduled by the placement
    manager (cloud in parallel; local models in parallel where each has its own card, otherwise queued).
    Each answer is turned into **claims** (structured output): statement, value + unit (or range), and
-   its evidence: manual or web quotes, owner data, calculation ids, labelled assumptions.
+   its evidence: manual or web quotes, owner data, calculation ids, labelled assumptions. For a D10 job,
+   the fitment verdict and every Changed, New or Dropped step are claims too.
 2. **Verification by Core.** A quote counts only if that member opened or fetched the source during its
    own run and the quote matches the stored text. A calculation counts only if Core re-runs the logged call
    and gets the same result, and every input traces to evidence or a labelled assumption. A claim that
@@ -706,4 +735,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | a3daecc | D3 becomes per-panel budget sliders (max tool calls 1–100/Unlimited, max time), wrap-up reminders at 50/80 %, Keep going; bench measures each model's recommended budget. |
 | 2026-12-01 | plan | 5400475 | Owner: bench first. Stage 0 is now the real-model bench (measures for itself), Stage 1 the logs panel. |
 | 2026-12-01 | plan | ecf9971 | Owner: "benchmark" means stress test / performance meter. Stage 0 rewritten as a live performance meter + stress test (fixed workloads, concurrency ramp, R1 check, soak, safety limits); answer accuracy moves to a separate check set that starts in Stage 2. |
-| 2026-12-01 | plan | (this commit) | Owner: the manuals are the truth; the council's main job is questions they don't answer (e.g. an aftermarket turbo), using web, maths, physics, engineering and data analysis. Added R6; R4 widened (re-run calculations, labelled assumptions, manual outranks all); D5 web on by default; D7 calculation and data tools; D8 source tiers; C8 council Off/Auto/Always; B1 split into manual and off-manual sets (blind side-by-side); Stage 6 adds web research, engineering formulas and sandboxed analysis; Stage 8 engineering method; Stage 11 verifies calculations and web quotes. Owner: it must still guide the job: D9 diagrams (spec → Mermaid), off-manual step cards with a source per step, job help (parts, tools, torque table, checks) and a job-sheet export in Stage 4. |
+| 2026-12-01 | plan | (this commit) | Owner: the manuals are the truth; the council's main job is questions they don't answer (e.g. an aftermarket turbo), using web, maths, physics, engineering and data analysis. Added R6; R4 widened (re-run calculations, labelled assumptions, manual outranks all); D5 web on by default; D7 calculation and data tools; D8 source tiers; C8 council Off/Auto/Always; B1 split into manual and off-manual sets (blind side-by-side); Stage 6 adds web research, engineering formulas and sandboxed analysis; Stage 8 engineering method; Stage 11 verifies calculations and web quotes. Owner: it must still guide the job: D9 diagrams (spec → Mermaid), off-manual step cards with a source per step, job help (parts, tools, torque table, checks) and a job-sheet export in Stage 4. Owner (turbo screenshot): the manual is the skeleton and research fills the gaps: D10 (manual + differences: skeleton, fitment first, researched differences, tagged diff, merged torque table, engineering check, comparison table; screenshots as a starting point), `follow_refs` manual tool, step ids in the store. |
