@@ -1,5 +1,9 @@
 # SmolAgent v0.3: handoff document for the next agent
 
+> **Next:** the v0.4 plan (an unlocked agent harness: own agent loop, live tokens and thinking, vision on
+> manual pages, more tools, a real-model test bench) is in `docs/roadmap/ROADMAP-v0.4.md`. Its decisions
+> D1–D5 wait for the owner's confirmation before Stage 1 starts.
+
 Written 2026-11-30 by the agent that built Stages 0–5 and half of Stage 6; updated the same evening after
 Stages 6–14 (see §5). Read this file first, then
 `docs/roadmap/ROADMAP-v0.3.md` (the plan and status board), then open `docs/prototype/index.html` in a
