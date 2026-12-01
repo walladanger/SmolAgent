@@ -7,8 +7,8 @@
 
 **Status board** (tick when the stage is done, committed and pushed)
 
-- [ ] Stage 0: Logs panel: two telemetry streams, levels, location, exports
-- [ ] Stage 1: Real-model test bench and baseline (truth first)
+- [ ] Stage 0: Real-model test bench and baseline (truth first)
+- [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports
 - [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop
 - [ ] Stage 4: Free chat and follow-ups; step cards on demand
@@ -39,7 +39,7 @@ local and two cloud." "I want to be able to keep adding a new model if I have ex
 
 - **R1 Two local + two cloud at the same time.** On the owner's PC (2 × RTX 3090; RTX 4070 not used by
   choice), two local models and two cloud models run concurrently: in a council, as researcher + checkers,
-  or side by side. Pass/fail in the bench (Stage 1 onwards) and in acceptance.
+  or side by side. Pass/fail in the bench (Stage 0 onwards) and in acceptance.
 - **R2 Scales with the hardware.** Nothing counts models or GPUs in code. Every extra GPU allows another
   local model; cloud members are limited only by keys, rate limits and cost. Design target: **6 GPUs and 8
   models running at once** (local + cloud), tested with simulated GPU inventories of 1, 2, 4 and 6 cards.
@@ -61,7 +61,7 @@ models can do. Every row below was checked in the code:
 | # | Limit today | Where | Effect for the owner |
 |---|---|---|---|
 | A1 | **No real model has ever run the answer path the UI uses** (`Core.ask(structured=True)`, step cards). v0.3 stages were verified with a scripted fake model; the "real-model check" lines in the v0.3 progress log are still pending. The only real-model run is the CI engine selftest: one plain-text question to `qwen3:0.6b`, on tags or by request. | ROADMAP-v0.3 progress log, `tests/conftest.py` `ScriptedModel`, `_engine_selftest_body` | Unknown failure modes with real models on the owner's PC: the most likely source of "a lot doesn't work". |
-| A2 | The model must write the **whole answer as one big JSON object inside the `final_answer` tool call**. | `STRUCTURED_PROMPT`, `parse_answer()` | Long nested JSON in a tool-call argument is a known weak spot for local models; when it breaks, `parse_answer` falls back to a flat "Answer" blob. Stage 1 measures how often. |
+| A2 | The model must write the **whole answer as one big JSON object inside the `final_answer` tool call**. | `STRUCTURED_PROMPT`, `parse_answer()` | Long nested JSON in a tool-call argument is a known weak spot for local models; when it breaks, `parse_answer` falls back to a flat "Answer" blob. Stage 0 measures how often. |
 | A3 | **Thinking is thrown away.** smolagents' LiteLLM streaming yields no `reasoning_content`. | smolagents `LiteLLMModel.generate_stream` | No live reasoning; long silent waits. |
 | A4 | **No token streaming to the UI**; events are only `step`, `answer`, `error`; no Stop. | `Core.ask`, `ChatRun`, `ui/app.js` `realAsk` | Nothing on screen until the whole answer is done. |
 | A5 | **Tool images never reach the model**: smolagents stores them in `agent.state` and tells the model "Stored 'image.png' in memory". | smolagents `agents.py` | A vision model can't look at a manual page or figure. |
@@ -174,7 +174,7 @@ Recommended, waiting for the owner (recommended choice first):
 ## How to use this document
 
 Work the stages in order; each lists goal, files, steps, tests, Done when. A stage is done when every
-Done-when line is true, `pytest` is green, the bench has been run (Stage 1 onwards), and the work is
+Done-when line is true, `pytest` is green, the bench has been run (Stage 0 onwards), and the work is
 committed and pushed. Then tick the status board, move the pointer, add a progress-log line, commit
 `docs(roadmap): stage N done`, push. Record new calls under Decisions as `Ruling:` with the reason. Stop and
 ask only for something irreversible (user data, releases, pushing to `main`).
@@ -192,10 +192,39 @@ ask only for something irreversible (user data, releases, pushing to `main`).
 
 ---
 
-## Stage 0: Logs panel: two telemetry streams, levels, location, exports  [ ]
+## Stage 0: Real-model test bench and baseline (truth first)  [ ]
+
+**Goal.** Know exactly what works with real models on the owner's PC, and how fast, before changing the
+harness. Every later stage is judged by this bench. It comes first so the current build gets a baseline
+before anything changes; it measures for itself until the logs panel (Stage 1) exists.
+
+**Files.** `app.py` (`--bench`; `POST /api/bench`), `bench/questions.json`, `bench/fixtures/` (recorded
+cloud replies), `ui/app.js` (Settings → Engine → **Run benchmark**), CI engine-smoke job,
+`tests/test_bench.py`.
+
+**Steps.**
+1. Question set (B1): ~40 VW CC questions with known pages and owner-written answer keys: how-tos,
+   look-ups, diagnosis, follow-up chains, photo questions, questions the manuals don't cover, multi-manual
+   jobs, and known traps single models get wrong. One case per function the owner found broken.
+2. `--bench [--models …] [--cases …]` runs them through the real `Core.ask` and **records its own
+   measurements**: right/wrong, citations valid, cited pages opened, JSON parse success, wall time, time to
+   first token (where the build streams), load time and VRAM (engine `/api/ps` + `nvidia-smi`), tool
+   calls, tokens and tokens/s (engine timings), errors. From Stage 1 on, the same numbers are read from the
+   Models log instead, with no change to the report.
+3. **Concurrency case (R1):** two local models (one per 3090) and two cloud models answer at the same time;
+   records whether all four ran concurrently, per-model tokens/s under load, and VRAM.
+4. Report `bench/<date>.json` + one-page `.html` beside the logs; the Settings button runs the same.
+5. Cloud replies recorded once as fixtures so CI can replay them without keys or cost.
+6. CI runs the `smoke` cases with `qwen3:0.6b` on CPU.
+7. Optional (B3): a ProofAgent red-team run against SmolAgent, dev only.
+8. Owner runs it once on build/v0.3 → `docs/bench/baseline-v0.3.md`; each failure becomes a numbered issue.
+
+**Done when.** The owner's baseline report is committed, including the R1 concurrency result.
+
+## Stage 1: Logs panel: two telemetry streams, levels, location, exports  [ ]
 
 **Goal.** One place to see what the app and the models actually did, per session, at the detail the owner
-picks, exportable. Everything later reports into it.
+picks, exportable. Everything later reports into it, and the bench (Stage 0) switches to reading its numbers from it.
 
 **Files.** `app.py` (LOGGING: `Telemetry`; SERVER: `/api/logs/*`), `ui/*` (Settings → **Logs**,
 collapsible), `requirements.txt` (D6), `tests/test_logs.py`.
@@ -222,32 +251,6 @@ saved key never appears in any file.
 **Done when.** From source and from the exe, a session's App and Models logs appear in Settings → Logs
 and export to every format.
 
-## Stage 1: Real-model test bench and baseline (truth first)  [ ]
-
-**Goal.** Know exactly what works with real models on the owner's PC, and how fast, before changing the
-harness. Every later stage is judged by this bench.
-
-**Files.** `app.py` (`--bench`; `POST /api/bench`), `bench/questions.json`, `bench/fixtures/` (recorded
-cloud replies), `ui/app.js` (Settings → Engine → **Run benchmark**), CI engine-smoke job,
-`tests/test_bench.py`.
-
-**Steps.**
-1. Question set (B1): ~40 VW CC questions with known pages and owner-written answer keys: how-tos,
-   look-ups, diagnosis, follow-up chains, photo questions, questions the manuals don't cover, multi-manual
-   jobs, and known traps single models get wrong. One case per function the owner found broken.
-2. `--bench [--models …] [--cases …]` runs them through the real `Core.ask` and records from the Models
-   log: right/wrong, citations valid, cited pages opened, JSON parse success, wall time, time to first
-   token, load time, tool calls, tokens, tokens/s, VRAM per model, errors.
-3. **Concurrency case (R1):** two local models (one per 3090) and two cloud models answer at the same time;
-   records whether all four ran concurrently, per-model tokens/s under load, and VRAM.
-4. Report `bench/<date>.json` + one-page `.html` beside the logs; the Settings button runs the same.
-5. Cloud replies recorded once as fixtures so CI can replay them without keys or cost.
-6. CI runs the `smoke` cases with `qwen3:0.6b` on CPU.
-7. Optional (B3): a ProofAgent red-team run against SmolAgent, dev only.
-8. Owner runs it once on build/v0.3 → `docs/bench/baseline-v0.3.md`; each failure becomes a numbered issue.
-
-**Done when.** The owner's baseline report is committed, including the R1 concurrency result.
-
 ## Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)  [ ]
 
 **Goal.** One agent loop behind a contract the app owns (D1′): streaming, thinking, tool images, timings,
@@ -273,7 +276,7 @@ parallel tools, budgets, cancel. Pick the default adapter by measurement.
 5. **Strands adapter**: `Agent` with the same tools; hooks mapped to contract events and the Models log;
    Ollama through a subclass of `OllamaModel` adding `think` and `num_ctx`; cloud through Strands'
    providers.
-6. **Bake-off scorecard** on the owner's PC with the Stage 1 bench: Ollama thinking on/off verified on the
+6. **Bake-off scorecard** on the owner's PC with the Stage 0 bench: Ollama thinking on/off verified on the
    wire; `num_ctx` set per request; tool-image round trip seen by his vision model; schema-valid step
    cards; time to first token; Stop latency; added installer MB and import seconds; adapter lines of code;
    bench correctness; R1 concurrency. Record the ruling here; delete the loser per D1′.
@@ -501,7 +504,7 @@ offered as a default only where it beats the vote.
 
 ## Stage 12: Speed pass (measured by the bench)  [ ]
 
-Targets from the Stage 1 baseline (e.g. first token ≤ 3 s once loaded; look-ups ≤ 10 s); reload on a new
+Targets from the Stage 0 baseline (e.g. first token ≤ 3 s once loaded; look-ups ≤ 10 s); reload on a new
 session is not a target (R5).
 1. Stable prompt prefixes so engines reuse their KV cache; append-only history.
 2. No reloads within a session: same context, KV type and placement on every request to a model.
@@ -549,4 +552,5 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | 6eb209e | Logs panel, model panels, council added; GUI stays behind the AgentLoop contract. |
 | 2026-12-01 | plan | 7886ee7 | Deep research + source review of 8 harness candidates. Rulings: D1′ own loop default with Strands as challenger (bake-off in Stage 2); E1 Ollama, llama.cpp or both. Hard requirements R1 (2 local + 2 cloud at once) and R2 (scales with GPUs; target 6 GPUs / 8 models). New stages: knowledge store (7) and engines + GPU placement (9); council reworked as an evidence-gated research jury. |
 | 2026-12-01 | plan | ce904c4 | Loop mechanics from opencode, DeepSeek Harness and ZCode (read in source) added to Stage 2; D3 changed to run-until-done with a completion check and a high hard cap. |
-| 2026-12-01 | plan | (this commit) | D3 becomes per-panel budget sliders (max tool calls 1–100/Unlimited, max time), wrap-up reminders at 50/80 %, Keep going; bench measures each model's recommended budget. |
+| 2026-12-01 | plan | a3daecc | D3 becomes per-panel budget sliders (max tool calls 1–100/Unlimited, max time), wrap-up reminders at 50/80 %, Keep going; bench measures each model's recommended budget. |
+| 2026-12-01 | plan | (this commit) | Owner: bench first. Stage 0 is now the real-model bench (measures for itself), Stage 1 the logs panel. |
