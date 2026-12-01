@@ -14,17 +14,19 @@
 - [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand
 - [ ] Stage 5: Vision: models see manual pages, figures and photos
 - [ ] Stage 6: More tools: web research, engineering maths, data analysis, vehicle notes
-- [ ] Stage 7: Knowledge store v1: a database behind the tools (video-ready)
+- [ ] Stage 7: Knowledge store v1: a database behind the tools (P1 manuals, P2 diagnostic pack: built after Stage 1)
 - [ ] Stage 8: Model profiles and the unlocked specialist prompt
 - [ ] Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs
 - [ ] Stage 10: Model panels: one model by default, "+" to add as many as fit
 - [ ] Stage 11: The council: consensus mode for 2 to N models
 - [ ] Stage 12: Speed pass (measured by the stress test)
 - [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
-- [ ] v0.5: Video in the knowledge store
+- [ ] Stage 7b: Knowledge store P3 video (exact clip start) and P4 Revline pack export (after Stage 6)
 
-Branch: `build/v0.4` (off `build/v0.3` once the owner accepts v0.3). Current stage pointer: **Stage 0**.
-This is a plan: nothing in it is built yet. The owner reviews it before Stage 0 starts.
+Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 0**.
+**Build order** (owner, 2026-12-01): Stage 0 → Stage 1 → **Stage 7 (P1, P2)** → Stages 2–6 → **Stage 7b (P3, P4)** →
+Stages 8–13. Knowledge store design: `docs/superpowers/specs/2026-12-01-knowledge-store-design.md`; plan:
+`docs/superpowers/plans/2026-12-01-knowledge-store-p1-p2.md`.
 
 ---
 
@@ -229,9 +231,12 @@ Recommended, waiting for the owner (recommended choice first):
 - **C8 When the council runs:** the Consensus switch has three positions: Off · **Auto** (the first model
   answers; the council joins only when Core finds key claims with no manual evidence) · Always. Manual
   look-ups stay one model plus a page check (owner: "they just have to look at the page").
-- **K1 Knowledge store timing:** v0.4 Stage 7 (recommended) or v0.5 with video.
-- **K2 Data types** for the knowledge store: the owner lists the kinds of data he has (manuals, tables,
-  photos, notes, parts lists, wiring diagrams, video, …) at the start of Stage 7.
+- **K1 Knowledge store timing. Ruling (owner, 2026-12-01):** P1–P2 right after Stage 1; video (P3) and the
+  Revline pack export (P4) after Stage 6, so video is in v0.4, not v0.5.
+- **K2 Data types. Ruling (owner, 2026-12-01):** manuals (PDF), decoded diagnostic data (CarApp / Revline pack,
+  linked live to `walladanger/obd-decode-project-vw`), YouTube how-to videos downloaded with the owner's
+  permission and clearly attributed (e.g. a VW master mechanic), all growing fast. Revline is fed from the store.
+  Clips open at the exact moment with a 3 s lead-in.
 - **B1 Check set** (answer quality; speed and load are the stress test's job, Stage 0). Two parts:
   - **Manual set:** about 40 VW CC questions answered in the manuals (values, how-tos, where-is,
     follow-up chains, figure-only values), drafted by Claude from the owner's manuals with the page and the
@@ -513,6 +518,9 @@ which every step and value names its source; web tools are absent from the schem
 
 ## Stage 7: Knowledge store v1: a database behind the tools (video-ready)  [ ]
 
+> Designed in `docs/superpowers/specs/2026-12-01-knowledge-store-design.md` (approved 2026-12-01; section 2a maps
+> every step below to it). Build order: P1–P2 after Stage 1, P3–P4 as Stage 7b after Stage 6.
+
 **Goal.** The owner's car-repair information lives in a database that grows (several data types, video
 later), behind the same tools, so no harness or council code changes when the data does.
 
@@ -700,7 +708,10 @@ both engines; **R1** (2 local + 2 cloud at once) in checker and council set-ups;
 disputed claim and an off-manual engineering question (R6) that ends in step cards, a diagram and a job
 sheet. Release: owner creates `v0.4.0` in the GitHub UI; PR `build/v0.4` → `main` only when he says so.
 
-## v0.5: Video in the knowledge store
+## Stage 7b (was v0.5): Video in the knowledge store, and Revline pack export
+
+> Moved into v0.4 by the owner (2026-12-01): spec phases P3 (video, exact clip start, 3 s lead-in) and P4
+> (Revline pack export with a parity test).
 
 Video as timestamped transcript segments plus keyframes (every N seconds or on scene change); transcripts
 in the text index, keyframes in an image-capable index; `media.open_segment` returns segment id,
@@ -736,3 +747,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | 5400475 | Owner: bench first. Stage 0 is now the real-model bench (measures for itself), Stage 1 the logs panel. |
 | 2026-12-01 | plan | ecf9971 | Owner: "benchmark" means stress test / performance meter. Stage 0 rewritten as a live performance meter + stress test (fixed workloads, concurrency ramp, R1 check, soak, safety limits); answer accuracy moves to a separate check set that starts in Stage 2. |
 | 2026-12-01 | plan | (this commit) | Owner: the manuals are the truth; the council's main job is questions they don't answer (e.g. an aftermarket turbo), using web, maths, physics, engineering and data analysis. Added R6; R4 widened (re-run calculations, labelled assumptions, manual outranks all); D5 web on by default; D7 calculation and data tools; D8 source tiers; C8 council Off/Auto/Always; B1 split into manual and off-manual sets (blind side-by-side); Stage 6 adds web research, engineering formulas and sandboxed analysis; Stage 8 engineering method; Stage 11 verifies calculations and web quotes. Owner: it must still guide the job: D9 diagrams (spec → Mermaid), off-manual step cards with a source per step, job help (parts, tools, torque table, checks) and a job-sheet export in Stage 4. Owner (turbo screenshot): the manual is the skeleton and research fills the gaps: D10 (manual + differences: skeleton, fitment first, researched differences, tagged diff, merged torque table, engineering check, comparison table; screenshots as a starting point), `follow_refs` manual tool, step ids in the store. |
+| 2026-12-01 | plan | (this commit) | Owner approved the knowledge-store design (P1 manuals, P2 diagnostic pack as a live link, P3 video with exact clip start and 3 s lead-in, P4 Revline export) and the build order 0 → 1 → 7 (P1–P2) → 2–6 → 7b (P3–P4) → 8–13. K1 and K2 ruled. Branch `build/v0.4` created off d3f1223. |
