@@ -7,7 +7,7 @@
 
 **Status board** (tick when the stage is done, committed and pushed)
 
-- [ ] Stage 0: Real-model test bench and baseline (truth first)
+- [ ] Stage 0: Performance meter and stress test (baseline first)
 - [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports
 - [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop
@@ -19,7 +19,7 @@
 - [ ] Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs
 - [ ] Stage 10: Model panels: one model by default, "+" to add as many as fit
 - [ ] Stage 11: The council: consensus mode for 2 to N models
-- [ ] Stage 12: Speed pass (measured by the bench)
+- [ ] Stage 12: Speed pass (measured by the stress test)
 - [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
 - [ ] v0.5: Video in the knowledge store
 
@@ -39,7 +39,7 @@ local and two cloud." "I want to be able to keep adding a new model if I have ex
 
 - **R1 Two local + two cloud at the same time.** On the owner's PC (2 × RTX 3090; RTX 4070 not used by
   choice), two local models and two cloud models run concurrently: in a council, as researcher + checkers,
-  or side by side. Pass/fail in the bench (Stage 0 onwards) and in acceptance.
+  or side by side. Pass/fail in the stress test (Stage 0 onwards) and in acceptance.
 - **R2 Scales with the hardware.** Nothing counts models or GPUs in code. Every extra GPU allows another
   local model; cloud members are limited only by keys, rate limits and cost. Design target: **6 GPUs and 8
   models running at once** (local + cloud), tested with simulated GPU inventories of 1, 2, 4 and 6 cards.
@@ -113,7 +113,7 @@ source reading of Strands, DeepSeek Harness, ProofAgent, Syrin and Hive.
 | **LangGraph / LangChain** | Graph runtime with checkpoints; large RAG ecosystem; `ChatOllama` uses the native Ollama client (reasoning flag, `format`) | Third bake-off candidate **only if both fail**. SmolAgent's retrieval is already custom and page-grounded, so LangChain's generic retrievers would replace tuned parts, not add ability. Heaviest dependency stack. |
 | **Deep Agents** (LangChain) | Opinionated coding/research agent on LangGraph (planner, virtual filesystem, sub-agents) | Not needed: its middleware would be switched off. |
 | **DeepSeek Harness** (owner's fork) | TypeScript/Node, everything-is-a-plugin (Cordis), developer preview; Python SDK drives a Node subprocess over JSON-RPC; local models via OpenAI-compatible `/v1` | Not embedded: second runtime, own web UI, `/v1` ignores `think:false`. Ideas borrowed: compaction, token meter, plugin boundary. |
-| **ProofAgent Harness** | A jury that **grades another agent's transcripts** (metrics, traps); deterministic no-LLM consensus with blind Delphi re-vote and debate only on split items; LangGraph + LangChain + LiteLLM | Not a runtime. Its jury pattern is ported into the council (Stage 11) as a **research jury**; optional red-team tool for the bench (dev only). |
+| **ProofAgent Harness** | A jury that **grades another agent's transcripts** (metrics, traps); deterministic no-LLM consensus with blind Delphi re-vote and debate only on split items; LangGraph + LangChain + LiteLLM | Not a runtime. Its jury pattern is ported into the council (Stage 11) as a **research jury**; optional red-team tool alongside the check set (dev only). |
 | **Syrin** | Python agent kit; "consensus" swarm = vote on whole answer texts (majority/unanimous/weighted); Ollama via LiteLLM; last commit May 2026 | Not used. Budget objects with an exceed policy are borrowed. |
 | **Hive** (Aden) | Platform whose "queen" generates and evolves agent graphs; own dashboard; LiteLLM pinned | Rejected: self-rewriting graphs vs rules in Core. |
 | **smolagents** (current) | See A3–A9, A13 | Removed in Stage 2. |
@@ -137,7 +137,7 @@ Recommended, waiting for the owner (recommended choice first):
 - **D3 Tool budget (owner asked for a slider, 2026-12-01):** the loop runs until the model stops calling
   tools or the answer passes its completion check, inside limits the owner sets **per model panel**:
   - **Max tool calls per answer** slider: 1–100 plus Unlimited. Suggested defaults 25 for local models and
-    50 for cloud models, replaced by each model's bench-measured sweet spot once known (Stage 8).
+    50 for cloud models, replaced by each model's measured sweet spot once known (check set, Stage 8).
   - **Max time per answer** slider: off, or 1–30 minutes.
   - Reminders at 50 % and 80 % of either limit tell the model to start wrapping up (ZCode-style budget
     warnings). At the limit, tools switch off and the model writes up what it found and what is left;
@@ -150,13 +150,13 @@ Recommended, waiting for the owner (recommended choice first):
 - **D6 Log exports:** Markdown, PDF (PyMuPDF), Word (`python-docx`), Excel (`openpyxl`), CSV, HTML, text,
   JSON Lines.
 - **C1 Council tally:** done by code, never by a model. A claim is settled by evidence, not headcount;
-  weight = verified evidence × the model's measured reliability from the bench. *Alt:* unanimous.
+  weight = verified evidence × the model's measured reliability from the check set. *Alt:* unanimous.
 - **C2 Council final answer:** settled claims assembled by the member with the most verified claims; no
   "chair" model synthesises over unresolved evidence.
 - **C3 Council budgets:** per round and per member (time, tool calls, tokens, cloud cost) with an exceed
   policy: stop, warn, or switch that member to a cheaper model.
 - **C4 Anonymous review:** members see each other as Answer A/B/C…, never model names.
-- **C5 Debate seats:** every member researches and reviews; a member joins debates only if its bench
+- **C5 Debate seats:** every member researches and reviews; a member joins debates only if its check-set
   reliability is above a threshold. Owner decides whether local models may hold debate seats.
 - **C6 Split result:** after round 3, all surviving answers side by side; optionally also a non-binding
   "most-evidenced" pick.
@@ -165,16 +165,18 @@ Recommended, waiting for the owner (recommended choice first):
 - **K1 Knowledge store timing:** v0.4 Stage 7 (recommended) or v0.5 with video.
 - **K2 Data types** for the knowledge store: the owner lists the kinds of data he has (manuals, tables,
   photos, notes, parts lists, wiring diagrams, video, …) at the start of Stage 7.
-- **B1 Bench set:** ~40 VW CC questions with known pages; the owner writes the answer keys.
+- **B1 Check set:** about 40 VW CC questions with known pages, drafted by Claude from the owner's
+  manuals, answer keys confirmed by the owner; starts in Stage 2 and grows as each stage adds its cases.
+  It measures answer quality; speed and load are the stress test's job (Stage 0).
 - **B2 Installer budget:** e.g. at most +40 MB and +0.5 s import for any new dependency.
-- **B3 ProofAgent red-team runs** against SmolAgent in the bench (dev only, never shipped).
+- **B3 ProofAgent red-team runs** against SmolAgent alongside the check set (dev only, never shipped).
 
 ---
 
 ## How to use this document
 
 Work the stages in order; each lists goal, files, steps, tests, Done when. A stage is done when every
-Done-when line is true, `pytest` is green, the bench has been run (Stage 0 onwards), and the work is
+Done-when line is true, `pytest` is green, the stress test and the check set have been run, and the work is
 committed and pushed. Then tick the status board, move the pointer, add a progress-log line, commit
 `docs(roadmap): stage N done`, push. Record new calls under Decisions as `Ruling:` with the reason. Stop and
 ask only for something irreversible (user data, releases, pushing to `main`).
@@ -192,39 +194,62 @@ ask only for something irreversible (user data, releases, pushing to `main`).
 
 ---
 
-## Stage 0: Real-model test bench and baseline (truth first)  [ ]
+## Stage 0: Performance meter and stress test (baseline first)  [ ]
 
-**Goal.** Know exactly what works with real models on the owner's PC, and how fast, before changing the
-harness. Every later stage is judged by this bench. It comes first so the current build gets a baseline
-before anything changes; it measures for itself until the logs panel (Stage 1) exists.
+**Goal.** A built-in performance meter and stress test (owner, 2026-12-01: "by benchmark I mean stress
+test, a performance meter"): how fast each model loads, thinks and answers on this PC, how far the hardware
+can be pushed (how many models at once, how much context, for how long), and where it slows or breaks. It
+runs fixed synthetic workloads, so no answer keys are needed. It runs first on build/v0.3 to set the
+baseline, then after every stage, and measures for itself until the logs panel (Stage 1) exists.
 
-**Files.** `app.py` (`--bench`; `POST /api/bench`), `bench/questions.json`, `bench/fixtures/` (recorded
-cloud replies), `ui/app.js` (Settings → Engine → **Run benchmark**), CI engine-smoke job,
-`tests/test_bench.py`.
+**Files.** `app.py` (PERF: sampler, workloads, `--stress`, `/api/perf/*`), `perf/workloads.json`,
+`ui/*` (Settings → **Performance**, collapsible: live meter, Run stress test, past runs), CI job,
+`tests/test_perf.py`.
 
 **Steps.**
-1. Question set (B1): ~40 VW CC questions with known pages and owner-written answer keys: how-tos,
-   look-ups, diagnosis, follow-up chains, photo questions, questions the manuals don't cover, multi-manual
-   jobs, and known traps single models get wrong. One case per function the owner found broken.
-2. `--bench [--models …] [--cases …]` runs them through the real `Core.ask` and **records its own
-   measurements**: right/wrong, citations valid, cited pages opened, JSON parse success, wall time, time to
-   first token (where the build streams), load time and VRAM (engine `/api/ps` + `nvidia-smi`), tool
-   calls, tokens and tokens/s (engine timings), errors. From Stage 1 on, the same numbers are read from the
-   Models log instead, with no change to the report.
-3. **Concurrency case (R1):** two local models (one per 3090) and two cloud models answer at the same time;
-   records whether all four ran concurrently, per-model tokens/s under load, and VRAM.
-4. Report `bench/<date>.json` + one-page `.html` beside the logs; the Settings button runs the same.
-5. Cloud replies recorded once as fixtures so CI can replay them without keys or cost.
-6. CI runs the `smoke` cases with `qwen3:0.6b` on CPU.
-7. Optional (B3): a ProofAgent red-team run against SmolAgent, dev only.
-8. Owner runs it once on build/v0.3 → `docs/bench/baseline-v0.3.md`; each failure becomes a numbered issue.
+1. **Live performance meter** (in the panel, plus an optional thin strip under the chat): per running
+   model: state (loading · reading prompt · generating · idle · queued), generation tokens/s,
+   prompt-reading tokens/s, time to first token, context used; per GPU: VRAM used/total, utilisation,
+   temperature, power and clocks (`nvidia-smi`, once a second); CPU and RAM; engine queue. Detailed GPU
+   views wait for the owner's GPU session.
+2. **Fixed workloads**, deterministic (temperature 0, fixed seed, fixed output length) so runs compare
+   across builds, engines (Ollama, llama.cpp) and harness adapters (own loop, Strands): short prompt; long
+   prompt at 4k / 16k / 32k context; 256 and 1,024 generated tokens; thinking on vs off; a structured
+   answer (JSON parse success rate); a scripted agent run (fixed tool sequence: search, open 3 pages, view a
+   figure) that measures loop overhead and each tool's own time. Raw model numbers come straight from the
+   engine or provider (independent of the harness); the structured-answer and agent-run workloads go through
+   the app's real answer path, so they measure the harness.
+3. **Tests** (each selectable; run per selected model, local and cloud):
+   - **Cold load**: load time from disk (NVMe vs SATA shows here), VRAM after load.
+   - **Single-model speed**: time to first token, prompt tokens/s, generation tokens/s per workload.
+   - **Concurrency ramp**: 1 → N models at once (local + cloud), then 1 → K parallel requests per model;
+     total and per-model tokens/s, slowdown, queueing, errors. **R1 check**: 2 local + 2 cloud at once,
+     pass/fail with the numbers.
+   - **Context stress**: grow a conversation until compaction triggers; tokens/s against context length;
+     compaction time.
+   - **Soak**: sustained load for a chosen time (5–60 min): clock throttling, temperature, VRAM creep,
+     error rate.
+   - **App internals**: search, page render, OCR and indexing speed on the owner's library.
+4. **Safety.** Stop at any time; abort when a GPU passes a temperature limit (setting); cloud tests are
+   opt-in per provider, with the estimated token cost shown and a spending cap before starting.
+5. **Report.** Live charts while running; at the end a one-page HTML + JSON (per model, per GPU, per
+   test) with a summary score per model; a history of runs to compare builds, engines, adapters and
+   settings; exports in the Stage 1 formats once they exist.
+6. CLI `--stress [--tests …] [--models …] [--minutes N]`. CI runs a short CPU pass with `qwen3:0.6b` to
+   catch slowdowns in the app's own code (loop overhead, tool times).
+7. Baseline: the owner runs it on build/v0.3 → `docs/perf/baseline-v0.3.md`; slow spots become numbered
+   issues for the speed pass (Stage 12).
 
-**Done when.** The owner's baseline report is committed, including the R1 concurrency result.
+**Tests.** Sampler parsing of `nvidia-smi` and engine timings (recorded fixtures); workloads deterministic;
+ramp scheduling; temperature abort; cloud cost cap; report renders; R1 check on fake engines.
+
+**Done when.** The owner's baseline report is committed: per-model load, first-token and tokens/s numbers,
+the concurrency ramp, the R1 result and a soak run.
 
 ## Stage 1: Logs panel: two telemetry streams, levels, location, exports  [ ]
 
 **Goal.** One place to see what the app and the models actually did, per session, at the detail the owner
-picks, exportable. Everything later reports into it, and the bench (Stage 0) switches to reading its numbers from it.
+picks, exportable. Everything later reports into it, and the stress test (Stage 0) switches to reading its numbers from it.
 
 **Files.** `app.py` (LOGGING: `Telemetry`; SERVER: `/api/logs/*`), `ui/*` (Settings → **Logs**,
 collapsible), `requirements.txt` (D6), `tests/test_logs.py`.
@@ -270,16 +295,16 @@ parallel tools, budgets, cancel. Pick the default adapter by measurement.
 3. Tool registry: name, description, JSON schema, `run(args, ctx) -> ToolResult(text, images, refs)`,
    `needs_vision`, `needs_web`. Port `search_manuals`, `read_page`, `list_manuals`.
 4. **Own-loop adapter**: streams turns; runs a turn's tool calls in parallel (max 4); feeds results back
-   (images on the tool message or a following user message, per model, decided by the bench); stops on no
+   (images on the tool message or a following user message, per model, decided by a check-set case); stops on no
    tool calls, budget (D3) or cancel; emits `usage`/`stats`; writes everything to the Models log; parses
    text-format tool calls (`<tool_call>…`, bare JSON) as a fallback.
 5. **Strands adapter**: `Agent` with the same tools; hooks mapped to contract events and the Models log;
    Ollama through a subclass of `OllamaModel` adding `think` and `num_ctx`; cloud through Strands'
    providers.
-6. **Bake-off scorecard** on the owner's PC with the Stage 0 bench: Ollama thinking on/off verified on the
+6. **Bake-off scorecard** on the owner's PC with the Stage 0 stress test and the check set: Ollama thinking on/off verified on the
    wire; `num_ctx` set per request; tool-image round trip seen by his vision model; schema-valid step
    cards; time to first token; Stop latency; added installer MB and import seconds; adapter lines of code;
-   bench correctness; R1 concurrency. Record the ruling here; delete the loser per D1′.
+   check-set results; R1 concurrency. Record the ruling here; delete the loser per D1′.
 7. Switch `Core.ask` and the old review/consensus paths to the AgentLoop; keep `step`/`answer`/`error`
    events for the v0.3 UI; add the new ones. Remove smolagents and LiteLLM.
 8. `ChatSession` keeps the real message list (tool results compacted after the turn, thinking dropped).
@@ -314,9 +339,12 @@ parallel tools, budgets, cancel. Pick the default adapter by measurement.
    - **Every model request reconstructable from the log** (DeepSeek "model-visible means logged").
    - **Sub-agents with their own context** for long reads (e.g. "read this 40-page section and report the
      torque table"), returning a short report; the same mechanism runs council members.
+10. **Check set v1 (B1).** Cases with known answers that test function, not speed: a look-up, a how-to,
+    a follow-up chain, a structured answer, a figure-only value, a question the manuals don't cover.
+    Drafted by Claude from the owner's manuals; the owner confirms the answer keys. Later stages add theirs.
 
 **Done when.** All answers go through the AgentLoop; the default adapter is chosen by the scorecard;
-smolagents and LiteLLM are gone; no bench case worse than baseline.
+smolagents and LiteLLM are gone; no check-set case and no stress-test number worse than baseline.
 
 ## Stage 3: Live answers: tokens, thinking, tool activity, Stop  [ ]
 
@@ -338,7 +366,7 @@ smolagents and LiteLLM are gone; no bench case worse than baseline.
 3. Follow-ups use the real message history; summarise oldest turns in the background past 70 % of context.
 4. The regex router goes; which model answers is set by the model panels (Stage 10).
 
-**Done when.** Bench: follow-up chains pass; ≥ 95 % schema-valid step cards; how-tos still get cards.
+**Done when.** Check set: follow-up chains pass; ≥ 95 % schema-valid step cards; how-tos still get cards.
 
 ## Stage 5: Vision: models see manual pages, figures and photos  [ ]
 
@@ -347,7 +375,7 @@ smolagents and LiteLLM are gone; no bench case worse than baseline.
 3. Image budget per turn (default 4); older images replaced by a placeholder line.
 4. Photo attachments compared against manual figures.
 
-**Done when.** Bench: a torque value shown only in a figure is read correctly; the photo case passes.
+**Done when.** Check set: a torque value shown only in a figure is read correctly; the photo case passes.
 
 ## Stage 6: More tools  [ ]
 
@@ -357,7 +385,7 @@ smolagents and LiteLLM are gone; no bench case worse than baseline.
 4. Manual tools: manual filter on search, `read_pages`, exact-phrase `find_in_manual`, `table` extraction.
 5. Settings → Tools: on/off per tool.
 
-**Done when.** Bench cases for web tips, unit conversion and remembered engine code pass; web tools are
+**Done when.** Check-set cases for web tips, unit conversion and remembered engine code pass; web tools are
 absent from the schema while Web is off.
 
 ## Stage 7: Knowledge store v1: a database behind the tools (video-ready)  [ ]
@@ -383,16 +411,16 @@ ids that render in the GUI.
 
 ## Stage 8: Model profiles and the unlocked specialist prompt  [ ]
 
-1. Profiles from the engine (capabilities, context length, family, template), cloud specs, and the bench:
+1. Profiles from the engine (capabilities, context length, family, template), cloud specs, the stress test (speed, VRAM) and the check set (quality):
    think default and switch style, sampling, useful context, KV type, vision flag, **measured VRAM**,
    **tool-call reliability** and **council reliability** scores, and a **recommended tool budget**: the
-   smallest max-tool-calls value at which the model's bench accuracy stops improving (fills the D3 slider
+   smallest max-tool-calls value at which the model's check-set accuracy stops improving (fills the D3 slider
    default for that model).
 2. System prompt: VW/Audi-literate specialist; manuals/store are the authority and always cited; general
    knowledge and web allowed and labelled; ask when ambiguous; use tools freely. Short and stable.
 3. Thinking per model and per question (owner toggle + "think harder" for diagnosis).
 
-**Done when.** No model-specific failures on the bench for the owner's installed models.
+**Done when.** No model-specific failures in the check set for the owner's installed models.
 
 ## Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs  [ ]
 
@@ -499,10 +527,11 @@ rejected; yields recorded; three-round cap then side-by-side; tally weights; Sto
 an 8-member council (6 local on a simulated 6-GPU inventory + 2 cloud) completes with correct scheduling.
 
 **Done when.** On the owner's PC a 4-member council (2 local + 2 cloud, R1) runs with every phase live;
-the bench compares best single model, majority vote and council on accuracy and time; the council is
+the check set compares best single model, majority vote and council on accuracy, and the stress test
+on time; the council is
 offered as a default only where it beats the vote.
 
-## Stage 12: Speed pass (measured by the bench)  [ ]
+## Stage 12: Speed pass (measured by the stress test)  [ ]
 
 Targets from the Stage 0 baseline (e.g. first token ≤ 3 s once loaded; look-ups ≤ 10 s); reload on a new
 session is not a target (R5).
@@ -514,7 +543,7 @@ session is not a target (R5).
 
 ## Stage 13: Acceptance on the owner's PC and v0.4.0 release  [ ]
 
-Owner runs the bench and `docs/ACCEPTANCE-v0.4.md` (written in this stage): logs and exports; live
+Owner runs the stress test, the check set and `docs/ACCEPTANCE-v0.4.md` (written in this stage): logs and exports; live
 streaming, Stop, thinking; follow-ups; photo and figure questions; web; unit conversion; vehicle notes;
 knowledge store citations; model panels on both engines; **R1** (2 local + 2 cloud at once) in checker and
 council set-ups; a 4-member council with a disputed claim. Release: owner creates `v0.4.0` in the GitHub
@@ -553,4 +582,5 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | 7886ee7 | Deep research + source review of 8 harness candidates. Rulings: D1′ own loop default with Strands as challenger (bake-off in Stage 2); E1 Ollama, llama.cpp or both. Hard requirements R1 (2 local + 2 cloud at once) and R2 (scales with GPUs; target 6 GPUs / 8 models). New stages: knowledge store (7) and engines + GPU placement (9); council reworked as an evidence-gated research jury. |
 | 2026-12-01 | plan | ce904c4 | Loop mechanics from opencode, DeepSeek Harness and ZCode (read in source) added to Stage 2; D3 changed to run-until-done with a completion check and a high hard cap. |
 | 2026-12-01 | plan | a3daecc | D3 becomes per-panel budget sliders (max tool calls 1–100/Unlimited, max time), wrap-up reminders at 50/80 %, Keep going; bench measures each model's recommended budget. |
-| 2026-12-01 | plan | (this commit) | Owner: bench first. Stage 0 is now the real-model bench (measures for itself), Stage 1 the logs panel. |
+| 2026-12-01 | plan | 5400475 | Owner: bench first. Stage 0 is now the real-model bench (measures for itself), Stage 1 the logs panel. |
+| 2026-12-01 | plan | (this commit) | Owner: "benchmark" means stress test / performance meter. Stage 0 rewritten as a live performance meter + stress test (fixed workloads, concurrency ramp, R1 check, soak, safety limits); answer accuracy moves to a separate check set that starts in Stage 2. |
