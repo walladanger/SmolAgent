@@ -2,26 +2,29 @@
 
 > Picking this up? Read this file first, then `docs/HANDOFF.md` (how the code is laid out and how to work
 > with the owner). v0.3 (`docs/roadmap/ROADMAP-v0.3.md`) built the interface; v0.4 rebuilds what sits
-> between the interface and the models so the models can use everything they can actually do.
+> between the interface and the models so the models can use everything they can actually do, as many of
+> them at once as the hardware allows.
 
 **Status board** (tick when the stage is done, committed and pushed)
 
 - [ ] Stage 0: Logs panel: two telemetry streams, levels, location, exports
 - [ ] Stage 1: Real-model test bench and baseline (truth first)
-- [ ] Stage 2: The AgentLoop contract and the new harness (D1)
+- [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop
 - [ ] Stage 4: Free chat and follow-ups; step cards on demand
 - [ ] Stage 5: Vision: models see manual pages, figures and photos
 - [ ] Stage 6: More tools: web, calculator, vehicle notes, better manual tools
-- [ ] Stage 7: Model profiles and the unlocked specialist prompt
-- [ ] Stage 8: Model panels: one model by default, "+" to add more, purposes
-- [ ] Stage 9: The council: consensus mode for 2 to N models
-- [ ] Stage 10: Speed pass (measured by the bench)
-- [ ] Stage 11: Acceptance on the owner's PC and v0.4.0 release
+- [ ] Stage 7: Knowledge store v1: a database behind the tools (video-ready)
+- [ ] Stage 8: Model profiles and the unlocked specialist prompt
+- [ ] Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs
+- [ ] Stage 10: Model panels: one model by default, "+" to add as many as fit
+- [ ] Stage 11: The council: consensus mode for 2 to N models
+- [ ] Stage 12: Speed pass (measured by the bench)
+- [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
+- [ ] v0.5: Video in the knowledge store
 
 Branch: `build/v0.4` (off `build/v0.3` once the owner accepts v0.3). Current stage pointer: **Stage 0**.
-GPU selection and placement get their own session with the owner; nothing here changes GPU behaviour
-beyond what Stage 9 needs to schedule local council members.
+This is a plan: nothing in it is built yet. The owner reviews it before Stage 0 starts.
 
 ---
 
@@ -29,19 +32,25 @@ beyond what Stage 9 needs to schedule local council members.
 
 "Improve the inference capabilities … there's a lot more I expected to do than is currently possible. A lot
 of the function doesn't work … enable true LLM inference and let the models act using their full
-capabilities." And: "I really want to expand on the consensus idea."
+capabilities." "I really want to expand on the consensus idea." "It's imperative I'm able to operate two
+local and two cloud." "I want to be able to keep adding a new model if I have extra GPUs."
 
-Owner's answers that set the scope:
+## Hard requirements
 
-- He runs **build/v0.3 from source** on his PC (2 × RTX 3090 + RTX 4070, models on NVMe).
-- Slow today: startup and general inference. **Model reloads on each launch are accepted**: VRAM is freed
-  on close by choice; "if I'm done with my session, I'm done". No keep-loaded mode, and reload time on a
-  new session is not a defect to fix.
-- Wanted, all of: **free chat and follow-ups**, **models see pages and figures**, **live tokens and
-  thinking**, **more tools and web**, a **debug log panel** with two streams, a **models page built from
-  model panels**, and a **council** of 2 to N local and cloud models.
-- Scope: **car-repair specialist, unlocked**. Not a general assistant, not an MCP host. Within car repair,
-  the models get full freedom and every tool that helps.
+- **R1 Two local + two cloud at the same time.** On the owner's PC (2 × RTX 3090; RTX 4070 not used by
+  choice), two local models and two cloud models run concurrently: in a council, as researcher + checkers,
+  or side by side. Pass/fail in the bench (Stage 1 onwards) and in acceptance.
+- **R2 Scales with the hardware.** Nothing counts models or GPUs in code. Every extra GPU allows another
+  local model; cloud members are limited only by keys, rate limits and cost. Design target: **6 GPUs and 8
+  models running at once** (local + cloud), tested with simulated GPU inventories of 1, 2, 4 and 6 cards.
+  When a model can't start right now, the UI says why (queued behind another model, needs a swap, won't fit).
+- **R3 The GUI stays.** It works well and is not redesigned. It only gains what the owner asked for: logs
+  panel, live answer/thinking/Stop, model panels, council progress.
+- **R4 The rules live in the app**, not in any harness: citations must be pages the model opened; values
+  and corrections need word-for-word quotes; web only when switched on; step-card schema.
+- **R5 Local-first.** VRAM is freed on close by choice; reloading models on a new session is accepted
+  ("if I'm done with my session, I'm done"), so reload time on a new session is not a defect.
+- **Scope:** car-repair specialist, unlocked. Not a general assistant, not an MCP host.
 
 ## What the audit found (build/v0.3 at c0fb08e)
 
@@ -51,116 +60,123 @@ models can do. Every row below was checked in the code:
 
 | # | Limit today | Where | Effect for the owner |
 |---|---|---|---|
-| A1 | **No real model has ever run the answer path the UI uses** (`Core.ask(structured=True)`, step cards). v0.3 stages were verified with a scripted fake model; the "real-model check" lines in the v0.3 progress log are still pending. The only real-model run is the CI engine selftest: one plain-text question to `qwen3:0.6b`, on tags or by request. | ROADMAP-v0.3 progress log, `tests/conftest.py` `ScriptedModel`, `_engine_selftest_body` | Unknown failure modes with Qwen/gpt-oss on the real PC: the most likely source of "a lot doesn't work". |
-| A2 | The model must write the **whole answer as one big JSON object inside the `final_answer` tool call** (steps, pages, kit, fasteners, detail rows). | `STRUCTURED_PROMPT`, `parse_answer()` | Long nested JSON inside a tool-call argument is a known weak spot for local models (broken or double-encoded JSON); when it breaks, `parse_answer` falls back to a flat "Answer" blob. Every answer spends tokens on JSON instead of reasoning. Stage 1 measures how often this happens on the owner's models. |
-| A3 | **Thinking is thrown away.** smolagents' LiteLLM streaming yields only `content` and tool-call deltas, not `reasoning_content`. | smolagents `LiteLLMModel.generate_stream` | No live reasoning; long silent waits. |
-| A4 | **No token streaming to the UI.** The app runs `agent.run(stream=True)` but only forwards tool calls and the final answer. Events are `step`, `answer`, `error`. | `Core.ask`, `ChatRun`, `ui/app.js` `realAsk` | Nothing on screen until the whole answer is done; no Stop button. |
-| A5 | **Tool images never reach the model.** When a smolagents tool returns an image, `ToolCallingAgent` stores it in `agent.state` and tells the model "Stored 'image.png' in memory". | smolagents `agents.py` (tool result handling) | A vision model can't look at a manual page or figure. It only gets OCR text from `read_page` (capped at 6,000 characters). |
-| A6 | **Three tools only**: `search_manuals`, `read_page`, `list_manuals`. Web search exists but runs *after* the answer as "web extras", outside the model's control. | `build_agent()`, `web_extras()` | The model can't look things up, calculate, convert units, remember the car, or zoom into a figure. |
-| A7 | **Step budget 6 (8 for step cards)**, fixed. | `build_agent()` | Multi-page jobs run out of steps; smolagents then forces an answer from whatever it has. |
-| A8 | **Routing by regex** (`OBD_CODE`, `THOROUGH_RE`, `QUICK_RE`) picks Quick or Thorough before the model sees the question. | `route()` | Wrong model for many questions; neither model can hand the question to the other. |
-| A9 | **Follow-ups are fragile.** They ride on smolagents' memory, which carries every earlier tool output and the big answer JSON, so context fills fast. At 85 % (or when the answer mode changes) the agent is rebuilt and only `(question[-300:], title + intro[:200])` pairs survive, summarised. | `Core.ask`, `_summarise()` | After a few turns "what torque for that one?" loses what "that" was. |
-| A10 | **No speed numbers per answer.** No time to first token, tokens/s or step count is shown or logged per answer (startup timings were added in c0fb08e). | none | Can't tell slow generation from too many steps. |
-| A11 | Vision exists only as side features (`vision_box` for orange rings, photo attachments), outside the agent loop. | `vision_box()`, `locate_part()`, `_task_for()` | The model can't decide to look closer. |
-| A12 | **The two models never talk to each other.** Consensus: both models answer separately; Python (`diff_answers`) compares the two JSON answers and flags only numbers with the same unit that differ (35 Nm vs 25 Nm). Different procedures, missing steps, part names or conclusions are never compared. Each flagged number goes to a fixed ballot (`DEBATE_PROMPT`): "Version 1 / Version 2", the two cited pages (3,000 characters each), reply `{"keep": 1 or 2, "quote": …}`; a vote counts only with a word-for-word quote; 3 rounds, then a "Models disagree" chip. No tools, no re-research, no discussion, no confidence. Review: one prompt, corrections applied only with a verbatim quote. | `_two_answers`, `diff_answers`, `_debate`, `vote_supported`, `_review` | Most disagreements are invisible to the check; the "debate" is a ballot, not a conversation; silent while it runs. |
-| A13 | **LiteLLM sits in every model call**, local too: the app sends `ollama_chat/<model>` to LiteLLM, which forwards it to the engine (`/api/chat` on 11435). Its import takes **7.6 s** in the Windows build (measured in CI run 46580324132; now done in the background at launch). | `build_model()` | Start-up cost, a large dependency, and the layer that drops thinking (A3). |
-| A14 | **Logging is a raw print stream.** The installed exe appends every run to one `logs\app.log` forever (no sessions, no rotation, no levels). Run from source, there is **no log file at all**: output goes to the terminal. No record of prompts, responses, tool calls or tokens. | `_ensure_std_streams()` | Nothing to debug "it doesn't work" with. |
+| A1 | **No real model has ever run the answer path the UI uses** (`Core.ask(structured=True)`, step cards). v0.3 stages were verified with a scripted fake model; the "real-model check" lines in the v0.3 progress log are still pending. The only real-model run is the CI engine selftest: one plain-text question to `qwen3:0.6b`, on tags or by request. | ROADMAP-v0.3 progress log, `tests/conftest.py` `ScriptedModel`, `_engine_selftest_body` | Unknown failure modes with real models on the owner's PC: the most likely source of "a lot doesn't work". |
+| A2 | The model must write the **whole answer as one big JSON object inside the `final_answer` tool call**. | `STRUCTURED_PROMPT`, `parse_answer()` | Long nested JSON in a tool-call argument is a known weak spot for local models; when it breaks, `parse_answer` falls back to a flat "Answer" blob. Stage 1 measures how often. |
+| A3 | **Thinking is thrown away.** smolagents' LiteLLM streaming yields no `reasoning_content`. | smolagents `LiteLLMModel.generate_stream` | No live reasoning; long silent waits. |
+| A4 | **No token streaming to the UI**; events are only `step`, `answer`, `error`; no Stop. | `Core.ask`, `ChatRun`, `ui/app.js` `realAsk` | Nothing on screen until the whole answer is done. |
+| A5 | **Tool images never reach the model**: smolagents stores them in `agent.state` and tells the model "Stored 'image.png' in memory". | smolagents `agents.py` | A vision model can't look at a manual page or figure. |
+| A6 | **Three tools only**; web search runs *after* the answer, outside the model's control. | `build_agent()`, `web_extras()` | No look-ups, maths, unit conversion, vehicle memory or zoom. |
+| A7 | **Step budget 6 (8 for step cards)**, fixed. | `build_agent()` | Multi-page jobs run out of steps. |
+| A8 | **Routing by regex** picks Quick or Thorough before the model sees the question. | `route()` | Wrong model for many questions. |
+| A9 | **Follow-ups are fragile**: smolagents memory fills with tool output and answer JSON; on rebuild only `(question[-300:], title + intro[:200])` pairs survive. | `Core.ask`, `_summarise()` | "What torque for that one?" loses what "that" was. |
+| A10 | **No speed numbers per answer** (start-up timings added in c0fb08e). | none | Can't tell slow generation from too many steps. |
+| A11 | Vision only as side features (`vision_box`, photo attachments). | `vision_box()`, `locate_part()` | The model can't decide to look closer. |
+| A12 | **The two models never talk.** Python diffs two JSON answers on same-unit numbers only; each difference goes to a fixed "keep 1 or 2" ballot with a verbatim quote; 3 rounds; no tools, no re-research. | `_two_answers`, `diff_answers`, `_debate`, `_review` | Most disagreements are invisible; silent while it runs. |
+| A13 | **LiteLLM sits in every model call**, local too (`ollama_chat/<model>` → engine). Import **7.6 s** in the Windows build (CI run 46580324132; now warmed in the background). | `build_model()` | Start-up cost, big dependency, drops thinking. |
+| A14 | **Logging is a raw print stream**: one ever-growing `app.log` from the exe; **no file at all** from source. | `_ensure_std_streams()` | Nothing to debug "it doesn't work" with. |
+| A15 | **One engine instance for all GPUs** (`CUDA_VISIBLE_DEVICES` = the ticked set); Ollama places models itself. | `resolve_gpus()`, `Engine.env()` | No way to pin a model to a card or plan N models on M GPUs. |
 
 Things that are fine and stay: the library (SQLite + BM25 + bge-small + RRF), OCR, the page and figure
-service (`render_page_jpeg`, `figure_boxes`, `parse_legend`, `find_figure`, `locate_part`), the engine
-(renamed Ollama on 11435, GPU selection, Job Objects), cloud keys in Credential Manager, the HTML UI, the
-server and SSE, and the packaging. The verbatim-quote rule (`_quoted`) is kept and reused by the council.
+service, the engine manager (renamed Ollama on 11435, GPU detection, Job Objects), cloud keys in
+Credential Manager, the HTML UI, the server and SSE, the packaging, and the verbatim-quote rule (`_quoted`).
 
 ## What stays and what swaps
 
 ```
 GUI (ui/: unchanged; only the additions the owner asked for)
-  │  local HTTP API + SSE events (/api/*)          ← stays
-Core: the app's rules ("laws")                      ← stays
-  citations must be pages the model opened · word-for-word quote checks · web only when switched on ·
-  step-card schema · library/search · page & figure service · engine · settings · logs
+  │  local HTTP API + SSE events (/api/*)
+Core: the rules · library / knowledge store · page & figure service · settings · logs
+      placement manager (GPUs, VRAM, queue) · council orchestrator · tool registry
   │  AgentLoop contract: run(question, history, model, tools) → events
   │  (delta · thinking · tool_start/tool_end · usage · stats · budget · answer · error)
-Harness: the agent loop + model calls               ← the only part that swaps (D1)
+Harness adapter: own loop (default) │ Strands (challenger)          ← swappable (D1′)
+  │  Backend contract: chat(messages, tools, think, images, format, options) → deltas
+Backends: Ollama native /api/chat │ llama.cpp llama-server │ OpenAI │ Anthropic │ Gemini   ← add more freely
   │
-Models: engine (Ollama, local GPUs) · OpenAI · Anthropic · Gemini
+Engines: one or more headless Ollama / llama.cpp processes, managed by Core (E1)
 ```
 
-The harness swap needs **no GUI change**: the GUI talks to Core, never to the harness. The GUI only
-gains what the owner asked for (logs panel, model panels, live answer/thinking/Stop, council progress), in
-its current style. The rules move with Core: they are tools, prompts and checks that any harness calls.
+The GUI talks only to Core. Core, the tools, the council and the placement manager never import a
+harness library. Tools are plain Core functions with JSON schemas that return evidence objects (source
+id, page, quote span, image refs). The rules are enforced in Core after every model turn, never trusted
+to a harness.
 
-## Decisions (owner to confirm; recommended choice first)
+## Harness candidates reviewed (2026-12-01)
 
-- **D1 Harness.** Two of the blockers are inside smolagents (A3 thinking dropped, A5 tool images
-  never shown); the rest (A2, A6–A9, A12) are this app's own choices and get fixed whatever harness runs.
-  Candidates, checked 2026-12-01:
-  - **(a) Strands Agents SDK** (AWS, Apache-2.0; the owner's fork `walladanger/Strands-harness`). Gives a
-    maintained loop, tool registry, streaming events, hooks (feed the Models log), structured output,
-    conversation management, and native Anthropic/OpenAI/Gemini providers with reasoning. Its Ollama
-    provider streams thinking (upstream main) and sends tool images, but never sends Ollama's `think`
-    switch and doesn't manage `num_ctx` (a ~30-line subclass adds both). Costs: core dependencies include
-    boto3/botocore, MCP and OpenTelemetry (bigger installer, slower import); its Swarm/Graph don't
-    implement the council, which is written here either way. The "Strands harness" package
-    (`create_harness`) is a general work agent (files, todos, sub-agents) and isn't needed.
-  - **(b) SmolAgent's own loop** (~400 lines) on Ollama's native `/api/chat` plus three small cloud
-    adapters. Lightest and exact, but the provider code is ours to maintain.
-  - **(c) Keep smolagents** and patch its internals for A3/A5 (fragile across releases).
-  - **(d) The owner's DeepSeek harness**: not visible from this session (repo access not granted);
-    evaluate once access is given.
-  *Recommended:* build the **AgentLoop contract** first (Stage 2 step 1–2), implement it on **(a)
-  Strands** with the Ollama subclass, and keep **(b)** as the fallback behind the same contract. Stage 2
-  is done only if the bench shows on the owner's PC: thinking streamed and switchable, a page image
-  actually seen by his vision model, start-up no slower than today, every bench case at least as good as
-  baseline. **smolagents and LiteLLM are removed** in either case (no 7.6 s import; Strands has its own
-  Anthropic/OpenAI/Gemini providers).
-- **D2 Answer format.** *Recommended:* the model answers in Markdown with citations, streamed. When the
-  answer is a procedure or a diagnosis, a second short call with **structured outputs** (`format` = the
-  step-card JSON schema, so the JSON is always valid) turns it into step cards while the owner is already
-  reading the streamed text. Citations are checked against the pages the model actually opened (as now).
-  *Alternative:* the model calls a `show_steps` tool with the schema.
-- **D3 Step budget.** *Recommended:* 24 tool rounds per answer, shown in the UI; when the budget runs out
-  the model is asked for its best answer and the UI offers **Keep going**.
-- **D4 Thinking.** *Recommended:* streamed into a collapsible "Thinking" panel above the answer, collapsed
-  once the answer starts; kept in the chat file and the Models log; never sent back to the model on later
-  turns (saves context).
-- **D5 Web.** *Recommended:* `web_search` and `fetch_page` are offered to the model **only while a Web
-  switch is on**, so "both off = never goes online" still holds. Web facts are marked as web, never as
-  manual.
-- **D6 Log exports.** *Recommended:* Markdown, PDF, Word (.docx), Excel (.xlsx), CSV, HTML, plain text
-  and JSON Lines. PDF through PyMuPDF (already bundled); .docx and .xlsx need two small pure-Python
-  packages (`python-docx`, `openpyxl`).
-- **C1 Council agreement (3+ members).** *Recommended:* a claim is settled by evidence, not headcount:
-  it stands when it has a word-for-word manual quote and no member has an unanswered contradicting quote.
-  Headcount only breaks ties between two quoted versions. *Alternative:* every member must confirm every
-  claim (unanimous).
-- **C2 Council final answer.** *Recommended:* written by the member whose answer had the most claims
-  confirmed by others, using only settled claims, and marked "agreed by N of N". *Alternative:* a chosen
-  chair model writes it.
-- **C3 Council timing.** *Recommended:* each debate round gets a time budget (default 3 minutes) and a
-  tool budget (default 8 calls per member); the progress panel shows both counting down.
-- **C4 Anonymous review.** *Recommended:* members see each other as "Answer A/B/C", never model names,
-  during review and debate (names shown to the owner only).
+Deep research report (in this conversation, "SmolAgent v0.4 Harness Decision and Upgrade Plan") plus
+source reading of Strands, DeepSeek Harness, ProofAgent, Syrin and Hive.
+
+| Candidate | What it actually is | Verdict for SmolAgent |
+|---|---|---|
+| **Own loop** | ~400 lines on Ollama native `/api/chat` + three cloud adapters | **Default.** Every Ollama control guaranteed; no added dependencies. |
+| **Strands SDK** (AWS, Apache-2.0; owner's fork `Strands-harness`) | Maintained loop, hooks, structured output, native Anthropic/OpenAI/Gemini | **Challenger in Stage 2.** Ollama thinking streams since PR #6295 (19 Nov 2026) but no `think` switch; agent-level structured output uses a forced tool call, not Ollama `format`; core deps include boto3/botocore, MCP, OpenTelemetry. |
+| **LangGraph / LangChain** | Graph runtime with checkpoints; large RAG ecosystem; `ChatOllama` uses the native Ollama client (reasoning flag, `format`) | Third bake-off candidate **only if both fail**. SmolAgent's retrieval is already custom and page-grounded, so LangChain's generic retrievers would replace tuned parts, not add ability. Heaviest dependency stack. |
+| **Deep Agents** (LangChain) | Opinionated coding/research agent on LangGraph (planner, virtual filesystem, sub-agents) | Not needed: its middleware would be switched off. |
+| **DeepSeek Harness** (owner's fork) | TypeScript/Node, everything-is-a-plugin (Cordis), developer preview; Python SDK drives a Node subprocess over JSON-RPC; local models via OpenAI-compatible `/v1` | Not embedded: second runtime, own web UI, `/v1` ignores `think:false`. Ideas borrowed: compaction, token meter, plugin boundary. |
+| **ProofAgent Harness** | A jury that **grades another agent's transcripts** (metrics, traps); deterministic no-LLM consensus with blind Delphi re-vote and debate only on split items; LangGraph + LangChain + LiteLLM | Not a runtime. Its jury pattern is ported into the council (Stage 11) as a **research jury**; optional red-team tool for the bench (dev only). |
+| **Syrin** | Python agent kit; "consensus" swarm = vote on whole answer texts (majority/unanimous/weighted); Ollama via LiteLLM; last commit May 2026 | Not used. Budget objects with an exceed policy are borrowed. |
+| **Hive** (Aden) | Platform whose "queen" generates and evolves agent graphs; own dashboard; LiteLLM pinned | Rejected: self-rewriting graphs vs rules in Core. |
+| **smolagents** (current) | See A3–A9, A13 | Removed in Stage 2. |
+
+## Decisions
+
+Rulings (owner, 2026-12-01):
+
+- **D1′ Harness. Ruling:** own loop is the default; Strands is the challenger; both implement the
+  AgentLoop contract; the Stage 2 bake-off on the owner's PC picks the default with the scorecard below.
+  smolagents and LiteLLM are removed either way. The losing adapter is deleted unless it brings something
+  the winner lacks (then it stays for that only, e.g. cloud-only).
+- **E1 Local engines. Ruling:** Ollama, llama.cpp, **or both at once**; the user picks per model.
+  Both-at-once relies on the placement manager (Stage 9) to keep the two engines from fighting over VRAM.
+
+Recommended, waiting for the owner (recommended choice first):
+
+- **D2 Answer format:** streamed Markdown with citations; procedures/diagnoses turned into step cards by a
+  second structured-output call (Ollama `format`, provider JSON schema), with a two-pass "answer, then
+  format" fallback for models that break schemas. *Alt:* a `show_steps` tool.
+- **D3 Step budget:** 24 tool rounds per answer, shown in the UI; **Keep going** when it runs out.
+- **D4 Thinking:** streamed into a collapsible Thinking panel; kept in the chat file and Models log; never
+  sent back to the model on later turns.
+- **D5 Web:** `web_search`/`fetch_page` offered only while a Web switch is on; web facts labelled as web.
+- **D6 Log exports:** Markdown, PDF (PyMuPDF), Word (`python-docx`), Excel (`openpyxl`), CSV, HTML, text,
+  JSON Lines.
+- **C1 Council tally:** done by code, never by a model. A claim is settled by evidence, not headcount;
+  weight = verified evidence × the model's measured reliability from the bench. *Alt:* unanimous.
+- **C2 Council final answer:** settled claims assembled by the member with the most verified claims; no
+  "chair" model synthesises over unresolved evidence.
+- **C3 Council budgets:** per round and per member (time, tool calls, tokens, cloud cost) with an exceed
+  policy: stop, warn, or switch that member to a cheaper model.
+- **C4 Anonymous review:** members see each other as Answer A/B/C…, never model names.
+- **C5 Debate seats:** every member researches and reviews; a member joins debates only if its bench
+  reliability is above a threshold. Owner decides whether local models may hold debate seats.
+- **C6 Split result:** after round 3, all surviving answers side by side; optionally also a non-binding
+  "most-evidenced" pick.
+- **C7 Default council size:** whatever panels the owner has set up (no cap); the UI shows an estimated
+  time and cloud cost before starting.
+- **K1 Knowledge store timing:** v0.4 Stage 7 (recommended) or v0.5 with video.
+- **K2 Data types** for the knowledge store: the owner lists the kinds of data he has (manuals, tables,
+  photos, notes, parts lists, wiring diagrams, video, …) at the start of Stage 7.
+- **B1 Bench set:** ~40 VW CC questions with known pages; the owner writes the answer keys.
+- **B2 Installer budget:** e.g. at most +40 MB and +0.5 s import for any new dependency.
+- **B3 ProofAgent red-team runs** against SmolAgent in the bench (dev only, never shipped).
 
 ---
 
 ## How to use this document
 
-Same rules as v0.3: work the stages in order; each lists goal, files, steps, tests, Done when. A stage is
-done when every Done-when line is true, `pytest` is green, the bench has been run (Stage 1 onwards), and
-the work is committed and pushed. Then tick the status board, move the pointer, add a progress-log line,
-commit `docs(roadmap): stage N done`, push. Record new calls under Decisions as `Ruling:` with the reason.
-Stop and ask only for something irreversible (user data, releases, pushing to `main`).
+Work the stages in order; each lists goal, files, steps, tests, Done when. A stage is done when every
+Done-when line is true, `pytest` is green, the bench has been run (Stage 1 onwards), and the work is
+committed and pushed. Then tick the status board, move the pointer, add a progress-log line, commit
+`docs(roadmap): stage N done`, push. Record new calls under Decisions as `Ruling:` with the reason. Stop and
+ask only for something irreversible (user data, releases, pushing to `main`).
 
 ## Conventions
 
 - Single-file Python stays: `app.py`. UI stays vanilla HTML/CSS/JS in `ui/`. No build step.
-- Python 3.12. Dependencies: **smolagents and LiteLLM are removed** in Stage 2; D1 (a) adds
-  `strands-agents[ollama,anthropic,openai,gemini]`; D6 adds `python-docx` and `openpyxl`.
-- Nothing outside the harness imports the harness library: Core, tools, council and GUI see only the
-  AgentLoop contract, so the harness can be swapped again without touching them.
-- Windows first; Linux CI must pass. Never hard-code GPUs (`detect_gpus()` + `resolve_gpus()`).
-- API keys never reach a log, an export or a chat file (redacted at the logger).
+- Python 3.12. smolagents and LiteLLM are removed in Stage 2. New dependencies only within B2.
+- Nothing outside the harness adapter imports a harness library.
+- Never hard-code models, engines or GPUs: everything comes from the placement manager (R2).
+- Windows first; Linux CI must pass. API keys never reach a log, an export or a chat file.
 - Every commit ends with the two trailer lines from the session's system reminder.
 - Owner preferences: terse updates, show working output, whole files never partial edits, ask at each
   important stage.
@@ -170,36 +186,29 @@ Stop and ask only for something irreversible (user data, releases, pushing to `m
 ## Stage 0: Logs panel: two telemetry streams, levels, location, exports  [ ]
 
 **Goal.** One place to see what the app and the models actually did, per session, at the detail the owner
-picks, exportable. Everything later (bench, new loop, council) reports into it.
+picks, exportable. Everything later reports into it.
 
-**Files.** `app.py` (LOGGING section: `Telemetry`; SERVER: `/api/logs/*`), `ui/index.html`, `ui/app.js`,
-`ui/app.css` (Settings → **Logs**, collapsible), `requirements.txt` (D6), `tests/test_logs.py`.
+**Files.** `app.py` (LOGGING: `Telemetry`; SERVER: `/api/logs/*`), `ui/*` (Settings → **Logs**,
+collapsible), `requirements.txt` (D6), `tests/test_logs.py`.
 
 **Steps.**
-1. Two streams, each its own JSON Lines file per session:
+1. Two streams, each a JSON Lines file per session:
    - **App**: start-up phases and timings, settings changes, indexing, engine start/stop/download, model
-     load/unload with times, server requests (method, path, status, ms), UI actions, warnings, errors with
-     tracebacks.
-   - **Models**: per request: model, provider, role, options (`num_ctx`, think), prompt and messages,
-     streamed reply, thinking, tool calls with arguments and results, images sent (as thumbnails/refs),
-     tokens in/out, time to first token, tokens/s, load time, errors; council messages (Stage 9).
-2. Levels per stream, chosen separately: **Off · Errors · Normal · Detailed · Everything**. Normal = one
-   line per event with timings; Detailed adds arguments and short results; Everything adds full prompts,
-   replies, thinking and tool output.
-3. Sessions: one folder per app run, `logs/<yyyy-mm-dd_hh-mm-ss>/app.jsonl` + `models.jsonl`. Keep the
-   last N sessions or N MB (setting). Works the same from source and from the exe (fixes A14). Stdout and
-   stderr still go to the console from source and into the App stream from the exe.
-4. **Save location**: folder picker in the panel (default `%LOCALAPPDATA%\SmolAgent\logs`), moved
-   safely when changed.
-5. Panel: session list (newest first, size, duration); a viewer with stream tabs, level filter, text
-   search, live tail for the current session; **Open folder**; **Clear old sessions**.
-6. **Export** a session or a filtered view (D6): Markdown, PDF, Word, Excel, CSV, HTML, text, JSON Lines.
-   Both streams in one export are merged by time with a stream column.
-7. Redaction: API keys, tokens and the per-run UI token are masked before anything is written.
+     load/unload with times and GPU, placement decisions and queue reasons, server requests, UI actions,
+     warnings, errors with tracebacks.
+   - **Models**: per request: model, engine/provider, role, options (`num_ctx`, think), messages, streamed
+     reply, thinking, tool calls with arguments and results, images sent (refs), tokens in/out, time to
+     first token, tokens/s, load time, errors; council claims, ballots, debate messages and yields.
+2. Levels per stream, chosen separately: **Off · Errors · Normal · Detailed · Everything**.
+3. One folder per app run: `logs/<yyyy-mm-dd_hh-mm-ss>/app.jsonl` + `models.jsonl`; keep the last N
+   sessions or N MB. Works the same from source and from the exe (fixes A14).
+4. **Save location** folder picker (default `%LOCALAPPDATA%\SmolAgent\logs`), moved safely when changed.
+5. Panel: session list; viewer with stream tabs, level filter, search, live tail; Open folder; Clear old.
+6. **Export** a session or a filtered view in every D6 format; both streams merged by time.
+7. Redaction of keys and tokens before anything is written.
 
-**Tests.** Levels filter what is written per stream; a session folder per run; retention deletes the
-oldest; location change moves files; each export format opens (PDF page count, .docx paragraphs, .xlsx
-rows, CSV header); a key set in settings never appears in any file.
+**Tests.** Levels per stream; session folders; retention; location move; every export format opens; a
+saved key never appears in any file.
 
 **Done when.** From source and from the exe, a session's App and Models logs appear in Settings → Logs
 and export to every format.
@@ -209,353 +218,285 @@ and export to every format.
 **Goal.** Know exactly what works with real models on the owner's PC, and how fast, before changing the
 harness. Every later stage is judged by this bench.
 
-**Files.** `app.py` (ENTRY: `--bench`; SERVER: `POST /api/bench`), `bench/questions.json`, `ui/app.js`
-(Settings → Engine → **Run benchmark**), `.github/workflows/build-windows.yml` (engine-smoke job),
+**Files.** `app.py` (`--bench`; `POST /api/bench`), `bench/questions.json`, `bench/fixtures/` (recorded
+cloud replies), `ui/app.js` (Settings → Engine → **Run benchmark**), CI engine-smoke job,
 `tests/test_bench.py`.
 
 **Steps.**
-1. `bench/questions.json`: about 20 cases over the owner's manuals, each with the question, mode,
-   expected manual/pages where known, and checks: brake pads (how-to), front caliper torque (look-up),
-   P0300 misfire (diagnosis), a two-turn follow-up ("…and the torque for the carrier?"), a photo question
-   (needs a vision model), a question the manuals don't cover, a long multi-manual job, and a few cases
-   with a known right answer that single models tend to get wrong (for the council in Stage 9). The owner
-   adds one case for **each function he found broken** (asked for at the start of this stage).
-2. `SmolAgent.exe --bench [--roles current|all-installed] [--cases …]`: runs the cases through the real
-   `Core.ask` and records per case, from the Models log (Stage 0): wall time, time to first token, model
-   load time, tool calls, steps, tokens in/out, tokens/s, answer kind, JSON parse success, citations
-   valid, cited pages actually opened, right/wrong where the answer is known, errors.
-3. Writes `bench/<date>.json` and a one-page `<date>.html` report (table + the answers) beside the logs,
-   opened when done. The Settings button runs the same thing with a progress bar.
-4. CI: the `engine-smoke` job runs `--bench --cases smoke` with `qwen3:0.6b` on CPU: catches harness
-   breakages that only a real model shows (tool-call format, thinking tags, streaming).
-5. Owner runs it once on build/v0.3 → `docs/bench/baseline-v0.3.md` (the numbers, and every failure
-   becomes a numbered issue in this file's progress log).
+1. Question set (B1): ~40 VW CC questions with known pages and owner-written answer keys: how-tos,
+   look-ups, diagnosis, follow-up chains, photo questions, questions the manuals don't cover, multi-manual
+   jobs, and known traps single models get wrong. One case per function the owner found broken.
+2. `--bench [--models …] [--cases …]` runs them through the real `Core.ask` and records from the Models
+   log: right/wrong, citations valid, cited pages opened, JSON parse success, wall time, time to first
+   token, load time, tool calls, tokens, tokens/s, VRAM per model, errors.
+3. **Concurrency case (R1):** two local models (one per 3090) and two cloud models answer at the same time;
+   records whether all four ran concurrently, per-model tokens/s under load, and VRAM.
+4. Report `bench/<date>.json` + one-page `.html` beside the logs; the Settings button runs the same.
+5. Cloud replies recorded once as fixtures so CI can replay them without keys or cost.
+6. CI runs the `smoke` cases with `qwen3:0.6b` on CPU.
+7. Optional (B3): a ProofAgent red-team run against SmolAgent, dev only.
+8. Owner runs it once on build/v0.3 → `docs/bench/baseline-v0.3.md`; each failure becomes a numbered issue.
 
-**Tests.** Bench runner with the fake Ollama (`tests/fake_ollama.py`): records times, counts tool calls,
-flags an invalid citation and a JSON parse failure; report file written.
+**Done when.** The owner's baseline report is committed, including the R1 concurrency result.
 
-**Done when.** The owner's baseline report is committed; every broken function he named has a bench case.
+## Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)  [ ]
 
-## Stage 2: The AgentLoop contract and the new harness (D1)  [ ]
+**Goal.** One agent loop behind a contract the app owns (D1′): streaming, thinking, tool images, timings,
+parallel tools, budgets, cancel. Pick the default adapter by measurement.
 
-**Goal.** One agent loop behind a contract the app owns (D1): streaming, thinking, tool images, timings,
-parallel tools, budgets, cancel. Same `Core.ask` events so the GUI keeps working during the switch.
-
-**Files.** `app.py` (AGENT, CORE, CLOUD), `tests/test_loop.py`, `tests/fake_ollama.py`, `tests/fake_cloud.py`.
+**Files.** `app.py` (AGENT, BACKENDS, CLOUD), `tests/test_loop.py`, `tests/fake_ollama.py`,
+`tests/fake_cloud.py`.
 
 **Steps.**
-1. The contract (owned by the app, no harness types leak out): `Backend.chat(messages, tools, think,
-   images, format, options, stream) -> Iterator[Delta]` where a `Delta` is `content` / `thinking` /
-   `tool_calls` / `done(usage, timings)`; `AgentLoop.run(...) -> Iterator[Event]` as in step 3.
-   - With D1 (a): the contract is implemented on Strands (`Agent` with the app's tools, hooks mapped to
-     events and the Models log, streaming via its async event iterator). Ollama goes through a subclass of
-     Strands' `OllamaModel` that adds `think` per request and always sends the model's `num_ctx` and
-     `keep_alive: -1` (a different `num_ctx` makes Ollama reload the model); it also moves tool images
-     to a following `role: user` message if the bench shows the owner's vision model ignores images on
-     tool messages. Cloud uses Strands' Anthropic/OpenAI/Gemini providers.
-   - With D1 (b): `OllamaBackend` on `POST /api/chat` (`stream`, `think`, `tools`, `keep_alive: -1`,
-     `options.num_ctx`, images as base64; reads `message.thinking`, `message.tool_calls`,
-     `prompt_eval_count/eval_count/*_duration`) and `OpenAIBackend`, `AnthropicBackend`, `GeminiBackend`
-     (streaming HTTPS with tools, images, reasoning and JSON-schema output). Keys from Credential Manager.
-2. `Tool` registry: name, description, JSON-schema parameters, `run(args, ctx) -> ToolResult(text,
-   images=[], refs=[])`, `needs_vision`, `needs_web`. Port `search_manuals`, `read_page`, `list_manuals`.
-   Tools are plain app functions; the harness adapter wraps them.
-3. `AgentLoop.run(question, history, model) -> Iterator[Event]`:
-   - builds messages (system prompt, compacted history, question, attachments);
-   - streams one model turn, forwarding `delta`/`thinking` events;
-   - runs the turn's tool calls **in parallel** (thread pool, max 4), forwards `tool_start`/`tool_end`;
-   - feeds results back (text as `role: tool`; images where the model's chat template shows them: on the
-     tool message, or a following `role: user` message; the bench checks which works per model);
-   - stops on a turn with no tool calls (that text is the answer), on the budget (D3: asks once for the
-     best answer, emits `budget`), or on **cancel** (an event flag checked between deltas; the HTTP stream
-     is closed);
-   - emits `usage` per turn and a final `stats` (time to first token, total, tokens/s, tool calls, load);
-   - writes every request and reply to the Models log at its level.
-4. Text-format tool calls: some models put a tool call in the text (`<tool_call>{…}</tool_call>`, bare
-   JSON). Parse those as a fallback, so a model with a weak template still works.
-5. Switch `Core.ask` and the existing review/consensus paths to `AgentLoop`. Keep `Event` kinds
-   `step`/`answer`/`error` so the v0.3 UI still works; add `delta`, `thinking`, `tool_start`,
-   `tool_end`, `usage`, `stats`, `budget`. Remove smolagents and LiteLLM (requirements, spec hidden
-   imports, warm-up, selftest) once nothing imports them.
-6. `ChatSession` keeps the real message list (tool results compacted to a summary line after the turn,
-   thinking dropped), not `(question, title)` pairs.
+1. Freeze the contracts first: `Backend.chat(messages, tools, think, images, format, options, stream) ->
+   Iterator[Delta]` (`content` / `thinking` / `tool_calls` / `done(usage, timings)`) and
+   `AgentLoop.run(question, history, model, tools) -> Iterator[Event]`.
+2. Backends: `OllamaBackend` on native `/api/chat` (`think`, `tools`, `keep_alive: -1`, `options.num_ctx`
+   on every request, images, `format`; reads `message.thinking`, `tool_calls`, timings), and
+   `OpenAIBackend`, `AnthropicBackend`, `GeminiBackend` (streaming, tools, images, reasoning, JSON schema).
+   Thin: only what SmolAgent uses; each covered by recorded-fixture tests.
+3. Tool registry: name, description, JSON schema, `run(args, ctx) -> ToolResult(text, images, refs)`,
+   `needs_vision`, `needs_web`. Port `search_manuals`, `read_page`, `list_manuals`.
+4. **Own-loop adapter**: streams turns; runs a turn's tool calls in parallel (max 4); feeds results back
+   (images on the tool message or a following user message, per model, decided by the bench); stops on no
+   tool calls, budget (D3) or cancel; emits `usage`/`stats`; writes everything to the Models log; parses
+   text-format tool calls (`<tool_call>…`, bare JSON) as a fallback.
+5. **Strands adapter**: `Agent` with the same tools; hooks mapped to contract events and the Models log;
+   Ollama through a subclass of `OllamaModel` adding `think` and `num_ctx`; cloud through Strands'
+   providers.
+6. **Bake-off scorecard** on the owner's PC with the Stage 1 bench: Ollama thinking on/off verified on the
+   wire; `num_ctx` set per request; tool-image round trip seen by his vision model; schema-valid step
+   cards; time to first token; Stop latency; added installer MB and import seconds; adapter lines of code;
+   bench correctness; R1 concurrency. Record the ruling here; delete the loser per D1′.
+7. Switch `Core.ask` and the old review/consensus paths to the AgentLoop; keep `step`/`answer`/`error`
+   events for the v0.3 UI; add the new ones. Remove smolagents and LiteLLM.
+8. `ChatSession` keeps the real message list (tool results compacted after the turn, thinking dropped).
 
-**Tests.** Fake Ollama streams content, thinking and tool calls (including two calls in one turn and a
-text-format call); images reach the next request; budget stop; cancel stops mid-stream; `num_ctx` is on
-every request; each cloud adapter maps text, thinking, tool calls and usage from recorded streams.
-Bench: no case worse than baseline.
-
-**Done when.** All answers go through `AgentLoop`; smolagents and LiteLLM are gone; the bench on the
-owner's PC shows thinking streamed and switchable, a page image actually seen by his vision model,
-exact tokens/s per answer, start-up no slower than today, and no case worse than baseline. If the
-Strands implementation misses any of these, the (b) implementation replaces it behind the same contract.
+**Done when.** All answers go through the AgentLoop; the default adapter is chosen by the scorecard;
+smolagents and LiteLLM are gone; no bench case worse than baseline.
 
 ## Stage 3: Live answers: tokens, thinking, tool activity, Stop  [ ]
 
-**Goal.** The owner sees the model work as it happens.
+1. `delta` events render Markdown as it arrives; citations become page links as they appear.
+2. `thinking` streams into a collapsible Thinking panel (D4), collapsed when the answer starts.
+3. Tool timeline under the bubble ("Searching … 8 hits", "Reading Brake_System.pdf p.40") with times.
+4. **Stop** (button and Esc) cancels the stream and tools within 1 s; the partial answer is kept, marked
+   "stopped".
+5. Footer per answer: model, engine/GPU, total time, time to first token, tokens/s, tool calls, load time.
+6. Budget reached → **Keep going**.
 
-**Files.** `ui/app.js`, `ui/app.css`, `ui/index.html`, `app.py` (SERVER: `/api/stop`), tests.
-
-**Steps.**
-1. SSE `delta` events append to the answer bubble and render Markdown incrementally (headings, lists,
-   tables, code; citations `(File.pdf, p.N)` become page links as they appear).
-2. `thinking` events stream into a collapsible **Thinking** panel (D4), collapsed when answer text starts;
-   "Thought for 14 s" label.
-3. Tool timeline under the bubble: "Searching *front caliper bolt torque*… 8 hits", "Reading
-   Brake_System.pdf p.40", "Looking at figure 3 on p.40" (Stage 5), each with its time.
-4. **Stop** button (Esc also) → `POST /api/stop` → the loop's cancel flag; the partial answer is kept and
-   marked "stopped".
-5. Footer per answer: model, total time, time to first token, tokens/s, tool calls, load time
-   (only when a load happened).
-6. Budget reached → **Keep going** button (continues the same turn with a fresh budget).
-
-**Tests.** Server: stop ends the run and keeps partial text; events order. UI: demo mode replays a
-recorded event stream (deltas, thinking, tools) so it can be checked without a GPU.
-
-**Done when.** First words appear on screen while the model is still writing; Stop works mid-answer.
+**Done when.** First words appear while the model is still writing; Stop works within 1 s.
 
 ## Stage 4: Free chat and follow-ups; step cards on demand  [ ]
 
-**Goal.** Talk to the models normally. Step cards appear when the answer is a job, without forcing every
-answer into JSON (D2).
+1. Default answer = streamed Markdown with citations; the model may explain, ask back or disagree.
+2. Step cards via structured output (D2); `parse_answer`'s page checks still apply; "Show as text" toggle.
+3. Follow-ups use the real message history; summarise oldest turns in the background past 70 % of context.
+4. The regex router goes; which model answers is set by the model panels (Stage 10).
 
-**Files.** `app.py` (prompt, `cards_from_answer()`, `ChatSession`), `ui/app.js`, tests.
-
-**Steps.**
-1. Default answer = streamed Markdown with citations. The model can answer, explain, ask back ("Which
-   engine code, CCZA or CDAA?"), or disagree.
-2. After a how-to or diagnosis answer: `cards_from_answer(markdown, pages_read)` runs a structured-output
-   call (`format` = the step-card schema from today's `STRUCTURED_PROMPT`, temperature 0). Output is
-   always valid JSON; `parse_answer`'s checks (pages exist, page opened or "unverified") still apply. The
-   UI swaps the streamed text for step cards when they arrive, with a "Show as text" toggle.
-3. Follow-ups use the real message history (Stage 2 step 6). "That", "it", "the other side" resolve
-   because the earlier tool results and answer are in context (compacted).
-4. Context: when the history passes 70 % of `num_ctx`, the oldest turns are summarised in the background
-   between turns (not in the middle of the owner's next question).
-5. Routing: the regex router (A8) goes. Which model answers is decided by the model panels (Stage 8).
-
-**Tests.** Schema pass returns cards from a markdown answer (fake Ollama checks `format` is sent); a
-follow-up's request contains the earlier turn; a clarifying question ends the turn without cards.
-
-**Done when.** Bench: follow-up case passes, JSON parse failures = 0, how-to answers still get cards.
+**Done when.** Bench: follow-up chains pass; ≥ 95 % schema-valid step cards; how-tos still get cards.
 
 ## Stage 5: Vision: models see manual pages, figures and photos  [ ]
 
-**Goal.** A vision-capable model looks at the real page and figures, decides where to look closer, and
-places the orange markup itself.
+1. `view_page`, `view_figure` (crop + legend), `zoom` return images to vision-capable models only.
+2. `mark_part` lets the model place the orange ring itself; the locator stays for text-only models.
+3. Image budget per turn (default 4); older images replaced by a placeholder line.
+4. Photo attachments compared against manual figures.
 
-**Files.** `app.py` (tools, page service), `ui/app.js` (markup from tool results), tests.
-
-**Steps.**
-1. `view_page(file, page)`: the rendered page as a JPEG (long side 1,600 px) plus its OCR text. Only
-   offered when the model has the `vision` capability (`/api/show`, or the cloud model's spec);
-   otherwise `read_page` text only.
-2. `view_figure(file, page, figure)`: the figure crop from `figure_boxes()` at 2× with its legend
-   (`parse_legend()`); `zoom(file, page, x, y, w, h)` for any region (fractions of the page).
-3. `mark_part(file, page, x, y, w, h, note)`: the model's own box for the orange ring. Replaces the
-   separate `vision_box` call when the answering model can see; the arrow/legend locator stays as the
-   fallback for text-only models.
-4. Image budget per turn (default 4 images, older images in history replaced by "[image of p.40 shown
-   earlier]") so context doesn't fill with pixels.
-5. Photo attachments go to the vision model with the instruction to compare against manual figures via
-   `view_figure`.
-
-**Tests.** Images arrive on the request after `view_page`; non-vision model isn't offered the tool;
-budget replaces old images; `mark_part` boxes reach the step's markup data.
-
-**Done when.** Bench photo case passes with the owner's vision model; markup on the brake-pad case comes
-from `mark_part`.
+**Done when.** Bench: a torque value shown only in a figure is read correctly; the photo case passes.
 
 ## Stage 6: More tools  [ ]
 
-**Goal.** Everything a repair specialist would reach for, chosen by the model.
+1. Web (D5): `web_search`, `fetch_page` (robots check, private-address guard on every redirect).
+2. `calculate`: safe arithmetic and unit conversion (Nm/lb-ft, bar/psi, °C/°F, mm/in, L/qt).
+3. Vehicle notes: `remember`/`recall`, per car, confirmed by the owner, editable in Settings.
+4. Manual tools: manual filter on search, `read_pages`, exact-phrase `find_in_manual`, `table` extraction.
+5. Settings → Tools: on/off per tool.
+
+**Done when.** Bench cases for web tips, unit conversion and remembered engine code pass; web tools are
+absent from the schema while Web is off.
+
+## Stage 7: Knowledge store v1: a database behind the tools (video-ready)  [ ]
+
+**Goal.** The owner's car-repair information lives in a database that grows (several data types, video
+later), behind the same tools, so no harness or council code changes when the data does.
 
 **Steps.**
-1. Web (D5): `web_search(query)` (existing `WebSearch`: DuckDuckGo or Brave) and `fetch_page(url)`
-   (existing `WebSearch.fetch` with its robots check, text extracted, 8,000 characters). Add a guard that
-   refuses private, loopback and link-local addresses (after DNS resolution and on every redirect), since
-   the model now chooses the URLs. Answers mark web facts as web. "Web extras" becomes a prompt hint
-   instead of a separate pipeline.
-2. `calculate(expression)`: safe arithmetic (AST whitelist) and unit conversion (Nm/lb-ft/in-lb, bar/psi,
-   °C/°F, mm/in, L/qt), so torque and capacity conversions are exact.
-3. Vehicle notes: `remember(fact)` / `recall()`: per-car facts the owner confirms (VIN, engine and gearbox
-   codes, mileage, jobs done, parts fitted) in `%LOCALAPPDATA%\SmolAgent\vehicles\<name>.json`, shown and
-   editable in Settings; injected at the top of every chat. The model asks before saving.
-4. Manual tools: `search_manuals(query, manual=None, k)` with a manual filter; `read_pages(file, from, to)`
-   for runs of pages; `find_in_manual(file, text)` exact-phrase search; `table(file, page)` returns a page's
-   torque/fastener tables as rows (PyMuPDF `find_tables`).
-5. Tool availability shown in Settings → Tools (on/off per tool), so the owner can see and limit what the
-   model may do.
+1. Start with K2: the owner's list of data types and expected sizes.
+2. SQLite stays the system of record. Typed tables: documents → pages → regions (text, figure, table);
+   procedures and steps; specs (values with units, torque, capacities); parts; vehicle notes; photos and
+   media. Every row has a stable **evidence id** and a renderable source (page crop, photo, later a video
+   segment with keyframe).
+3. The hybrid index (BM25 + embeddings + RRF) moves onto the store; choose a vector index that scales to
+   the owner's expected size (measured in this stage).
+4. Tools become store tools: `search(query, types, vehicle)`, `open(evidence_id)` → text + image,
+   `get_table`, `get_spec`, `notes.read/write`; the quote rule works on any evidence id.
+5. Importers: the existing PDF library migrates without re-indexing from scratch where possible; new types
+   get importers as the owner adds them.
 
-**Tests.** Each tool with fixtures; web tools absent while both Web switches are off; calculator rejects
-non-arithmetic; notes survive a restart.
+**Done when.** All existing tools run on the store with no harness change; citations point at evidence
+ids that render in the GUI.
 
-**Done when.** Bench cases for web tips, unit conversion and remembered engine code pass.
+## Stage 8: Model profiles and the unlocked specialist prompt  [ ]
 
-## Stage 7: Model profiles and the unlocked specialist prompt  [ ]
+1. Profiles from the engine (capabilities, context length, family, template), cloud specs, and the bench:
+   think default and switch style, sampling, useful context, KV type, vision flag, **measured VRAM**,
+   **tool-call reliability** and **council reliability** scores.
+2. System prompt: VW/Audi-literate specialist; manuals/store are the authority and always cited; general
+   knowledge and web allowed and labelled; ask when ambiguous; use tools freely. Short and stable.
+3. Thinking per model and per question (owner toggle + "think harder" for diagnosis).
 
-**Goal.** Each model runs with settings that suit it, under a prompt that frees it to work like an expert.
+**Done when.** No model-specific failures on the bench for the owner's installed models.
 
-**Steps.**
-1. Profiles from `/api/show` (capabilities, context length, family, template) and the cloud model specs,
-   plus a small table of known families (Qwen3, gpt-oss, Gemma, Mistral, Llama, GPT, Claude, Gemini):
-   recommended temperature/top_p/top_k, how thinking is switched (`think: true/false` vs
-   `"low"|"medium"|"high"`), max useful context, tool-call reliability. Shown on each model panel
-   (Stage 8); overridable per model.
-2. System prompt rewrite: a VW/Audi-literate repair specialist; manuals are the authority for specs and
-   procedures and are always cited; general knowledge and web are allowed and labelled; ask when the car or
-   job is ambiguous; say plainly when the manuals don't cover something; use tools freely (search more than
-   once, open pages, look at figures). Kept short and stable (prefix caching, Stage 10).
-3. Thinking per model and per question: the owner's toggle plus an automatic "think harder" for diagnosis
-   and multi-system jobs.
+## Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs  [ ]
 
-**Done when.** Bench: no model-specific failures (thinking tags in answers, ignored tools, wrong
-think switch) on the owner's installed models.
+**Goal.** As many local models as the GPUs can hold, each placed deliberately, on either engine (E1),
+running in parallel with any number of cloud models (R1, R2). GPU defaults and preferences come from the
+owner's separate GPU session; this stage builds the machinery.
 
-## Stage 8: Model panels: one model by default, "+" to add more, purposes  [ ]
-
-**Goal.** The owner's layout for Settings → Models → Custom (2026-12-01): start with one model that does
-everything; add more with "+"; give them purposes; switch on consensus.
-
-**Files.** `ui/index.html`, `ui/app.js`, `ui/app.css`, `app.py` (SETTINGS: `models: list[ModelSlot]`,
-migration from Thorough/Quick/check_model), tests.
+**Files.** `app.py` (ENGINE: `EnginePool`, `LlamaCppEngine`; PLACEMENT: `Placement`, `plan_placement()`;
+BACKENDS: `LlamaCppBackend`), `ui/*` (placement shown on model panels), `tests/test_placement.py`.
 
 **Steps.**
-1. Default: **one open model panel**. Its **Load model** drop-down lists every usable model in two groups,
-   **Local** (installed in the engine, with size and fit badge) and **Cloud** (models of every provider
-   with a saved key), like most chat apps. That one model does everything: no checker, no routing.
-2. Under it, a **collapsed panel with a "+"**. Clicking "+" opens it as a second model panel (same
-   drop-down, local or cloud, same choices and effect) and a new collapsed "+" panel appears below it.
-   Repeat for 3, 4 … N models. Each open panel has a remove (×) button.
-3. With two or more models, each panel shows a **Purpose** drop-down: **Researcher** (answers),
-   **Checker** (checks the researcher's answer against the cited pages with the same tools, corrections
-   only with a page quote), **Council member** (Stage 9). Exactly one Researcher unless consensus is on.
-   This is still single-model mode: one model answers, the others check.
-4. A **Consensus** switch (also reachable from the purpose drop-down) turns every panel into a council
-   member: true multi-model mode (Stage 9). Off again restores the previous purposes.
-5. Each panel shows the model's profile (Stage 7), think setting, context size, and where it runs
-   (GPU/CPU/cloud). GPU assignment UI waits for the owner's GPU session.
-6. Presets become saved panel sets; v0.3 settings (Thorough/Quick/check_model/check_mode) migrate to
-   panels on first start.
+1. **Engines.** The existing Ollama manager becomes one engine type; `LlamaCppEngine` adds llama-server
+   (downloaded on first use, pinned version, renamed binary, own port, Job Object). Both headless.
+   `LlamaCppBackend` implements the Backend contract (thinking via `chat_template_kwargs`, JSON schema,
+   images via the model's image-encoder file, tools, timings).
+2. **Engine pool.** Any number of engine processes. To pin models to cards, Ollama runs one instance per
+   GPU group (`CUDA_VISIBLE_DEVICES` per instance, own port, shared model folder); llama.cpp uses
+   per-model device and split settings. Both pinning methods are verified on the owner's PC.
+3. **GPU inventory.** `detect_gpus()` (name, total/free VRAM, PCIe link) + the owner's ticked cards + CPU.
+4. **Fit estimate** per model: weights + KV cache for its context and KV type + image encoder + overhead;
+   replaced by the measured VRAM from the profile after the first load.
+5. **`plan_placement(models, inventory)`** (pure function): one model per GPU when it fits (parallel, no
+   cross-card traffic); split across cards only when a model fits no single card (llama.cpp split mode or
+   Ollama's own spreading); CPU only when chosen; returns a plan plus, for each model that can't start
+   now, a reason (queued, needs swap, won't fit).
+6. **Admission control.** Before every load, check free VRAM on every card across all engines; unload the
+   least-recently-used model only if swapping is allowed (existing switch); otherwise queue with the
+   reason shown. Two engines never load onto the same card blind (Both mode).
+7. **Concurrency.** Models on different cards run in parallel; models sharing a card queue. Cloud calls
+   always run in parallel, within each provider's rate limits.
+8. Model library: Ollama library pulls (existing) and GGUF files from Hugging Face for llama.cpp (search,
+   download, image-encoder pairing); test whether llama.cpp can load models Ollama already downloaded.
 
-**Tests.** Settings migration; panel add/remove/purpose round-trips through `/api/settings`; only one
-Researcher allowed outside consensus; drop-down lists local and cloud groups (fake engine + saved key).
+**Tests.** `plan_placement` with simulated inventories of 1, 2, 4 and 6 GPUs (24 GB and mixed sizes): 6
+local models placed one per card on 6 GPUs; a model too big for one card gets split; reasons for
+queued/won't-fit; admission never over-commits VRAM across two engines; R1 on fake engines.
 
-**Done when.** The owner can build a 1-model, a researcher + checker, and a 3-model council set-up in
-the UI, and each answers.
+**Done when.** On the owner's PC two local models (one per 3090) + two cloud run at once on Ollama, on
+llama.cpp and with one model on each engine (R1); a simulated 6-GPU inventory places 6 local + 2 cloud (R2).
 
-## Stage 9: The council: consensus mode for 2 to N models  [ ]
+## Stage 10: Model panels: one model by default, "+" to add as many as fit  [ ]
 
-**Goal.** The owner's design (2026-12-01): every member researches and answers, every member checks the
-others' sources, they talk only to settle disagreements, up to three rounds, a model yields when the
-evidence says it is wrong, and the owner watches it happen. Built on the Stage 2 loop and Stage 6 tools.
+1. Default: **one open model panel**; its **Load model** picker lists every usable model grouped as
+   **Local · Ollama**, **Local · llama.cpp** and **Cloud** (providers with a saved key). One model does
+   everything: no checker, no routing.
+2. Under it a collapsed **"+"** panel; clicking it opens a new model panel and a new "+" appears below.
+   No limit on panels (R2); each shows engine, placement (GPU n / split / CPU / cloud), a VRAM bar, and,
+   when it can't start now, the reason from the placement manager. × removes a panel.
+3. With two or more models, each panel has a **Purpose**: **Researcher** (answers), **Checker** (checks the
+   researcher's answer against the cited sources with the same tools; corrections only with a quote), or
+   **Council member**. One Researcher unless consensus is on.
+4. **Consensus** switch: every panel becomes a council member (Stage 11); off restores the purposes.
+5. Panels show profile details (Stage 8); saved panel sets replace presets; v0.3 settings migrate.
 
-**Why the safeguards below.** Published results are mixed: majority voting alone accounts for most of
-the gains usually credited to multi-agent debate, and debate can lower accuracy when models give up
-right answers under peer pressure or a weaker model joins. What helps: models from different families,
-and evidence the members can check themselves. The manuals give this app that evidence, so the council
-is built as **verification with a page quote**, not persuasion. The bench measures single model vs
-majority vote vs council on the owner's own questions before the council becomes a default anywhere.
+**Done when.** The owner builds a 1-model set-up, a researcher + 3 checkers (2 local + 2 cloud), and a
+4-member council (2 local + 2 cloud) in the UI, and each answers.
 
-**Files.** `app.py` (COUNCIL section: `Council`, `Claim`, prompts), `ui/app.js`/`app.css` (council
-progress panel and final view), `tests/test_council.py`.
+## Stage 11: The council: consensus mode for 2 to N models  [ ]
+
+**Goal.** The owner's design: every member researches and answers, every member checks the others'
+sources, they talk only to settle disagreements, at most three rounds, a model yields when the evidence
+says it is wrong, all surviving answers are shown if still split, and the owner watches it happen.
+
+**Why it is built this way.** Majority voting over independent answers accounts for most of the gains
+usually credited to multi-agent debate (Choi, Zhu & Li, NeurIPS 2025), and free debate makes models drop
+correct answers under peer pressure, worse in mixed-strength groups (Wynn, Satija & Hadfield 2025).
+Gains come from different model families (ReConcile) and from debate grounded in evidence the members
+fetch themselves (Tool-MAD). The manuals and the knowledge store give this app that evidence. The
+**research jury** structure is ported from ProofAgent's evaluation jury: independent ballots, a blind
+re-vote before any debate, debate only on split items, a tally done by code, ballots that carry quotes.
 
 **Protocol.**
-1. **Independent research (parallel).** Each member runs the full agent loop alone: no member sees
-   another's work. Output: its answer, plus a structured list of **claims** (structured-output call):
-   each claim is one checkable statement (a value with unit, a part, a step, a conclusion) with its
-   citation(s) and the member's confidence (0–100, rescaled per model because raw confidences run high).
-2. **Cross-review (parallel).** Each member gets the other answers, anonymised as Answer A/B/C (C4), and
-   must mark every claim of every other answer: **confirmed** (with a word-for-word quote), **contradicted**
-   (quote + what the page says instead), **not on the cited page**, or **can't check**. A mark counts only
-   if the reviewer **actually opened the cited page with a tool call** during this review (the loop
-   records which pages each member opened) and the quote passes `_quoted()`. "I agree" without opening
-   the source counts as "can't check".
-3. **Tally.** Per claim (C1): settled when it has a valid confirming quote and no unanswered
-   contradicting quote; disputed otherwise. If nothing is disputed → step 6.
-4. **Debate (only stage where members talk).** A shared debate room per round, limited to the disputed
-   claims. Members take turns posting messages to each other; every message must carry evidence (a page
-   quote, a new search result, a figure) or a yield. Members may research more with their tools during
-   the round. Time and tool budgets per round (C3). Rules in the prompt, enforced by the orchestrator:
-   - **Yield** when another member's page quote contradicts your claim and you have no quote that
-     supports yours, or your confidence after reading the evidence is low and theirs is backed: post
-     "I withdraw X because p.N says Y". Holding a position with no evidence is not allowed; nor is
-     agreeing without evidence. Yields are recorded and shown.
-   - No arguing for the sake of it: a member with nothing new posts "no new evidence" and stops.
-5. **Revise and re-review.** After the round each member revises (or keeps) its answer and claims; back to
-   step 2 for the changed claims. **At most three rounds.**
-6. **Result.**
-   - All claims settled → one final answer (C2) marked "Agreed by N of N", each claim with its page and
-     who confirmed it; yields listed ("Answer B withdrew 25 Nm: p.41 says 35 Nm").
-   - Still disputed after round 3 → **all surviving answers side by side**, disputed claims highlighted,
-     each side's quotes and pages shown, settled claims shared above them.
-7. **Progress panel** (it can take minutes, cloud included): one row per member (model, local/cloud,
-   phase: researching · reviewing B · debating · revising · done), pages opened, tokens and time;
-   overall phase and **round x / 3**; claims settled / disputed counter; time budget bar; the live debate
-   room (expandable) with members' messages streaming; Stop (keeps what is settled so far).
-8. **Scheduling.** Cloud members run in parallel. Local members run in parallel only when they fit in
-   VRAM together; otherwise they take turns per phase (a swap costs a model load, shown in the panel).
-   GPU placement details follow the owner's GPU session.
-9. **Checker mode on the same machinery.** Purpose = Checker (Stage 8) runs steps 2–3 once on the
-   researcher's answer, with tool access, and applies only quoted corrections (replaces `_review`).
-   `_two_answers`, `diff_answers`, `_debate`, `vote_supported` and `DEBATE_PROMPT` are removed once the
-   council passes the bench.
-10. Everything (claims, marks, debate messages, yields, timings, tokens per member) goes to the Models
-    log (Stage 0) and is exportable.
+1. **Independent research.** Every member runs the full agent loop alone, scheduled by the placement
+   manager (cloud in parallel; local models in parallel where each has its own card, otherwise queued).
+   Each answer is turned into **claims** (structured output): statement, value + unit, citations with
+   verbatim quotes.
+2. **Verification by Core.** A citation counts only if that member opened the source during its own run
+   and the quote matches the source text. Unverified claims carry no weight.
+3. **Alignment by Core.** Numbers and units normalised in code; a cheap model only matches non-numeric
+   claims. Claims all members agree on are settled at once.
+4. **Blind re-check (round start).** For each disputed claim, every member sees the opposing **verified
+   quotes only** (anonymised, C4), not the others' reasoning, may research again, and re-answers on its own.
+5. **Evidence-only debate (only stage where members talk).** For claims still split, a debate room
+   limited to those claims, for members with debate seats (C5). Every message must carry a verified quote
+   or new evidence, or a yield. A member may change its answer only by citing a new verified quote; Core
+   rejects a change without new evidence (anti-sycophancy) and records every yield ("Answer B withdrew 25
+   Nm: p.41 says 35 Nm"). "No new evidence" ends a member's turn. Budgets per C3.
+6. **Tally by code (C1).** Weighted by verified evidence × measured reliability. Steps 4–6 form one
+   round; **at most three rounds**.
+7. **Result.** All settled → one answer (C2) marked "agreed by N of N" with each claim's source and who
+   confirmed it, plus the yields. Still split → **all surviving answers side by side** (C6) with their
+   quotes; settled claims above them.
+8. **Progress panel.** One row per member (model, engine/GPU or cloud, phase, sources opened, tokens,
+   time, cost); round x / 3; settled / disputed counters; budget bars; the live debate room; estimated
+   time and cost before start (C7); Stop keeps what is settled.
+9. **Checker purpose** runs steps 2–3 on the researcher's answer with tool access and applies only quoted
+   corrections. The v0.3 `_two_answers`, `diff_answers`, `_debate`, `vote_supported`, `_review` are removed.
+10. Everything goes to the Models log and exports.
 
-**Tests.** Fake backends for 3 members: claim extraction; a review mark without a page-open tool call
-doesn't count; a fake quote is rejected; tally rules (C1) incl. tie-break; a member with a contradicted,
-unquoted claim yields; three-round cap then side-by-side result; anonymisation (no model names in member
-prompts); Stop keeps settled claims; local members queued when they don't fit.
+**Tests.** Fake backends: claim extraction; a ballot without a source-open tool call doesn't count; a
+fake quote is rejected; blind re-check hides reasoning and names; a flip without new evidence is
+rejected; yields recorded; three-round cap then side-by-side; tally weights; Stop keeps settled claims;
+an 8-member council (6 local on a simulated 6-GPU inventory + 2 cloud) completes with correct scheduling.
 
-**Done when.** Bench: the council runs with 2 and 3+ members (local + cloud), the progress panel shows
-every phase live, and the report compares single model, majority vote and council on accuracy and time.
+**Done when.** On the owner's PC a 4-member council (2 local + 2 cloud, R1) runs with every phase live;
+the bench compares best single model, majority vote and council on accuracy and time; the council is
+offered as a default only where it beats the vote.
 
-## Stage 10: Speed pass (measured by the bench)  [ ]
+## Stage 12: Speed pass (measured by the bench)  [ ]
 
-**Goal.** Faster first words and faster whole answers on the owner's PC, from the Stage 1 baseline
-(e.g. first token ≤ 3 s once a model is loaded; look-ups ≤ 10 s). Reloading models on a new session is
-accepted (see Goal) and not a target.
+Targets from the Stage 1 baseline (e.g. first token ≤ 3 s once loaded; look-ups ≤ 10 s); reload on a new
+session is not a target (R5).
+1. Stable prompt prefixes so engines reuse their KV cache; append-only history.
+2. No reloads within a session: same context, KV type and placement on every request to a model.
+3. Compact tool results; image budget.
+4. Context and KV type per model chosen so each model fits its placement (with the GPU session's defaults).
+5. Lazy imports; installer size and launch-to-interface time reported per CI build (B2).
 
-**Steps.**
-1. Prompt-prefix caching: system prompt and tool list byte-identical between turns and chats; history
-   edits only append, so Ollama reuses the KV cache (prompt eval time drops on every turn after the first).
-2. Never trigger reloads within a session: same `num_ctx`, KV type and GPU set on every request to a model
-   (audit all calls: chat, cards, summaries, vision, council).
-3. Compact tool results (snippets trimmed, page text cut to what matters) and keep the image budget.
-4. Context size per model chosen so the model and its KV cache fit where it runs (flash attention + q8_0
-   KV where it fits) instead of spilling to CPU. GPU-specific choices wait for the owner's GPU session.
-5. Startup: keep c0fb08e's warm-up (pointed at whatever the harness imports); report installer size and
-   launch-to-interface time per build in CI, and trim heavy imports the harness pulls in but never uses.
+## Stage 13: Acceptance on the owner's PC and v0.4.0 release  [ ]
 
-**Done when.** Bench shows the targets met, or the report says which hardware limit stops them.
+Owner runs the bench and `docs/ACCEPTANCE-v0.4.md` (written in this stage): logs and exports; live
+streaming, Stop, thinking; follow-ups; photo and figure questions; web; unit conversion; vehicle notes;
+knowledge store citations; model panels on both engines; **R1** (2 local + 2 cloud at once) in checker and
+council set-ups; a 4-member council with a disputed claim. Release: owner creates `v0.4.0` in the GitHub
+UI; PR `build/v0.4` → `main` only when he says so.
 
-## Stage 11: Acceptance on the owner's PC and v0.4.0 release  [ ]
+## v0.5: Video in the knowledge store
 
-Owner runs the bench and a short checklist (`docs/ACCEPTANCE-v0.4.md`, written in this stage): logs panel
-and exports, live streaming, Stop, thinking panel, a follow-up chain, a photo question, a web question,
-unit conversion, vehicle notes, model panels, checker, a council of 3+ with a disputed claim. Release:
-owner creates `v0.4.0` in the GitHub UI (tag pushes are blocked for agents); PR `build/v0.4` → `main` only
-when he says so.
+Video as timestamped transcript segments plus keyframes (every N seconds or on scene change); transcripts
+in the text index, keyframes in an image-capable index; `media.open_segment` returns segment id,
+start–end, transcript quote and 1–3 keyframes; citations "video X @ 03:12–03:40" with a verbatim
+transcript quote, so the quote rule carries over unchanged.
 
 ---
 
-## References for the council design
+## References
 
-- Karpathy, *llm-council* (2025): parallel answers, anonymised peer ranking, a chair model synthesises.
-  https://github.com/karpathy/llm-council
-- Choi, Zhu, Li, *Debate or Vote* (NeurIPS 2025): majority voting accounts for most debate gains.
-  https://arxiv.org/abs/2508.17536
-- Wynn et al., *Talk Isn't Always Cheap* (2025): debate can lower accuracy; correct → incorrect flips under
-  peer reasoning. https://arxiv.org/abs/2509.05396
-- Chen, Saha, Bansal, *ReConcile* (ACL 2024): diverse model families, confidence-weighted voting with
-  rescaling. https://arxiv.org/abs/2309.13007
-- Jeong et al., *Tool-MAD* (2026): debaters with retrieval tools for fact verification.
-  https://arxiv.org/abs/2601.04742
+- Choi, Zhu & Li, *Debate or Vote* (NeurIPS 2025). https://arxiv.org/abs/2508.17536
+- Wynn, Satija & Hadfield, *Talk Isn't Always Cheap* (2025). https://arxiv.org/abs/2509.05396
+- Chen, Saha & Bansal, *ReConcile* (ACL 2024). https://arxiv.org/abs/2309.13007
+- Jeong et al., *Tool-MAD* (2026). https://arxiv.org/abs/2601.04742
+- Karpathy, *llm-council* (2025). https://github.com/karpathy/llm-council
+- ProofAgent Harness (jury consensus: independent / delphi / debate). https://github.com/ProofAgent-ai/proofagent-harness
+- Strands PR #6295 (Ollama thinking) and #6000 (Ollama structured output). https://github.com/strands-agents/harness-sdk
+- llama.cpp router mode and split modes. https://github.com/ggml-org/llama.cpp
 
 ## Progress log
 
 | Date | Stage | Commits | Notes |
 |---|---|---|---|
-| 2026-12-01 | plan | c3068a5 | Audit of build/v0.3 at c0fb08e; owner scope answers recorded. Installer/startup work landed in c0fb08e on build/v0.3. |
-| 2026-12-01 | plan | (this commit) | Owner review: model reload per session accepted (not a defect); GUI stays (harness swap is behind the AgentLoop contract); added Stage 0 Logs panel, Stage 8 model panels, Stage 9 council (2–N models); D1 now compares Strands / own loop / smolagents / DeepSeek harness (pending access), recommends Strands behind the contract with the own loop as fallback; smolagents and LiteLLM removed either way; decisions D6, C1–C4 added. |
+| 2026-12-01 | plan | c3068a5 | Audit of build/v0.3 at c0fb08e; scope answers recorded. |
+| 2026-12-01 | plan | 6eb209e | Logs panel, model panels, council added; GUI stays behind the AgentLoop contract. |
+| 2026-12-01 | plan | (this commit) | Deep research + source review of 8 harness candidates. Rulings: D1′ own loop default with Strands as challenger (bake-off in Stage 2); E1 Ollama, llama.cpp or both. Hard requirements R1 (2 local + 2 cloud at once) and R2 (scales with GPUs; target 6 GPUs / 8 models). New stages: knowledge store (7) and engines + GPU placement (9); council reworked as an evidence-gated research jury. |

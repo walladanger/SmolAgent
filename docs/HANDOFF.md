@@ -1,8 +1,9 @@
 # SmolAgent v0.3: handoff document for the next agent
 
-> **Next:** the v0.4 plan (an unlocked agent harness behind an AgentLoop contract, logs panel, real-model
-> bench, live tokens and thinking, vision on manual pages, more tools, model panels, a 2–N model council)
-> is in `docs/roadmap/ROADMAP-v0.4.md`. Its decisions D1–D6 and C1–C4 wait for the owner's confirmation.
+> **Next:** the v0.4 plan is in `docs/roadmap/ROADMAP-v0.4.md`: own agent loop behind an AgentLoop
+> contract (Strands as bake-off challenger), logs panel, real-model bench, live answers, vision, more tools,
+> a knowledge store, Ollama + llama.cpp engines with GPU placement for N models, model panels, and an
+> evidence-gated council. Hard requirements R1 (2 local + 2 cloud at once) and R2 (scales with GPUs).
 
 Written 2026-11-30 by the agent that built Stages 0–5 and half of Stage 6; updated the same evening after
 Stages 6–14 (see §5). Read this file first, then
