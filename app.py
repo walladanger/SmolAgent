@@ -11,12 +11,15 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Iterator
 
-import numpy as np
+_T0 = time.perf_counter()  # module import start: startup timings in app.log are measured from here
+
+import numpy as np  # noqa: E402
 
 # Before smolagents/LiteLLM are imported: use LiteLLM's bundled model cost map instead of fetching it
 # from the internet at import time.
@@ -552,12 +555,19 @@ class Library:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(_SCHEMA)
         self._cache = None  # (rows, matrix, bm25) built lazily, dropped on any index change
+        self._cache_gen = 0  # bumped by every drop: a build that raced an index change is not kept
+        self._build_lock = threading.Lock()  # one cache build at a time (startup warm-up vs first search)
+
+    def _drop_cache(self) -> None:
+        """Forget the search cache (the index changed). Callers hold self._lock."""
+        self._cache = None
+        self._cache_gen += 1
 
     def close(self) -> None:
         """Close index.db (and its WAL files). Idempotent; later use raises sqlite3.ProgrammingError.
         Windows can't delete a folder while these files are open."""
         with self._lock:
-            self._cache = None
+            self._drop_cache()
             self._db.close()
 
     # -- indexing ---------------------------------------------------------
@@ -631,7 +641,7 @@ class Library:
     def _delete_file(self, rel: str) -> None:
         for t in ("chunks", "pages", "files"):
             self._db.execute(f"DELETE FROM {t} WHERE file=?", (rel,))
-        self._cache = None
+        self._drop_cache()
 
     def _write_file(self, rel, path, digest, mtime, pages, chunks, embs) -> None:
         with self._lock:
@@ -654,26 +664,46 @@ class Library:
                 self._db.execute("ROLLBACK")
                 raise
             finally:
-                self._cache = None
+                self._drop_cache()
 
     # -- search -----------------------------------------------------------
 
     def _load(self):
-        if self._cache is None:
-            from rank_bm25 import BM25Okapi
-
-            rows = self._db.execute("SELECT file, page, kind, text, emb FROM chunks ORDER BY id").fetchall()
+        """The search cache, built on first use. Only the SELECT holds the database lock: building the
+        vector matrix and BM25 over every chunk takes seconds on a big library, and the UI's status calls
+        (stats, page counts) must not wait for it. Never call this while holding self._lock."""
+        with self._build_lock:
+            with self._lock:
+                if self._cache is not None:
+                    return self._cache
+                gen = self._cache_gen
+                rows = self._db.execute("SELECT file, page, kind, text, emb FROM chunks ORDER BY id").fetchall()
             if not rows:
-                self._cache = ([], None, None)
+                built = ([], None, None)
             else:
+                from rank_bm25 import BM25Okapi
+
                 matrix = np.vstack([np.frombuffer(r[4], dtype=np.float32) for r in rows])
                 bm25 = BM25Okapi([_tokens(r[3]) or ["\0"] for r in rows])
-                self._cache = (rows, matrix, bm25)
-        return self._cache
+                built = (rows, matrix, bm25)
+            with self._lock:
+                if self._cache_gen == gen:  # no index change while building: keep it
+                    self._cache = built
+            return built  # consistent with the rows read above, even when an index change made it stale
+
+    def warm(self) -> int:
+        """Build the search cache and load the embedding model now (after any running index_folder(),
+        which would drop the cache again), so the first question doesn't pay for them. Returns the
+        number of chunks cached."""
+        with self._index_lock:
+            pass
+        rows, _, _ = self._load()
+        if rows:
+            self.embedder.embed_query("warm up")
+        return len(rows)
 
     def search(self, query: str, k: int = 8) -> list[Hit]:
-        with self._lock:
-            rows, matrix, bm25 = self._load()
+        rows, matrix, bm25 = self._load()  # takes the locks it needs (not self._lock while building)
         if not rows or not query.strip():
             return []
         q = _tokens(query)
@@ -3627,6 +3657,25 @@ class Core:
         t.start()
         return t
 
+    def warm_up(self) -> dict[str, float]:
+        """Pay the first question's one-time costs in the background at startup: import LiteLLM (seconds,
+        more in the frozen exe), build the search cache and load the embedding model. Never raises;
+        returns {step: seconds} for the startup log."""
+        times: dict[str, float] = {}
+        t = time.perf_counter()
+        try:
+            import litellm  # noqa: F401  (build_model -> LiteLLMModel imports it on the first question)
+        except Exception as e:
+            print(f"warm-up: litellm import failed: {_one_line(e)}", file=sys.stderr)
+        times["litellm"] = time.perf_counter() - t
+        t = time.perf_counter()
+        try:
+            times["chunks"] = float(self.library.warm())
+        except Exception as e:
+            print(f"warm-up: search cache failed: {_one_line(e)}", file=sys.stderr)
+        times["search"] = time.perf_counter() - t
+        return times
+
     def model_pulled(self, name: str) -> threading.Thread | None:
         """A model was just pulled: forget its cached capabilities. Only when it is one of the local role
         models, preload the roles (once none is missing, a pull of the last missing role model loads both,
@@ -4948,7 +4997,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="install the engine, pull a tiny model, ask a question (needs network)")
     p.add_argument("--model", default=ENGINE_SELFTEST_MODEL, help="model for --engine-selftest")
     p.add_argument("--no-window", action="store_true", help="open in the default browser instead of a window")
+    p.add_argument("--prewarm", action="store_true",
+                   help="load every heavy module and the embedding model once, then exit (run by the installer)")
     return p.parse_args(argv)
+
+
+def _startup_log(msg: str) -> None:
+    """One timed startup line (to app.log in the windowed exe): seconds since app.py started importing."""
+    print(f"{datetime.now().isoformat(timespec='seconds')} startup +{time.perf_counter() - _T0:.1f}s: {msg}",
+          flush=True)
+
+
+PREWARM_MODULES = ("litellm", "smolagents", "fastembed", "onnxruntime", "rapidocr_onnxruntime", "pymupdf", "PIL.Image",
+                   "rank_bm25", "keyring", "webview")
+
+
+def _prewarm() -> int:
+    """Run once by the installer: import every heavy module, load the bundled embedding model and (on
+    Windows) the GUI stack, then exit. Windows scans each DLL and .pyd the first time it is loaded; doing
+    that during setup means the first real launch doesn't wait for it. Never fails the install: errors are
+    printed and the exit code is still 0. Touches no user data."""
+    import importlib
+
+    t = time.perf_counter()
+    mods = list(PREWARM_MODULES)
+    if sys.platform == "win32":
+        mods += ["clr", "webview.platforms.winforms", "webview.platforms.edgechromium"]
+    for m in mods:
+        try:
+            importlib.import_module(m)
+        except Exception as e:
+            print(f"prewarm: {m}: {_one_line(e)}")
+    try:
+        Embedder().embed_query("warm up")
+    except Exception as e:
+        print(f"prewarm: embedder: {_one_line(e)}")
+    print(f"prewarm done in {time.perf_counter() - t:.1f}s")
+    return 0
 
 
 def _ensure_std_streams() -> None:
@@ -5284,14 +5369,26 @@ def _background_startup(core: Core, index: Callable[[str], object]) -> None:
             core.install_engine()  # a no-op when the engine is installed
             if core.get_settings().provider != "engine":  # switched to External Ollama while downloading
                 return
+            t = time.perf_counter()
             core.start_engine()
+            _startup_log(f"engine ready in {time.perf_counter() - t:.1f}s")
             preload()
         except Exception as e:
             print(f"engine startup failed: {_one_line(e)}", file=sys.stderr)
 
     def preload() -> None:
-        if not core.missing_role_models():  # never load (or pull) what isn't installed
-            core.preload_roles()
+        if core.missing_role_models():  # never load (or pull) what isn't installed
+            _startup_log("role models not installed: no preload")
+            return
+        t = time.perf_counter()
+        report = core.preload_roles()
+        loads = ", ".join(f"{m} {s:.1f}s" for m, s in (report.load_s.items() if report else ()))
+        _startup_log(f"role models ready in {time.perf_counter() - t:.1f}s" + (f" ({loads})" if loads else ""))
+
+    def warm_job() -> None:
+        w = core.warm_up()
+        _startup_log(f"first-question warm-up done: litellm {w.get('litellm', 0):.1f}s, "
+                     f"search cache + embedder {w.get('search', 0):.1f}s ({int(w.get('chunks', 0))} chunks)")
 
     def ollama_job() -> None:
         try:
@@ -5306,6 +5403,7 @@ def _background_startup(core: Core, index: Callable[[str], object]) -> None:
         threading.Thread(target=ollama_job, name="role-preload", daemon=True).start()
     if s.pdf_folder and Path(s.pdf_folder).is_dir():
         index(s.pdf_folder)
+    threading.Thread(target=warm_job, name="warm-up", daemon=True).start()  # after the index task started
 
 
 def _show(url: str, no_window: bool, width: int = 1200, height: int = 850) -> None:
@@ -5321,7 +5419,9 @@ def _show(url: str, no_window: bool, width: int = 1200, height: int = 850) -> No
         return
     import webview  # imported here only: tests and selftests never need a GUI toolkit
 
-    webview.create_window("SmolAgent", url, width=width, height=height, min_size=(1000, 640))
+    win = webview.create_window("SmolAgent", url, width=width, height=height, min_size=(1000, 640))
+    with contextlib.suppress(Exception):  # timing only: never let it stop the window opening
+        win.events.loaded += lambda *_: _startup_log("window loaded")
     webview.start()
 
 
@@ -5334,10 +5434,14 @@ def main(argv: list[str] | None = None) -> int:
         return _gui_selftest()
     if args.engine_selftest:
         return _run_selftest("engine-selftest", lambda: _engine_selftest_body(args.model))
+    if args.prewarm:
+        return _prewarm()
 
+    _startup_log("modules loaded")
     core = Core()
     server = Server(core, ui_dir())
     url = server.start()
+    _startup_log("interface server up; opening the window")
     if not args.no_window:
         def _open_window(link: str, title: str) -> None:
             import webview

@@ -75,10 +75,23 @@ jobs:
           if (Test-Path $path) { Get-Content $path } else { Write-Host "(missing)" }
           if ($p.ExitCode -ne 0) { Write-Host "gui-selftest exit code $($p.ExitCode)"; exit 1 }
 
+      - name: Prewarm (what the installer runs once)
+        run: |
+          $env:SMOLAGENT_HOME = Join-Path $env:RUNNER_TEMP "prewarm-home"
+          Remove-Item -Recurse -Force $env:SMOLAGENT_HOME -ErrorAction SilentlyContinue
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath "dist/SmolAgent/SmolAgent.exe" -ArgumentList "--prewarm" -Wait -PassThru
+          Write-Host ("prewarm took {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+          $log = Join-Path $env:SMOLAGENT_HOME "logs/app.log"
+          if (Test-Path $log) { Get-Content $log }
+          if ($p.ExitCode -ne 0) { Write-Host "prewarm exit code $($p.ExitCode)"; exit 1 }
+          if (-not (Select-String -Path $log -Pattern 'prewarm done' -Quiet)) { Write-Host "no 'prewarm done' line"; exit 1 }
+
       - name: Headless UI smoke test (server, index, fonts, /api/state)
         run: |
           $env:SMOLAGENT_HOME = Join-Path $env:RUNNER_TEMP "ui-smoke-home"
           Remove-Item -Recurse -Force $env:SMOLAGENT_HOME -ErrorAction SilentlyContinue
+          $sw = [Diagnostics.Stopwatch]::StartNew()
           $p = Start-Process -FilePath "dist/SmolAgent/SmolAgent.exe" -ArgumentList "--no-window" -PassThru
           $log = Join-Path $env:SMOLAGENT_HOME "logs/app.log"
           $url = $null
@@ -101,7 +114,9 @@ jobs:
             catch { if ($_.Exception.Response.StatusCode.value__ -ne 403) { throw } }
             $st = Invoke-RestMethod "$base/api/state" -Headers @{ "X-SmolAgent-Token" = $tok }
             if (-not $st.settings) { throw "/api/state has no settings" }
-            Write-Host "UI smoke OK: $base"
+            Write-Host ("UI smoke OK: $base (interface up {0:N1}s after launch)" -f $sw.Elapsed.TotalSeconds)
+            Start-Sleep -Seconds 15  # let the first-question warm-up finish so its timing is logged
+            Select-String -Path $log -Pattern 'startup \+' | ForEach-Object { Write-Host $_.Line }
           } catch {
             Write-Host "UI smoke FAILED: $_"
             if (Test-Path $log) { Get-Content $log -Tail 80 }
