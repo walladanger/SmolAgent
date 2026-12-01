@@ -134,7 +134,10 @@ Recommended, waiting for the owner (recommended choice first):
 - **D2 Answer format:** streamed Markdown with citations; procedures/diagnoses turned into step cards by a
   second structured-output call (Ollama `format`, provider JSON schema), with a two-pass "answer, then
   format" fallback for models that break schemas. *Alt:* a `show_steps` tool.
-- **D3 Step budget:** 24 tool rounds per answer, shown in the UI; **Keep going** when it runs out.
+- **D3 Step budget:** no small fixed cap (as opencode, DeepSeek Harness, ZCode): the loop runs until the
+  model stops calling tools or the answer passes its completion check; soft budget nudges via reminders;
+  a hard cap (default 50 tool rounds, setting) disables tools and asks for a summary of what was found and
+  what is left, then the UI offers **Keep going**.
 - **D4 Thinking:** streamed into a collapsible Thinking panel; kept in the chat file and Models log; never
   sent back to the model on later turns.
 - **D5 Web:** `web_search`/`fetch_page` offered only while a Web switch is on; web facts labelled as web.
@@ -271,6 +274,37 @@ parallel tools, budgets, cancel. Pick the default adapter by measurement.
 7. Switch `Core.ask` and the old review/consensus paths to the AgentLoop; keep `step`/`answer`/`error`
    events for the v0.3 UI; add the new ones. Remove smolagents and LiteLLM.
 8. `ChatSession` keeps the real message list (tool results compacted after the turn, thinking dropped).
+9. **Loop mechanics borrowed from opencode, DeepSeek Harness and ZCode** (read in source 2026-12-01; all
+   three are TypeScript coding agents, so the mechanics are ported, not the code). Both adapters must
+   provide them; the bake-off checks them:
+   - **Explicit turn state machine** (ZCode `turn-machine`): request → stream → schedule tools →
+     execute → settle results; message-order invariants kept (no reminder ever lands between a tool call
+     and its result).
+   - **Run until done** (D3): no small step cap; at the hard cap tools are disabled and the model writes
+     what it found and what is left (opencode `MAX_STEPS_PROMPT`).
+   - **Completion check before finishing** (ZCode goals): when the model stops, Core checks the answer
+     against the rules (citations opened, quotes match, units present). If it fails, a reminder says what
+     is missing and the loop continues, within the budget; otherwise the answer is shown with the failures
+     marked.
+   - **Repeat-call nudge** (DeepSeek `repeat-tool-reminder` at 3/5/8, ZCode at 3): identical tool calls
+     with identical arguments trigger an advisory reminder to change approach or finish; never a block.
+   - **System reminders** for state the model must not forget: vehicle notes, budget left, open job steps,
+     council phase; few, short, placed at turn boundaries.
+   - **Context management in two steps**: first prune old tool results without a model call (ZCode
+     microcompact keeps the last 5; DeepSeek head + tail with a "pruned" marker), then summarise older turns
+     while keeping recent ones verbatim (opencode keeps ≥ 15 % / 16k tokens free and pre-summarises in the
+     background). Old images are replaced by a text placeholder (DeepSeek image offload). Full originals
+     stay in the Models log.
+   - **Spill large tool output** (DeepSeek spill): a long page run or table goes to storage; the model gets
+     a preview plus a locator it can open.
+   - **Parallel tools with per-tool timeouts** and **cooperative Stop**: ask tools to cancel, interrupt
+     after a short grace period, keep streamed text (opencode, DeepSeek).
+   - **Provider retries with backoff** on rate limits and transient errors, shown in the timeline.
+   - **Prompts per model family** (opencode ships separate system prompts for Anthropic, GPT, Llama…):
+     the specialist prompt (Stage 8) gets small per-family variants.
+   - **Every model request reconstructable from the log** (DeepSeek "model-visible means logged").
+   - **Sub-agents with their own context** for long reads (e.g. "read this 40-page section and report the
+     torque table"), returning a short report; the same mechanism runs council members.
 
 **Done when.** All answers go through the AgentLoop; the default adapter is chosen by the scorecard;
 smolagents and LiteLLM are gone; no bench case worse than baseline.
@@ -492,6 +526,10 @@ transcript quote, so the quote rule carries over unchanged.
 - ProofAgent Harness (jury consensus: independent / delphi / debate). https://github.com/ProofAgent-ai/proofagent-harness
 - Strands PR #6295 (Ollama thinking) and #6000 (Ollama structured output). https://github.com/strands-agents/harness-sdk
 - llama.cpp router mode and split modes. https://github.com/ggml-org/llama.cpp
+- Agent loops read for Stage 2 mechanics: opencode https://github.com/sst/opencode (session runner,
+  compaction, max-steps); DeepSeek Harness https://github.com/deepseek-ai/deepseek-harness (agent-loop,
+  guard, compaction, spill, goal); ZCode https://github.com/zai-org/ZCode (turn machine, model-anomaly,
+  microcompact, goals).
 
 ## Progress log
 
@@ -499,4 +537,5 @@ transcript quote, so the quote rule carries over unchanged.
 |---|---|---|---|
 | 2026-12-01 | plan | c3068a5 | Audit of build/v0.3 at c0fb08e; scope answers recorded. |
 | 2026-12-01 | plan | 6eb209e | Logs panel, model panels, council added; GUI stays behind the AgentLoop contract. |
-| 2026-12-01 | plan | (this commit) | Deep research + source review of 8 harness candidates. Rulings: D1′ own loop default with Strands as challenger (bake-off in Stage 2); E1 Ollama, llama.cpp or both. Hard requirements R1 (2 local + 2 cloud at once) and R2 (scales with GPUs; target 6 GPUs / 8 models). New stages: knowledge store (7) and engines + GPU placement (9); council reworked as an evidence-gated research jury. |
+| 2026-12-01 | plan | 7886ee7 | Deep research + source review of 8 harness candidates. Rulings: D1′ own loop default with Strands as challenger (bake-off in Stage 2); E1 Ollama, llama.cpp or both. Hard requirements R1 (2 local + 2 cloud at once) and R2 (scales with GPUs; target 6 GPUs / 8 models). New stages: knowledge store (7) and engines + GPU placement (9); council reworked as an evidence-gated research jury. |
+| 2026-12-01 | plan | (this commit) | Loop mechanics from opencode, DeepSeek Harness and ZCode (read in source) added to Stage 2; D3 changed to run-until-done with a completion check and a high hard cap. |
