@@ -196,6 +196,8 @@ the owner pushes. His other agent's finished version is on branch `Deepseek_4_ve
   run two engine instances (CUDA_VISIBLE_DEVICES per instance, ports 11435 / 11436).
 - UI real-mode wiring uses capture-phase listeners (`realClick`, `realChange`, `libClick`) that stop the
   prototype's demo handlers; demo mode (open `ui/index.html` from disk) must keep working.
+- Everything from a model, a PDF or the web is untrusted: render it through `esc()`, and links through
+  `safeUrl()` (http/https only). The window holds the API token, so injected markup could drive the API.
 - Never reference `DEMO` / `TOKEN` in code that runs while app.js loads (they are declared late): key on
   live data instead (Stage 12 crash).
 
