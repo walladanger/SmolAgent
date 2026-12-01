@@ -80,6 +80,26 @@ Everything lives in `%LOCALAPPDATA%\SmolAgent` (index, page cache, engine, model
 logs, config). Uninstalling leaves it in place; delete it by hand to remove everything. Override the location
 with the `SMOLAGENT_HOME` environment variable.
 
+## Performance meter and stress test
+
+Settings → **Performance** shows each GPU live (VRAM, load, temperature, power, clocks), CPU and RAM, and
+every model in memory with its state and last speed. **Stress test** runs fixed, seeded workloads (no answer
+checking) on the models you tick: cold load, single-model speed (short and 4k/16k/32k prompts, a 1,024-token
+answer, thinking on/off, structured JSON, a step-card answer through the agent), a concurrency ramp (with the
+R1 check when 2 local + 2 cloud models are picked), context stress, a soak, and the app's own search, render,
+OCR, indexing and agent-loop times. Any GPU at the temperature limit (85 °C by default) stops the run; cloud
+models are opt-in per provider with a token cap. Each run saves `report.html` + `report.json` under
+`%LOCALAPPDATA%\SmolAgent\perf\<date>`, listed under Past runs.
+
+From the command line:
+
+```
+python app.py --stress                                   # role models; cold load, speed, ramp, context, internals
+python app.py --stress --tests speed,ramp --models qwen3.8:27b-q4_K_M,qwen3:8b
+python app.py --stress --tests soak --minutes 30
+python app.py --stress --models qwen3:8b,openai/gpt-5-mini --cloud openai   # cloud models are opt-in
+```
+
 ## Run from source
 
 Python 3.12.

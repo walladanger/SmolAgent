@@ -7,7 +7,7 @@
 
 **Status board** (tick when the stage is done, committed and pushed)
 
-- [ ] Stage 0: Performance meter and stress test (baseline first)
+- [ ] Stage 0: Performance meter and stress test (baseline first) (built on build/v0.4; waiting for the owner's baseline run)
 - [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports
 - [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop
@@ -330,6 +330,20 @@ ramp scheduling; temperature abort; cloud cost cap; report renders; R1 check on 
 
 **Done when.** The owner's baseline report is committed: per-model load, first-token and tokens/s numbers,
 the concurrency ramp, the R1 result and a soak run.
+
+**Rulings (2026-12-01, while building).**
+- Workloads live in `app.py` (`PERF_WORKLOADS`), not `perf/workloads.json`: single-file rule, nothing extra
+  for the exe to bundle.
+- The baseline is taken on `build/v0.4` at the Stage 0 commit: that is build/v0.3 plus the meter, nothing else.
+- Ollama doesn't report its request queue, so "queued" shows for requests waiting their turn in a test; the
+  engine-side queue length is not shown.
+- Context stress runs on the raw engine until the context is 90 % full; compaction time is added once the
+  Stage 2 loop compacts history.
+- The CI pass (`engine-smoke` job: `--stress --install … qwen3:0.6b` on CPU) uploads its report and fails only
+  on errors for now; slowdown thresholds are set from the first baseline numbers. Agents can't write
+  `.github/`, so the owner commits that workflow step himself (file handed over 2026-12-01).
+- The structured workload is measured twice: raw (engine `format` = JSON schema) and through the app's real
+  answer path (`perf_app_answer`: smolagents + LiteLLM + step-card JSON), so the Stage 2 harness has a number to beat.
 
 ## Stage 1: Logs panel: two telemetry streams, levels, location, exports  [ ]
 
@@ -748,3 +762,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | ecf9971 | Owner: "benchmark" means stress test / performance meter. Stage 0 rewritten as a live performance meter + stress test (fixed workloads, concurrency ramp, R1 check, soak, safety limits); answer accuracy moves to a separate check set that starts in Stage 2. |
 | 2026-12-01 | plan | (this commit) | Owner: the manuals are the truth; the council's main job is questions they don't answer (e.g. an aftermarket turbo), using web, maths, physics, engineering and data analysis. Added R6; R4 widened (re-run calculations, labelled assumptions, manual outranks all); D5 web on by default; D7 calculation and data tools; D8 source tiers; C8 council Off/Auto/Always; B1 split into manual and off-manual sets (blind side-by-side); Stage 6 adds web research, engineering formulas and sandboxed analysis; Stage 8 engineering method; Stage 11 verifies calculations and web quotes. Owner: it must still guide the job: D9 diagrams (spec → Mermaid), off-manual step cards with a source per step, job help (parts, tools, torque table, checks) and a job-sheet export in Stage 4. Owner (turbo screenshot): the manual is the skeleton and research fills the gaps: D10 (manual + differences: skeleton, fitment first, researched differences, tagged diff, merged torque table, engineering check, comparison table; screenshots as a starting point), `follow_refs` manual tool, step ids in the store. |
 | 2026-12-01 | plan | (this commit) | Owner approved the knowledge-store design (P1 manuals, P2 diagnostic pack as a live link, P3 video with exact clip start and 3 s lead-in, P4 Revline export) and the build order 0 → 1 → 7 (P1–P2) → 2–6 → 7b (P3–P4) → 8–13. K1 and K2 ruled. Branch `build/v0.4` created off d3f1223. |
+| 2026-12-01 | 0 | (this commit) | Stage 0 built: PERF section (`StressTest`, `PerfMeter`, raw engine + direct OpenAI/Anthropic/Gemini streaming calls, app-answer path), Settings → Performance (live meter, stress test, past runs, live charts), `--stress` CLI (+ `--install` for CI), report HTML + JSON; CI step handed to the owner. 30 new tests; suite green. Waiting for the owner's baseline run. |

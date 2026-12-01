@@ -87,6 +87,9 @@ class Settings:
     setup_done: bool = False  # the first-run wizard was finished (roadmap Stage 13)
     ui_glass: bool = True  # Display
     ui_fade: bool = True
+    perf_temp_limit: int = 85  # Settings → Performance: any GPU at this °C stops a stress test
+    perf_cloud_cap: int = 200_000  # cloud tokens (in + out) one stress test may use
+    perf_soak_minutes: int = 5
 
 
 # v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
@@ -4244,6 +4247,1257 @@ class Core:
         return out
 
 
+# ===== PERF =====
+# Performance meter and stress test (roadmap v0.4 Stage 0). Fixed, seeded synthetic workloads, no answer keys:
+# how fast each model loads, reads and writes on this PC, how far the hardware can be pushed and where it slows
+# or breaks. Raw model numbers come from the engine or the provider directly, independent of the agent harness;
+# the agent-run timing goes through the app's own loop and tools.
+import random  # noqa: E402
+import statistics  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+
+PERF_SEED = 42
+PERF_TESTS = ("cold_load", "speed", "ramp", "context", "soak", "internals")
+PERF_TEST_NAMES = {
+    "cold_load": "Cold load", "speed": "Single-model speed", "ramp": "Concurrency ramp",
+    "context": "Context stress", "soak": "Soak", "internals": "App internals"}
+PERF_TEMP_LIMIT_C = 85  # any GPU at or above this aborts the run
+PERF_CLOUD_TOKEN_CAP = 200_000  # cloud tokens (in + out) one run may spend; checked before start and while running
+PERF_RAMP_PARALLEL = (1, 2, 4)  # parallel requests per local model in the ramp
+PERF_CLOUD_URLS = {"openai": "https://api.openai.com", "anthropic": "https://api.anthropic.com",
+                   "gemini": "https://generativelanguage.googleapis.com"}
+PERF_GPU_QUERY = ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,"
+                  "temperature.gpu,power.draw,power.limit,clocks.sm,clocks.max.sm",
+                  "--format=csv,noheader,nounits"]
+
+# Workloads: deterministic prompts (seeded), temperature 0, a fixed number of tokens to write. prompt_tokens is
+# the target size of the prompt; the engine reports the real count.
+PERF_WORKLOADS: list[dict] = [
+    {"id": "short", "name": "Short prompt", "prompt_tokens": 64, "gen": 256},
+    {"id": "long_4k", "name": "Long prompt 4k", "prompt_tokens": 4096, "gen": 128},
+    {"id": "long_16k", "name": "Long prompt 16k", "prompt_tokens": 16384, "gen": 128},
+    {"id": "long_32k", "name": "Long prompt 32k", "prompt_tokens": 32768, "gen": 128},
+    {"id": "gen_1024", "name": "Long answer 1,024", "prompt_tokens": 64, "gen": 1024},
+    {"id": "think_on", "name": "Thinking on", "prompt_tokens": 64, "gen": 512, "think": True},
+    {"id": "think_off", "name": "Thinking off", "prompt_tokens": 64, "gen": 512, "think": False},
+    {"id": "structured", "name": "Structured answer", "prompt_tokens": 128, "gen": 512, "format": "steps"},
+]
+PERF_WORKLOAD_IDS = tuple(w["id"] for w in PERF_WORKLOADS)
+PERF_SHORT_PROMPT = ("Explain in as much detail as you can how a floating disc brake caliper works on a car: the "
+                     "hydraulics, the guide pins, pad wear, the parking brake and common faults. Keep writing.")
+PERF_STRUCTURED_PROMPT = ("Return JSON only: {\"title\": string, \"steps\": [{\"n\": number, \"text\": string}]}. "
+                          "Give at least twelve detailed steps for replacing the front brake pads on a car.")
+PERF_STEPS_SCHEMA = {
+    "type": "object", "required": ["title", "steps"],
+    "properties": {"title": {"type": "string"}, "steps": {"type": "array", "items": {
+        "type": "object", "required": ["n", "text"],
+        "properties": {"n": {"type": "integer"}, "text": {"type": "string"}}}}}}
+PERF_SEARCH_QUERIES = ("brake caliper guide bolt torque", "remove front bumper cover", "door trim panel clips",
+                       "headlight adjustment", "wiper motor removal", "cabin air filter", "battery removal",
+                       "window regulator", "tail light bulb", "engine cover bolts")
+_PERF_VOCAB = ("bolt", "nut", "torque", "caliper", "bracket", "harness", "connector", "sensor", "valve", "hose",
+               "clamp", "seal", "gasket", "bearing", "housing", "cover", "panel", "clip", "screw", "washer",
+               "remove", "install", "tighten", "loosen", "replace", "check", "inspect", "disconnect", "connect",
+               "release", "the", "a", "and", "then", "from", "to", "with", "on", "under", "behind", "left", "right",
+               "front", "rear", "upper", "lower", "inner", "outer", "engine", "gearbox", "steering", "suspension",
+               "brake", "door", "bumper", "wheel", "hub", "pad", "disc", "fluid", "coolant", "oil", "filter",
+               "pump", "relay", "fuse", "module", "control", "unit", "position", "carefully", "until", "fully")
+
+
+def synthetic_text(tokens: int, seed: int = PERF_SEED) -> str:
+    """Deterministic workshop-style text of about `tokens` tokens (English words run ~1.3 tokens each)."""
+    rng = random.Random(seed * 1_000_003 + tokens)
+    words, out = 0, []
+    target = max(1, int(tokens / 1.3))
+    while words < target:
+        n = rng.randint(8, 16)
+        s = " ".join(rng.choice(_PERF_VOCAB) for _ in range(n))
+        out.append(s[0].upper() + s[1:] + ".")
+        words += n
+    return " ".join(out)
+
+
+def perf_workload(wid: str) -> dict:
+    for w in PERF_WORKLOADS:
+        if w["id"] == wid:
+            return w
+    raise KeyError(wid)
+
+
+def perf_prompt(w: dict) -> str:
+    if w.get("format") == "steps":
+        return PERF_STRUCTURED_PROMPT
+    if w["prompt_tokens"] <= 128:
+        return PERF_SHORT_PROMPT
+    return ("Workshop notes:\n" + synthetic_text(w["prompt_tokens"] - 40)
+            + "\n\nRewrite these notes as plain, numbered instructions. Write as much as you can.")
+
+
+def _perf_num(v: str) -> float | None:
+    v = v.strip()
+    return float(v) if re.fullmatch(r"-?\d+(\.\d+)?", v) else None
+
+
+def parse_perf_gpus(text: str) -> list[dict]:
+    """Rows of PERF_GPU_QUERY output -> one dict per GPU. Fields nvidia-smi can't read ([N/A]) are None."""
+    rows: list[dict] = []
+    for line in (text or "").splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 11 or not p[1]:
+            continue
+        rows.append({"index": int(_perf_num(p[0]) or 0), "uuid": p[1], "name": p[2],
+                     "used_mb": _perf_num(p[3]), "total_mb": _perf_num(p[4]), "util": _perf_num(p[5]),
+                     "temp": _perf_num(p[6]), "power_w": _perf_num(p[7]), "power_limit_w": _perf_num(p[8]),
+                     "sm_mhz": _perf_num(p[9]), "sm_max_mhz": _perf_num(p[10])})
+    return rows
+
+
+def perf_gpus(run: Callable = subprocess.run) -> list[dict]:
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        r = run(PERF_GPU_QUERY, capture_output=True, text=True, timeout=5, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_perf_gpus(r.stdout) if r.returncode == 0 else []
+
+
+class CpuRam:
+    """CPU load (since the previous sample) and RAM use, stdlib only: Win32 on Windows, /proc on Linux."""
+
+    def __init__(self) -> None:
+        self._prev: tuple[float, float] | None = None  # (busy, total) counters
+
+    def _counters(self) -> tuple[float, float] | None:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            idle, kern, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+            if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+                return None
+            v = lambda f: (f.dwHighDateTime << 32) | f.dwLowDateTime  # noqa: E731
+            total = v(kern) + v(user)  # kernel time includes idle time
+            return total - v(idle), total
+        try:
+            with open("/proc/stat", encoding="ascii") as f:
+                nums = [float(x) for x in f.readline().split()[1:]]
+        except (OSError, ValueError):
+            return None
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        return sum(nums) - idle, sum(nums)
+
+    @staticmethod
+    def _ram() -> tuple[float | None, float | None]:
+        if sys.platform == "win32":
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            m = MEMORYSTATUSEX()
+            m.dwLength = ctypes.sizeof(m)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return None, None
+            return (m.ullTotalPhys - m.ullAvailPhys) / 2**20, m.ullTotalPhys / 2**20
+        try:
+            info = {}
+            with open("/proc/meminfo", encoding="ascii") as f:
+                for line in f:
+                    k, _, rest = line.partition(":")
+                    info[k] = float(rest.split()[0]) / 1024
+            return info["MemTotal"] - info.get("MemAvailable", info.get("MemFree", 0)), info["MemTotal"]
+        except (OSError, ValueError, KeyError, IndexError):
+            return None, None
+
+    def sample(self) -> dict:
+        cur = self._counters()
+        cpu = None
+        if cur and self._prev and cur[1] > self._prev[1]:
+            cpu = round(100 * (cur[0] - self._prev[0]) / (cur[1] - self._prev[1]), 1)
+        self._prev = cur
+        used, total = self._ram()
+        return {"cpu_pct": cpu, "ram_used_mb": None if used is None else round(used),
+                "ram_total_mb": None if total is None else round(total)}
+
+
+def perf_loaded(base: str | None, get: Callable = requests.get) -> list[dict]:
+    """Models the engine holds in memory: name, GB in VRAM, total GB."""
+    if not base:
+        return []
+    try:
+        r = get(base.rstrip("/") + "/api/ps", timeout=3)
+        r.raise_for_status()
+        return [{"name": m.get("name") or m.get("model", ""), "vram_gb": round((m.get("size_vram") or 0) / 1e9, 2),
+                 "size_gb": round((m.get("size") or 0) / 1e9, 2)} for m in r.json().get("models", [])]
+    except (requests.RequestException, ValueError, AttributeError):
+        return []
+
+
+@dataclass
+class PerfCall:
+    model: str
+    provider: str  # "local" or a CLOUD_IDS entry
+    workload: str
+    ok: bool = True
+    error: str = ""
+    ttft_s: float | None = None  # wall clock, request sent -> first token (answer or thinking)
+    total_s: float = 0.0
+    load_s: float | None = None  # engine-reported model load inside this request
+    prompt_tokens: int | None = None
+    prompt_tps: float | None = None  # prompt reading speed (local engines report it; cloud does not)
+    gen_tokens: int | None = None
+    gen_tps: float | None = None
+    think: bool | None = None  # thinking was requested and accepted
+    json_ok: bool | None = None  # structured workload: the answer parsed as JSON
+    started: float = 0.0  # epoch seconds
+    first: float | None = None  # epoch seconds of the first token
+    ended: float = 0.0
+
+    def row(self) -> dict:
+        d = asdict(self)
+        for k in ("ttft_s", "total_s", "load_s", "prompt_tps", "gen_tps"):
+            if isinstance(d[k], float):
+                d[k] = round(d[k], 3 if k.endswith("_s") else 1)
+        return d
+
+
+def _perf_ns(v) -> float | None:
+    return v / 1e9 if isinstance(v, (int, float)) and v > 0 else None
+
+
+def _perf_json_ok(text: str) -> bool:
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.strip("`").split("\n", 1)[-1] if "\n" in t else t
+        t = t.rsplit("```", 1)[0]
+    try:
+        d = json.loads(t)
+    except ValueError:
+        return False
+    return isinstance(d, dict) and isinstance(d.get("steps"), list) and len(d["steps"]) > 0
+
+
+def perf_call_local(base: str, model: str, w: dict, num_ctx: int, *, messages: list[dict] | None = None,
+                    stop: threading.Event | None = None, on_state: Callable[[str], None] | None = None,
+                    post: Callable = requests.post, timeout: float = 1800) -> PerfCall:
+    """One streamed /api/chat request to an Ollama-compatible engine, timed from the engine's own counters."""
+    out = PerfCall(model, "local", w["id"], started=time.time())
+    body = {"model": model, "stream": True, "keep_alive": -1,
+            "messages": messages or [{"role": "user", "content": perf_prompt(w)}],
+            "options": {"temperature": 0, "seed": PERF_SEED, "num_predict": w["gen"], "num_ctx": num_ctx}}
+    if "think" in w:
+        body["think"] = bool(w["think"])
+        out.think = bool(w["think"])
+    if w.get("format") == "steps":
+        body["format"] = PERF_STEPS_SCHEMA
+    t0 = time.perf_counter()
+    text: list[str] = []
+    try:
+        for attempt in range(2):
+            if on_state:
+                on_state("reading prompt")
+            r = post(base.rstrip("/") + "/api/chat", json=body, stream=True, timeout=timeout)
+            if r.status_code >= 400:
+                try:
+                    msg = r.json().get("error", "") or f"HTTP {r.status_code}"
+                except ValueError:
+                    msg = f"HTTP {r.status_code}"
+                r.close()
+                if attempt == 0 and "think" in body and "think" in msg.lower():  # model can't think: run without
+                    body.pop("think")
+                    out.think = None
+                    continue
+                raise RuntimeError(msg)
+            break
+        with contextlib.closing(r):
+            for line in r.iter_lines():
+                if stop is not None and stop.is_set():
+                    out.ok, out.error = False, "stopped"
+                    break
+                if not line:
+                    continue
+                d = json.loads(line)
+                if d.get("error"):
+                    raise RuntimeError(d["error"])
+                m = d.get("message") or {}
+                if out.ttft_s is None and (m.get("content") or m.get("thinking")):
+                    out.ttft_s = time.perf_counter() - t0
+                    out.first = time.time()
+                    if on_state:
+                        on_state("generating")
+                text.append(m.get("content") or "")
+                if d.get("done"):
+                    out.load_s = _perf_ns(d.get("load_duration"))
+                    out.prompt_tokens = d.get("prompt_eval_count")
+                    pe, ge = _perf_ns(d.get("prompt_eval_duration")), _perf_ns(d.get("eval_duration"))
+                    out.gen_tokens = d.get("eval_count")
+                    if out.prompt_tokens and pe:
+                        out.prompt_tps = out.prompt_tokens / pe
+                    if out.gen_tokens and ge:
+                        out.gen_tps = out.gen_tokens / ge
+    except (requests.RequestException, ValueError, RuntimeError) as e:
+        out.ok, out.error = False, _one_line(e)
+    out.total_s = time.perf_counter() - t0
+    out.ended = time.time()
+    if out.ok and w.get("format") == "steps":
+        out.json_ok = _perf_json_ok("".join(text))
+    if on_state:
+        on_state("idle")
+    return out
+
+
+def _perf_sse(r) -> Iterator[dict]:
+    for raw in r.iter_lines(decode_unicode=True):
+        if not raw or not raw.startswith("data:"):
+            continue
+        data = raw[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            yield json.loads(data)
+        except ValueError:
+            continue
+
+
+def perf_call_cloud(provider: str, model: str, w: dict, key: str, *, base: str | None = None,
+                    stop: threading.Event | None = None, post: Callable = requests.post,
+                    timeout: float = CLOUD_TIMEOUT_S) -> PerfCall:
+    """One streamed request straight to a cloud provider's API (no LiteLLM): time to first token, tokens in and
+    out, and writing speed measured from the first to the last token."""
+    out = PerfCall(model, provider, w["id"], started=time.time())
+    base = (base or PERF_CLOUD_URLS[provider]).rstrip("/")
+    prompt, gen, think = perf_prompt(w), int(w["gen"]), bool(w.get("think"))
+    if provider == "openai":
+        url, headers = base + "/v1/chat/completions", {"Authorization": f"Bearer {key}"}
+        body: dict = {"model": model, "stream": True, "stream_options": {"include_usage": True}, "seed": PERF_SEED,
+                      "max_completion_tokens": gen, "messages": [{"role": "user", "content": prompt}]}
+        if w.get("format") == "steps":
+            body["response_format"] = {"type": "json_schema",
+                                       "json_schema": {"name": "steps", "schema": PERF_STEPS_SCHEMA}}
+    elif provider == "anthropic":
+        url = base + "/v1/messages"
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+        body = {"model": model, "stream": True, "max_tokens": gen, "messages": [{"role": "user", "content": prompt}]}
+        if think:
+            body.update(max_tokens=max(gen, 2048), thinking={"type": "enabled", "budget_tokens": 1024})
+        else:
+            body["temperature"] = 0
+    else:  # gemini
+        url = f"{base}/v1beta/models/{model}:streamGenerateContent?alt=sse"
+        headers = {"x-goog-api-key": key}
+        cfg: dict = {"maxOutputTokens": gen, "temperature": 0, "seed": PERF_SEED}
+        if w.get("format") == "steps":
+            cfg["responseMimeType"] = "application/json"
+        if "think" in w:
+            cfg["thinkingConfig"] = {"includeThoughts": think}
+        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": cfg}
+    if "think" in w:
+        out.think = think
+    t0 = time.perf_counter()
+    last: float | None = None
+    text: list[str] = []
+    try:
+        r = post(url, json=body, headers=headers, stream=True, timeout=timeout)
+        if r.status_code >= 400:
+            try:
+                j = r.json()
+                err = j.get("error")
+                msg = (err.get("message") if isinstance(err, dict) else err) or f"HTTP {r.status_code}"
+            except ValueError:
+                msg = f"HTTP {r.status_code}"
+            raise RuntimeError(f"{CLOUD_PROVIDERS[provider].label}: {msg}")
+        with contextlib.closing(r):
+            for ev in _perf_sse(r):
+                if stop is not None and stop.is_set():
+                    out.ok, out.error = False, "stopped"
+                    break
+                piece = ""
+                if provider == "openai":
+                    for ch in ev.get("choices") or []:
+                        dl = ch.get("delta") or {}
+                        piece += (dl.get("content") or "") + (dl.get("reasoning_content") or "")
+                        text.append(dl.get("content") or "")
+                    if ev.get("usage"):
+                        out.prompt_tokens = ev["usage"].get("prompt_tokens")
+                        out.gen_tokens = ev["usage"].get("completion_tokens")
+                elif provider == "anthropic":
+                    t = ev.get("type")
+                    if t == "message_start":
+                        out.prompt_tokens = ((ev.get("message") or {}).get("usage") or {}).get("input_tokens")
+                    elif t == "content_block_delta":
+                        dl = ev.get("delta") or {}
+                        piece = dl.get("text") or dl.get("thinking") or ""
+                        text.append(dl.get("text") or "")
+                    elif t == "message_delta":
+                        out.gen_tokens = (ev.get("usage") or {}).get("output_tokens")
+                    elif t == "error":
+                        raise RuntimeError((ev.get("error") or {}).get("message", "stream error"))
+                else:
+                    for c in ev.get("candidates") or []:
+                        for p in (c.get("content") or {}).get("parts") or []:
+                            piece += p.get("text") or ""
+                            if not p.get("thought"):
+                                text.append(p.get("text") or "")
+                    u = ev.get("usageMetadata") or {}
+                    if u:
+                        out.prompt_tokens = u.get("promptTokenCount", out.prompt_tokens)
+                        out.gen_tokens = (u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0)
+                if piece:
+                    now = time.perf_counter()
+                    if out.ttft_s is None:
+                        out.ttft_s = now - t0
+                        out.first = time.time()
+                    last = now
+    except (requests.RequestException, RuntimeError) as e:
+        out.ok, out.error = False, _one_line(e)
+    out.total_s = time.perf_counter() - t0
+    out.ended = time.time()
+    if out.gen_tokens and out.ttft_s is not None and last is not None and last - t0 > out.ttft_s:
+        out.gen_tps = out.gen_tokens / (last - t0 - out.ttft_s)
+    if out.ok and w.get("format") == "steps":
+        out.json_ok = _perf_json_ok("".join(text))
+    return out
+
+
+def perf_cold_load(base: str, model: str, num_ctx: int, *, post: Callable = requests.post,
+                   get: Callable = requests.get) -> dict:
+    """Unload `model`, then load it again and pin it: load time and the VRAM it takes."""
+    base = base.rstrip("/")
+    res = {"model": model, "ok": True, "error": "", "load_s": None, "wall_s": None, "vram_gb": None, "size_gb": None}
+    try:
+        post(base + "/api/generate", json={"model": model, "keep_alive": 0}, timeout=120)
+        t0 = time.perf_counter()
+        r = post(base + "/api/generate", json={"model": model, "keep_alive": -1, "options": {"num_ctx": num_ctx}},
+                 timeout=1800)
+        res["wall_s"] = round(time.perf_counter() - t0, 2)
+        if r.status_code >= 400:
+            raise RuntimeError(r.json().get("error", f"HTTP {r.status_code}"))
+        ld = _perf_ns(r.json().get("load_duration"))
+        res["load_s"] = round(ld, 2) if ld else res["wall_s"]
+        for m in perf_loaded(base, get):
+            if m["name"] == model:
+                res.update(vram_gb=m["vram_gb"], size_gb=m["size_gb"])
+    except (requests.RequestException, ValueError, RuntimeError) as e:
+        res.update(ok=False, error=_one_line(e))
+    return res
+
+
+@dataclass(frozen=True)
+class PerfModel:
+    name: str
+    provider: str = "local"  # local | anthropic | openai | gemini
+
+    @property
+    def label(self) -> str:
+        return self.name if self.provider == "local" else f"{self.provider}/{self.name}"
+
+    @staticmethod
+    def parse(spec: str) -> "PerfModel":
+        """"qwen3:8b" (local) or "openai/gpt-5-mini" (cloud)."""
+        head, sep, rest = spec.partition("/")
+        if sep and head in CLOUD_IDS:
+            return PerfModel(rest, head)
+        return PerfModel(spec, "local")
+
+
+class PerfAborted(Exception):
+    pass
+
+
+def _med(xs: list) -> float | None:
+    xs = [x for x in xs if isinstance(x, (int, float))]
+    return round(statistics.median(xs), 2) if xs else None
+
+
+def _p95(xs: list) -> float | None:
+    xs = sorted(x for x in xs if isinstance(x, (int, float)))
+    return round(xs[min(len(xs) - 1, int(round(0.95 * (len(xs) - 1))))], 2) if xs else None
+
+
+class StressTest:
+    """One run of the chosen tests over the chosen models. run() blocks; call it in a thread and read
+    `progress` from another. stop() ends it at the next request (streams are closed mid-answer)."""
+
+    def __init__(self, *, base: str | None, models: list[PerfModel], tests: list[str], minutes: float = 5.0,
+                 num_ctx: int = 32768, temp_limit: float = PERF_TEMP_LIMIT_C,
+                 cloud_cap: int = PERF_CLOUD_TOKEN_CAP, cloud_ok: list[str] | None = None,
+                 workloads: list[str] | None = None, keys: Callable[[str], str | None] = cloud_key,
+                 cloud_urls: dict | None = None, library: "Library | None" = None,
+                 gpus: Callable[[], list[dict]] | None = None, sysmeter: CpuRam | None = None,
+                 ramp_parallel: tuple[int, ...] = PERF_RAMP_PARALLEL, sample_every: float = 1.0,
+                 env: dict | None = None, settings: Settings | None = None) -> None:
+        self.base = base.rstrip("/") if base else None
+        self.models = list(dict.fromkeys(models))
+        self.tests = [t for t in PERF_TESTS if t in tests]
+        self.minutes = max(0.05, float(minutes))
+        self.num_ctx = int(num_ctx)
+        self.temp_limit = float(temp_limit)
+        self.cloud_cap = int(cloud_cap)
+        self.cloud_ok = set(cloud_ok or [])
+        self.workloads = [w for w in PERF_WORKLOADS if w["id"] in (workloads or PERF_WORKLOAD_IDS)]
+        self.keys = keys
+        self.cloud_urls = cloud_urls or {}
+        self.library = library
+        self.gpus = gpus or (lambda: perf_gpus())
+        self.sysmeter = sysmeter or CpuRam()
+        self.ramp_parallel = tuple(ramp_parallel)
+        self.sample_every = sample_every
+        self.env = env or {}
+        self.settings = settings
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self.reason = ""
+        self.cloud_used = 0
+        self.samples: list[dict] = []
+        self.calls: list[dict] = []
+        self.results: dict = {}
+        self.state: dict[str, str] = {m.label: "queued" for m in self.models}
+        self.progress = {"phase": "", "step": 0, "of": 0, "log": [], "finished": False, "aborted": False,
+                         "error": "", "report_id": None}
+        self._loaded_before: set[str] = set()
+
+    # ---- plan ----
+    @property
+    def local(self) -> list[PerfModel]:
+        return [m for m in self.models if m.provider == "local"]
+
+    @property
+    def cloud(self) -> list[PerfModel]:
+        return [m for m in self.models if m.provider != "local"]
+
+    def _fits(self, w: dict) -> bool:
+        return w["prompt_tokens"] + w["gen"] <= self.num_ctx * 0.95
+
+    def _speed_workloads(self, cloud: bool) -> list[dict]:
+        return [w for w in self.workloads if cloud or self._fits(w)]
+
+    def _cloud_estimate(self) -> int:
+        """Tokens (in + out) the planned cloud requests will use, at most."""
+        if not self.cloud:
+            return 0
+        per_model = 0
+        if "speed" in self.tests:
+            per_model += sum(w["prompt_tokens"] + w["gen"] for w in self._speed_workloads(True))
+        short = perf_workload("short")
+        if "ramp" in self.tests:
+            per_model += (short["prompt_tokens"] + short["gen"]) * (len(self.models) + 1)
+        if "soak" in self.tests:  # one short request every ~10 s
+            per_model += int(self.minutes * 6) * (short["prompt_tokens"] + short["gen"])
+        return per_model * len(self.cloud)
+
+    def plan(self) -> dict:
+        problems: list[str] = []
+        if not self.models and any(t in self.tests for t in ("cold_load", "speed", "ramp", "context", "soak")):
+            problems.append("Pick at least one model.")
+        if self.local and not self.base:
+            problems.append("The engine isn't running, so local models can't be tested.")
+        for m in self.cloud:
+            if m.provider not in self.cloud_ok:
+                problems.append(f"{CLOUD_PROVIDERS[m.provider].label} isn't switched on for this run.")
+            elif not self.keys(m.provider):
+                problems.append(f"No {CLOUD_PROVIDERS[m.provider].label} API key saved.")
+        est = self._cloud_estimate()
+        if est > self.cloud_cap:
+            problems.append(f"Cloud tests would use about {est:,} tokens; the cap is {self.cloud_cap:,}. "
+                            "Raise the cap or pick fewer cloud tests.")
+        steps = [PERF_TEST_NAMES[t] for t in self.tests]
+        skipped = [w["name"] for w in self.workloads if not self._fits(w)] if self.local else []
+        return {"tests": steps, "models": [m.label for m in self.models], "cloud_tokens": est,
+                "cloud_cap": self.cloud_cap, "skipped_local": skipped, "problems": problems,
+                "minutes": self.minutes if "soak" in self.tests else 0}
+
+    # ---- control ----
+    def stop(self, reason: str = "Stopped.") -> None:
+        if not self._stop.is_set():
+            self.reason = reason
+            self._stop.set()
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop.is_set()
+
+    def _check(self) -> None:
+        if self._stop.is_set():
+            raise PerfAborted(self.reason)
+
+    def _log(self, text: str) -> None:
+        with self._lock:
+            self.progress["log"].append(f"{time.strftime('%H:%M:%S')}  {text}")
+            del self.progress["log"][:-200]
+
+    def _set(self, label: str, state: str) -> None:
+        with self._lock:
+            self.state[label] = state
+
+    def _watch(self) -> None:
+        """Hardware samples once a second; aborts the run when a GPU reaches the temperature limit."""
+        while not self.progress["finished"]:
+            gpus = self.gpus()
+            s = {"t": round(time.time(), 1), "gpus": gpus, **self.sysmeter.sample()}
+            with self._lock:
+                self.samples.append(s)
+            hot = [g for g in gpus if g.get("temp") is not None and g["temp"] >= self.temp_limit]
+            if hot:
+                g = hot[0]
+                self.stop(f"GPU {g['index']} ({g['name']}) reached {g['temp']:.0f} °C; the limit is "
+                          f"{self.temp_limit:.0f} °C. Run stopped to protect the card.")
+            if self._stop.wait(self.sample_every):
+                if self.progress["finished"]:
+                    return
+                time.sleep(self.sample_every)
+
+    # ---- requests ----
+    def _call(self, m: PerfModel, w: dict, *, messages: list[dict] | None = None, test: str) -> PerfCall:
+        self._check()
+        if m.provider == "local":
+            c = perf_call_local(self.base, m.name, w, self.num_ctx, messages=messages, stop=self._stop,
+                                on_state=lambda s: self._set(m.label, s))
+        else:
+            need = w["prompt_tokens"] + w["gen"]
+            with self._lock:
+                over = self.cloud_used + need > self.cloud_cap
+            if over:
+                c = PerfCall(m.name, m.provider, w["id"], ok=False, error="cloud token cap reached",
+                             started=time.time(), ended=time.time())
+            else:
+                self._set(m.label, "waiting for provider")
+                c = perf_call_cloud(m.provider, m.name, w, self.keys(m.provider) or "",
+                                    base=self.cloud_urls.get(m.provider), stop=self._stop)
+                with self._lock:
+                    self.cloud_used += (c.prompt_tokens or 0) + (c.gen_tokens or 0) or need
+                self._set(m.label, "idle")
+        row = c.row()
+        row.update(test=test, label=m.label)
+        with self._lock:
+            self.calls.append(row)
+        if not c.ok and c.error != "stopped":
+            self._log(f"{m.label} · {w['name']}: {c.error}")
+        self._check()
+        return c
+
+    # ---- tests ----
+    def _t_cold_load(self) -> dict:
+        rows = []
+        for m in self.local:
+            self._check()
+            self._set(m.label, "loading")
+            self._log(f"Cold load {m.label}…")
+            r = perf_cold_load(self.base, m.name, self.num_ctx)
+            self._set(m.label, "idle")
+            rows.append(r)
+            self._log(f"{m.label}: loaded in {r['load_s']} s, {r['vram_gb']} GB in VRAM" if r["ok"]
+                      else f"{m.label}: load failed: {r['error']}")
+        return {"rows": rows}
+
+    def _t_speed(self) -> dict:
+        rows = []
+        for m in self.models:
+            for w in self._speed_workloads(m.provider != "local"):
+                self._log(f"{m.label} · {w['name']}…")
+                c = self._call(m, w, test="speed")
+                rows.append({**c.row(), "label": m.label, "name": w["name"]})
+            skipped = [w["name"] for w in self.workloads if m.provider == "local" and not self._fits(w)]
+            if skipped:
+                self._log(f"{m.label}: skipped {', '.join(skipped)} (context is {self.num_ctx:,} tokens)")
+        app_rows = []
+        if self.settings is not None and self.library is not None and self.library.page_counts():
+            for m in self.local:  # the app's real answer path (harness + step-card JSON), local models
+                self._check()
+                self._log(f"{m.label} · App answer (step cards through the agent)…")
+                self._set(m.label, "generating")
+                r = perf_app_answer(self.library, self.settings, self.base, m.name)
+                self._set(m.label, "idle")
+                app_rows.append({**r, "label": m.label})
+                if not r["ok"]:
+                    self._log(f"{m.label} · App answer: {r['error']}")
+        return {"rows": rows, "app": app_rows}
+
+    def _parallel(self, jobs: list[tuple[PerfModel, dict]], test: str) -> tuple[list[PerfCall], float]:
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as ex:
+            futs = [ex.submit(self._call, m, w, test=test) for m, w in jobs]
+            out = []
+            for f in futs:
+                try:
+                    out.append(f.result())
+                except PerfAborted:
+                    pass
+        self._check()
+        return out, time.perf_counter() - t0
+
+    @staticmethod
+    def _overlap(a: PerfCall, b: PerfCall) -> bool:
+        """True when the two requests were writing at the same time."""
+        if not (a.first and b.first):
+            return False
+        return max(a.first, b.first) < min(a.ended, b.ended)
+
+    def _t_ramp(self) -> dict:
+        short = perf_workload("short")
+        steps = []
+        for n in range(1, len(self.models) + 1):
+            group = self.models[:n]
+            self._log(f"Ramp: {n} model{'s' if n > 1 else ''} at once…")
+            calls, wall = self._parallel([(m, short) for m in group], "ramp")
+            per = {c.provider + "/" + c.model if c.provider != "local" else c.model: c for c in calls}
+            steps.append({"models": n, "wall_s": round(wall, 2),
+                          "aggregate_tps": round(sum(c.gen_tps or 0 for c in calls), 1),
+                          "errors": sum(not c.ok for c in calls),
+                          "per_model": [{"label": k, "gen_tps": c.gen_tps and round(c.gen_tps, 1),
+                                         "ttft_s": c.ttft_s and round(c.ttft_s, 2), "ok": c.ok, "error": c.error}
+                                        for k, c in per.items()]})
+        parallel = []
+        for m in self.local:
+            base_tps = None
+            for k in self.ramp_parallel:
+                self._log(f"Ramp: {m.label} with {k} request{'s' if k > 1 else ''} at once…")
+                calls, wall = self._parallel([(m, short)] * k, "ramp")
+                tps = [c.gen_tps for c in calls if c.gen_tps]
+                per_req = _med(tps)
+                if k == 1:
+                    base_tps = per_req
+                parallel.append({"label": m.label, "parallel": k, "wall_s": round(wall, 2),
+                                 "aggregate_tps": round(sum(tps), 1), "per_request_tps": per_req,
+                                 "ttft_s": _med([c.ttft_s for c in calls]),
+                                 "slowdown": round(base_tps / per_req, 2) if base_tps and per_req else None,
+                                 "errors": sum(not c.ok for c in calls)})
+        r1 = None
+        if len(self.local) >= 2 and len(self.cloud) >= 2:
+            self._log("R1 check: 2 local + 2 cloud models at once…")
+            group = self.local[:2] + self.cloud[:2]
+            calls, wall = self._parallel([(m, short) for m in group], "r1")
+            loc = [c for c in calls if c.provider == "local"]
+            ok_all = len(calls) == 4 and all(c.ok for c in calls)
+            together = len(loc) == 2 and self._overlap(loc[0], loc[1])
+            why = ("All four answered; the two local models wrote at the same time." if ok_all and together else
+                   "A request failed: " + "; ".join(f"{c.model}: {c.error}" for c in calls if not c.ok) if not ok_all
+                   else "The two local models took turns instead of running together (they may not fit in VRAM "
+                        "at once, or the engine runs one request at a time).")
+            r1 = {"pass": ok_all and together, "why": why, "wall_s": round(wall, 2),
+                  "calls": [c.row() for c in calls]}
+            self._log(("R1 PASS: " if r1["pass"] else "R1 FAIL: ") + why)
+        return {"steps": steps, "parallel": parallel, "r1": r1}
+
+    def _t_context(self) -> dict:
+        out = []
+        for m in self.local:
+            self._log(f"Context stress {m.label}…")
+            messages: list[dict] = []
+            turns = []
+            for i in range(64):
+                messages.append({"role": "user", "content": synthetic_text(1000, PERF_SEED + i)
+                                 + "\n\nSummarise the notes so far in two sentences."})
+                c = self._call(m, {"id": "context", "name": "Context turn", "prompt_tokens": 0, "gen": 64},
+                               messages=messages, test="context")
+                turns.append({"turn": i + 1, "prompt_tokens": c.prompt_tokens, "prompt_tps": c.prompt_tps and
+                              round(c.prompt_tps, 1), "gen_tps": c.gen_tps and round(c.gen_tps, 1),
+                              "ttft_s": c.ttft_s and round(c.ttft_s, 2), "ok": c.ok, "error": c.error})
+                if not c.ok or (c.prompt_tokens or 0) >= self.num_ctx * 0.9:
+                    break
+                messages.append({"role": "assistant", "content": "Noted."})
+            out.append({"label": m.label, "turns": turns,
+                        "max_prompt_tokens": max((t["prompt_tokens"] or 0 for t in turns), default=0)})
+        return {"models": out}
+
+    def _t_soak(self) -> dict:
+        end = time.time() + self.minutes * 60
+        first_sample = len(self.samples)
+        loads = [perf_workload("short")] + [w for w in self.workloads if w["id"] == "long_4k" and self._fits(w)]
+        counts: dict[str, list[int]] = {m.label: [0, 0] for m in self.models}  # [requests, errors]
+
+        def loop(m: PerfModel) -> None:
+            i = 0
+            while time.time() < end and not self._stop.is_set():
+                w = loads[i % len(loads)] if m.provider == "local" else loads[0]
+                try:
+                    c = self._call(m, w, test="soak")
+                except PerfAborted:
+                    return
+                counts[m.label][0] += 1
+                counts[m.label][1] += not c.ok
+                i += 1
+                if m.provider != "local":  # keep cloud spend low: one request every ~10 s
+                    self._stop.wait(10)
+
+        self._log(f"Soak for {self.minutes:g} min…")
+        with ThreadPoolExecutor(max_workers=max(1, len(self.models))) as ex:
+            list(ex.map(loop, self.models))
+        self._check()
+        samples = self.samples[first_sample:]
+        gpus: dict[int, dict] = {}
+        for s in samples:
+            for g in s["gpus"]:
+                gpus.setdefault(g["index"], {"name": g["name"], "temps": [], "sm": [], "used": []})
+                gpus[g["index"]]["temps"].append(g.get("temp"))
+                gpus[g["index"]]["sm"].append(g.get("sm_mhz"))
+                gpus[g["index"]]["used"].append(g.get("used_mb"))
+        hw = []
+        for idx, g in sorted(gpus.items()):
+            sm = [x for x in g["sm"] if x]
+            n = max(1, len(sm) // 6)
+            early, late = (_med(sm[:n]), _med(sm[-n:])) if sm else (None, None)
+            used = [x for x in g["used"] if x is not None]
+            hw.append({"index": idx, "name": g["name"], "max_temp": max((t for t in g["temps"] if t is not None),
+                                                                        default=None),
+                       "sm_start": early, "sm_end": late,
+                       "throttled": bool(early and late and late < early * 0.9),
+                       "vram_creep_mb": round(used[-1] - used[0]) if len(used) > 1 else None})
+        return {"minutes": self.minutes, "requests": {k: v[0] for k, v in counts.items()},
+                "errors": {k: v[1] for k, v in counts.items()}, "gpus": hw}
+
+    def _t_internals(self) -> dict:
+        res: dict = {}
+        lib = self.library
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "sample.pdf"
+            make_sample_pdf(pdf)
+            t0 = time.perf_counter()
+            pages = list(extract_pages(pdf, "sample.pdf"))
+            res["ingest_pages_per_s"] = round(len(pages) / max(time.perf_counter() - t0, 1e-6), 2)
+        if lib is None or not lib.page_counts():
+            res["note"] = "No manuals indexed: library timings skipped."
+            return res
+        if hasattr(lib, "_cache"):
+            lib._cache = None  # time the first search of a session, cache build included
+        t0 = time.perf_counter()
+        lib.search(PERF_SEARCH_QUERIES[0])
+        res["first_search_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        times = []
+        for q in PERF_SEARCH_QUERIES:
+            t0 = time.perf_counter()
+            lib.search(q)
+            times.append((time.perf_counter() - t0) * 1000)
+        res["search_ms_median"], res["search_ms_p95"] = _med(times), _p95(times)
+        file, n = max(lib.page_counts().items(), key=lambda kv: kv[1])
+        renders, ocrs = [], []
+        with fitz.open(lib.pdf_path(file)) as doc:
+            for p in range(min(5, n)):
+                t0 = time.perf_counter()
+                png = doc[p].get_pixmap(dpi=200).tobytes("png")
+                renders.append((time.perf_counter() - t0) * 1000)
+                if p < 2:
+                    t0 = time.perf_counter()
+                    ocr_png(png)
+                    ocrs.append((time.perf_counter() - t0) * 1000)
+        res["render_ms_median"], res["ocr_ms_median"] = _med(renders), _med(ocrs)
+        figs = []
+        with fitz.open(lib.pdf_path(file)) as doc:
+            for p in range(min(3, n)):
+                t0 = time.perf_counter()
+                parse_legend(doc[p], figure_boxes(doc[p], ocr_png))
+                figs.append((time.perf_counter() - t0) * 1000)
+        res["figure_ms_median"] = _med(figs)
+        t0, got = time.perf_counter(), []  # indexing speed on the owner's own manual: first 10 pages
+        for pg in extract_pages(lib.pdf_path(file), file):
+            got.append(pg)
+            if len(got) >= 10:
+                break
+        res["ingest_owner_pages_per_s"] = round(len(got) / max(time.perf_counter() - t0, 1e-6), 2)
+        texts = [c.text for pg in got for c in chunk_page(pg)]
+        if texts:
+            t0 = time.perf_counter()
+            lib.embedder.embed_docs(texts)
+            res["embed_chunks_per_s"] = round(len(texts) / max(time.perf_counter() - t0, 1e-6), 1)
+        res["agent_run"] = perf_agent_run(lib)
+        return res
+
+    # ---- run ----
+    def run(self) -> dict:
+        started = time.time()
+        problems = self.plan()["problems"]
+        self._loaded_before = {m["name"] for m in perf_loaded(self.base)}
+        watcher = threading.Thread(target=self._watch, name="perf-watch", daemon=True)
+        if problems:
+            self.progress.update(finished=True, aborted=True, error=" ".join(problems))
+            return self._report(started)
+        watcher.start()
+        self.progress["of"] = len(self.tests)
+        try:
+            for i, t in enumerate(self.tests, 1):
+                self._check()
+                self.progress.update(phase=PERF_TEST_NAMES[t], step=i)
+                self._log(f"— {PERF_TEST_NAMES[t]} —")
+                self.results[t] = getattr(self, f"_t_{t}")()
+        except PerfAborted as e:
+            self.progress.update(aborted=True, error=str(e) or "Stopped.")
+            self._log(str(e) or "Stopped.")
+        except Exception as e:  # noqa: BLE001 - shown to the owner, run report still saved
+            self.progress.update(aborted=True, error=_one_line(e))
+            self._log("Error: " + _one_line(e))
+        finally:
+            for label in self.state:
+                self._set(label, "idle")
+            self._unload_new()
+            self.progress["finished"] = True
+            self._stop.set()  # wakes the watcher
+        return self._report(started)
+
+    def _unload_new(self) -> None:
+        """Unload local models this run loaded, so VRAM goes back to what it was."""
+        if not self.base:
+            return
+        for m in perf_loaded(self.base):
+            if m["name"] not in self._loaded_before and any(x.name == m["name"] for x in self.local):
+                with contextlib.suppress(requests.RequestException):
+                    requests.post(self.base + "/api/generate", json={"model": m["name"], "keep_alive": 0}, timeout=30)
+
+    def _report(self, started: float) -> dict:
+        summary = []
+        for m in self.models:
+            mine = [c for c in self.calls if c["label"] == m.label and c["ok"]]
+            load = next((r["load_s"] for r in (self.results.get("cold_load") or {}).get("rows", [])
+                         if r["model"] == m.name and r["ok"]), None)
+            gen = _med([c["gen_tps"] for c in mine])
+            summary.append({"label": m.label, "provider": m.provider, "load_s": load,
+                            "ttft_s": _med([c["ttft_s"] for c in mine if c["test"] == "speed"]),
+                            "prompt_tps": _med([c["prompt_tps"] for c in mine]), "gen_tps": gen,
+                            "score": gen, "requests": len([c for c in self.calls if c["label"] == m.label]),
+                            "errors": len([c for c in self.calls if c["label"] == m.label and not c["ok"]])})
+        return {"format": "smolagent-perf", "version": 1, "started": started, "ended": time.time(),
+                "aborted": self.progress["aborted"], "error": self.progress["error"],
+                "tests": self.tests, "models": [m.label for m in self.models], "num_ctx": self.num_ctx,
+                "temp_limit": self.temp_limit, "cloud_cap": self.cloud_cap, "cloud_used": self.cloud_used,
+                "env": self.env, "summary": summary, "results": self.results, "calls": self.calls,
+                "samples": self.samples}
+
+
+def perf_agent_run(library: "Library") -> dict:
+    """The app's own loop and tools with a model that answers instantly: loop overhead and each tool's time."""
+    counts = library.page_counts()
+    if not counts:
+        return {"note": "no manuals"}
+    file, n = max(counts.items(), key=lambda kv: kv[1])
+    pages = [p for p in (1, 2, 3) if p <= n]
+    tool_ms: dict[str, list[float]] = {}
+    from smolagents import ChatMessage, ChatMessageToolCall, Model
+    from smolagents.models import ChatMessageToolCallFunction
+
+    script = [("search_manuals", {"query": "brake caliper guide bolt"})]
+    script += [("read_page", {"file": file, "page": p}) for p in pages] + [("final_answer", {"answer": "done"})]
+
+    class Scripted(Model):  # a fixed tool sequence, no inference
+        def __init__(self) -> None:
+            super().__init__(model_id="perf-scripted")
+            self.i = 0
+
+        def generate(self, messages, stop_sequences=None, response_format=None, tools_to_call_from=None, **kw):
+            name, args = script[min(self.i, len(script) - 1)]
+            self.i += 1
+            return ChatMessage(role="assistant", content="", tool_calls=[ChatMessageToolCall(
+                id=f"p{self.i}", type="function", function=ChatMessageToolCallFunction(name=name, arguments=args))])
+
+    agent = build_agent(library, Scripted())
+    for name, tool in agent.tools.items():
+        orig = tool.forward
+
+        def timed(*a, _o=orig, _n=name, **kw):
+            t0 = time.perf_counter()
+            try:
+                return _o(*a, **kw)
+            finally:
+                tool_ms.setdefault(_n, []).append((time.perf_counter() - t0) * 1000)
+
+        tool.forward = timed
+    t0 = time.perf_counter()
+    try:
+        agent.run("perf", max_steps=len(pages) + 3)
+    except Exception as e:  # noqa: BLE001
+        return {"error": _one_line(e)}
+    total = (time.perf_counter() - t0) * 1000
+    tools_total = sum(sum(v) for v in tool_ms.values())
+    return {"total_ms": round(total, 1), "tools_ms": {k: _med(v) for k, v in tool_ms.items()},
+            "loop_overhead_ms": round(max(0.0, total - tools_total), 1)}
+
+
+PERF_APP_QUESTION = "How do I replace the front brake pads? Give the steps and the torque values."
+
+
+def perf_app_answer(library: "Library", s: Settings, base: str, model: str) -> dict:
+    """One structured answer through the app's real path (smolagents loop, LiteLLM, step-card JSON): wall time,
+    agent steps and whether the JSON parsed. This is the number the harness work (Stage 2) must beat."""
+    s2 = replace(s, provider="ollama", ollama_url=base, thorough_provider="local", thorough_model=model,
+                 thorough_think=False)
+    out = {"model": model, "ok": True, "error": "", "wall_s": None, "agent_steps": None, "json_ok": None,
+           "answer_steps": None}
+    t0 = time.perf_counter()
+    try:
+        agent = build_agent(library, build_model(s2, "thorough", engine_url=base, can_think=False), structured=True)
+        raw = agent.run(PERF_APP_QUESTION)
+        parsed = parse_answer(raw, library.page_counts(), set())
+        out.update(json_ok=bool(parsed.get("structured")), answer_steps=len(parsed.get("steps") or []),
+                   agent_steps=len(getattr(agent.memory, "steps", []) or []))
+    except Exception as e:  # noqa: BLE001 - recorded in the report
+        out.update(ok=False, error=_one_line(e))
+    out["wall_s"] = round(time.perf_counter() - t0, 2)
+    return out
+
+
+def perf_root() -> Path:
+    p = data_dir() / "perf"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def save_perf_report(report: dict, root: Path | None = None) -> str:
+    """Write report.json + report.html into a new run folder; returns the run id (the folder name)."""
+    root = root or perf_root()
+    rid = datetime.fromtimestamp(report.get("started") or time.time()).strftime("%Y-%m-%d_%H-%M-%S")
+    d = root / rid
+    n = 1
+    while d.exists():
+        n += 1
+        d = root / f"{rid}_{n}"
+    d.mkdir(parents=True)
+    (d / "report.json").write_text(json.dumps(report, indent=1), "utf-8")
+    (d / "report.html").write_text(perf_report_html(report), "utf-8")
+    return d.name
+
+
+def list_perf_runs(root: Path | None = None) -> list[dict]:
+    root = root or perf_root()
+    out = []
+    for d in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True):
+        try:
+            r = json.loads((d / "report.json").read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        out.append({"id": d.name, "started": r.get("started"), "tests": r.get("tests", []),
+                    "models": r.get("models", []), "aborted": r.get("aborted"), "error": r.get("error", ""),
+                    "summary": r.get("summary", [])})
+    return out
+
+
+def _h(v) -> str:
+    import html as _html
+
+    return _html.escape("" if v is None else str(v))
+
+
+def _svg_lines(series: dict[str, list[tuple[float, float]]], w: int = 640, h: int = 180, xl: str = "",
+               yl: str = "") -> str:
+    pts = [p for s in series.values() for p in s if p[1] is not None]
+    if not pts:
+        return ""
+    x0, x1 = min(p[0] for p in pts), max(p[0] for p in pts)
+    y1 = max(p[1] for p in pts) or 1
+    x1 = x1 if x1 > x0 else x0 + 1
+    colors = ("#2f6fde", "#d9822b", "#2e9e6a", "#b4457f", "#7a5af8", "#8a8f98")
+    out = [f'<svg viewBox="0 0 {w} {h + 30}" width="100%" role="img" aria-label="{_h(yl)}">',
+           f'<line x1="40" y1="{h}" x2="{w}" y2="{h}" stroke="#bbb"/><line x1="40" y1="0" x2="40" y2="{h}" '
+           f'stroke="#bbb"/><text x="0" y="12" font-size="11">{y1:.0f}</text>'
+           f'<text x="44" y="{h + 14}" font-size="11">{_h(xl)}</text>']
+    for i, (name, s) in enumerate(series.items()):
+        c = colors[i % len(colors)]
+        pp = " ".join(f"{40 + (x - x0) / (x1 - x0) * (w - 50):.1f},{h - (y or 0) / y1 * (h - 10):.1f}"
+                      for x, y in s if y is not None)
+        out.append(f'<polyline fill="none" stroke="{c}" stroke-width="2" points="{pp}"/>'
+                   f'<text x="{60 + i * 150}" y="{h + 28}" font-size="11" fill="{c}">{_h(name)}</text>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def perf_report_html(r: dict) -> str:
+    """One self-contained page: summary per model, then each test."""
+    def table(rows: list[dict], cols: list[tuple[str, str]]) -> str:
+        if not rows:
+            return "<p class=m>Nothing recorded.</p>"
+        head = "".join(f"<th>{_h(t)}</th>" for _, t in cols)
+        body = "".join("<tr>" + "".join(f"<td>{_h(row.get(k))}</td>" for k, _ in cols) + "</tr>" for row in rows)
+        return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+
+    when = datetime.fromtimestamp(r.get("started") or 0).strftime("%Y-%m-%d %H:%M")
+    res = r.get("results", {})
+    parts = [f"<h1>SmolAgent performance report</h1><p class=m>{_h(when)} · tests: "
+             f"{_h(', '.join(PERF_TEST_NAMES.get(t, t) for t in r.get('tests', [])))} · context "
+             f"{r.get('num_ctx'):,} tokens · cloud tokens used {r.get('cloud_used', 0):,}</p>"]
+    if r.get("aborted"):
+        parts.append(f"<p class=bad>Run ended early: {_h(r.get('error'))}</p>")
+    env = r.get("env") or {}
+    if env:
+        parts.append("<p class=m>" + " · ".join(f"{_h(k)}: {_h(v)}" for k, v in env.items()) + "</p>")
+    parts.append("<h2>Summary</h2><p class=m>Score = median writing speed (tokens/s) over every request that ran."
+                 "</p>" + table(r.get("summary", []), [("label", "Model"), ("load_s", "Load s"),
+                                                        ("ttft_s", "First token s"), ("prompt_tps", "Reading tok/s"),
+                                                        ("gen_tps", "Writing tok/s"), ("score", "Score"),
+                                                        ("requests", "Requests"), ("errors", "Errors")]))
+    if "cold_load" in res:
+        parts.append("<h2>Cold load</h2>" + table(res["cold_load"]["rows"], [
+            ("model", "Model"), ("load_s", "Load s"), ("wall_s", "Wall s"), ("vram_gb", "VRAM GB"),
+            ("size_gb", "Size GB"), ("error", "Error")]))
+    if "speed" in res:
+        parts.append("<h2>Single-model speed</h2>" + table(res["speed"]["rows"], [
+            ("label", "Model"), ("name", "Workload"), ("ttft_s", "First token s"), ("prompt_tokens", "Prompt tok"),
+            ("prompt_tps", "Reading tok/s"), ("gen_tokens", "Written tok"), ("gen_tps", "Writing tok/s"),
+            ("think", "Thinking"), ("json_ok", "Valid JSON"), ("error", "Error")]))
+        if res["speed"].get("app"):
+            parts.append("<h3>App answer: step cards through the agent loop</h3>" + table(res["speed"]["app"], [
+                ("label", "Model"), ("wall_s", "Wall s"), ("agent_steps", "Agent steps"), ("json_ok", "Valid JSON"),
+                ("answer_steps", "Steps in answer"), ("error", "Error")]))
+    if "ramp" in res:
+        rp = res["ramp"]
+        parts.append("<h2>Concurrency ramp</h2>" + table(rp["steps"], [
+            ("models", "Models at once"), ("wall_s", "Wall s"), ("aggregate_tps", "Total tok/s"),
+            ("errors", "Errors")]))
+        if rp.get("parallel"):
+            parts.append("<h3>Parallel requests per model</h3>" + table(rp["parallel"], [
+                ("label", "Model"), ("parallel", "Requests at once"), ("aggregate_tps", "Total tok/s"),
+                ("per_request_tps", "Per request tok/s"), ("slowdown", "Slowdown ×"), ("ttft_s", "First token s"),
+                ("errors", "Errors")]))
+        if rp.get("r1"):
+            parts.append(f"<h3>R1 check: 2 local + 2 cloud at once</h3><p class={'ok' if rp['r1']['pass'] else 'bad'}>"
+                         f"{'PASS' if rp['r1']['pass'] else 'FAIL'}: {_h(rp['r1']['why'])}</p>")
+    if "context" in res:
+        parts.append("<h2>Context stress</h2><p class=m>Raw engine: the conversation grows until the context is "
+                     "90% full. Compaction time is measured once the Stage 2 loop compacts history.</p>")
+        series = {m["label"]: [(t["prompt_tokens"] or 0, t["gen_tps"]) for t in m["turns"]]
+                  for m in res["context"]["models"]}
+        parts.append(_svg_lines(series, xl="prompt tokens →", yl="writing tok/s"))
+        for m in res["context"]["models"]:
+            parts.append(f"<h3>{_h(m['label'])}</h3>" + table(m["turns"], [
+                ("turn", "Turn"), ("prompt_tokens", "Prompt tok"), ("prompt_tps", "Reading tok/s"),
+                ("gen_tps", "Writing tok/s"), ("ttft_s", "First token s"), ("error", "Error")]))
+    if "soak" in res:
+        s = res["soak"]
+        parts.append(f"<h2>Soak ({s['minutes']:g} min)</h2>" + table(
+            [{"label": k, "requests": v, "errors": s["errors"].get(k)} for k, v in s["requests"].items()],
+            [("label", "Model"), ("requests", "Requests"), ("errors", "Errors")]) + table(s["gpus"], [
+                ("index", "GPU"), ("name", "Name"), ("max_temp", "Max °C"), ("sm_start", "Clock start MHz"),
+                ("sm_end", "Clock end MHz"), ("throttled", "Throttled"), ("vram_creep_mb", "VRAM creep MB")]))
+    if "internals" in res:
+        i = dict(res["internals"])
+        ar = i.pop("agent_run", None)
+        parts.append("<h2>App internals</h2>" + table([{"k": k, "v": v} for k, v in i.items()],
+                                                     [("k", "Measure"), ("v", "Value")]))
+        if isinstance(ar, dict):
+            parts.append("<h3>Scripted agent run (no model time)</h3><p>" + _h(json.dumps(ar)) + "</p>")
+    temps: dict[str, list[tuple[float, float]]] = {}
+    t0 = r.get("started") or 0
+    for s in r.get("samples", []):
+        for g in s.get("gpus", []):
+            temps.setdefault(f"GPU {g['index']} °C", []).append((s["t"] - t0, g.get("temp")))
+    if temps:
+        parts.append("<h2>GPU temperature during the run</h2>" + _svg_lines(temps, xl="seconds →", yl="°C"))
+    css = ("body{font:14px/1.45 system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#1d1f23}"
+           "table{border-collapse:collapse;margin:8px 0 18px;width:100%}th,td{border:1px solid #ddd;padding:4px 8px;"
+           "text-align:left;font-variant-numeric:tabular-nums}th{background:#f4f5f7}.m{color:#666}"
+           ".ok{color:#1d7a46;font-weight:600}.bad{color:#b42318;font-weight:600}")
+    return (f"<!doctype html><html><head><meta charset=utf-8><title>SmolAgent performance {when}</title>"
+            f"<style>{css}</style></head><body>{''.join(parts)}</body></html>")
+
+
+class PerfMeter:
+    """The live meter in Settings → Performance: samples once a second while someone is looking (stops 30 s
+    after the last read), keeps 15 minutes."""
+
+    def __init__(self, base: Callable[[], str | None], gpus: Callable[[], list[dict]] | None = None) -> None:
+        self.base, self.gpus = base, gpus or (lambda: perf_gpus())
+        self.sys = CpuRam()
+        self.hist: list[dict] = []
+        self._last_read = 0.0
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def _loop(self) -> None:
+        n = 0
+        while time.monotonic() - self._last_read < 30:
+            s = {"t": round(time.time(), 1), "gpus": self.gpus(), **self.sys.sample()}
+            if n % 2 == 0:
+                s["models"] = perf_loaded(self.base())
+            with self._lock:
+                self.hist.append(s)
+                del self.hist[:-900]
+            n += 1
+            time.sleep(1)
+        self._thread = None
+
+    def read(self, since: float = 0.0) -> list[dict]:
+        self._last_read = time.monotonic()
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="perf-meter", daemon=True)
+            self._thread.start()
+        with self._lock:
+            return [s for s in self.hist if s["t"] > since]
+
+
+class PerfControl:
+    """Settings → Performance: the live meter and one stress test at a time (roadmap v0.4 Stage 0)."""
+
+    def __init__(self, core: "Core") -> None:
+        self.core = core
+        self.meter = PerfMeter(core._base_url)
+        self.test: StressTest | None = None
+
+    @property
+    def busy(self) -> bool:
+        return self.test is not None and not self.test.progress.get("saved")
+
+    def build(self, req: dict) -> StressTest:
+        s = self.core.get_settings()
+        models = [PerfModel.parse(str(x).strip()) for x in (req.get("models") or []) if str(x).strip()][:12]
+        tests = [t for t in (req.get("tests") or []) if t in PERF_TESTS]
+        wl = [w for w in (req.get("workloads") or []) if w in PERF_WORKLOAD_IDS] or None
+
+        def num(key: str, default: float) -> float:
+            try:
+                return float(req.get(key) if req.get(key) not in (None, "") else default)
+            except (TypeError, ValueError):
+                return default
+
+        env = {"platform": sys.platform, "backend": s.provider, "context": s.num_ctx, "kv cache": s.kv_cache,
+               "gpus": ", ".join(g.name for g in self.core.gpus()) or ("CPU only" if s.cpu_only else "none")}
+        return StressTest(base=self.core._base_url(), models=models, tests=tests,
+                          minutes=num("minutes", s.perf_soak_minutes), num_ctx=s.num_ctx,
+                          temp_limit=num("temp_limit", s.perf_temp_limit),
+                          cloud_cap=int(num("cloud_cap", s.perf_cloud_cap)),
+                          cloud_ok=[p for p in (req.get("cloud_ok") or []) if p in CLOUD_IDS], workloads=wl,
+                          library=self.core.library, env=env, settings=s)
+
+    def plan(self, req: dict) -> dict:
+        return self.build(req).plan()
+
+    def start(self, req: dict, root: Path | None = None) -> str | None:
+        """Starts a run in the background; returns a message instead when it can't start."""
+        if self.busy:
+            return "A stress test is already running."
+        t = self.build(req)
+        problems = t.plan()["problems"]
+        if problems:
+            return " ".join(problems)
+        self.test = t
+
+        def run() -> None:
+            report = t.run()
+            try:
+                t.progress["report_id"] = save_perf_report(report, root)
+            except OSError as e:
+                t.progress["error"] = (t.progress["error"] + " " if t.progress["error"] else "") + \
+                    f"Report not saved: {_one_line(e)}"
+            t.progress["saved"] = True
+
+        threading.Thread(target=run, name="perf-run", daemon=True).start()
+        return None
+
+    def stop(self) -> None:
+        if self.test is not None:
+            self.test.stop("Stopped by you.")
+
+    def status(self) -> dict:
+        t = self.test
+        if t is None:
+            return {"running": False, "progress": None}
+        with t._lock:
+            return {"running": self.busy, "progress": dict(t.progress, log=list(t.progress["log"][-60:])),
+                    "state": dict(t.state), "calls": list(t.calls[-80:]), "samples": list(t.samples[-180:]),
+                    "cloud_used": t.cloud_used}
+
+
+
 # ===== SERVER =====
 # The HTML UI (ui/index.html, app.css, app.js) talks to Core through this small local HTTP API.
 # Bound to 127.0.0.1 only; every /api/ call must carry the per-run token (header or ?t=).
@@ -4350,6 +5604,12 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
             raise ValueError(f"{k} must be one of: {', '.join(_CHOICES[k])}")
         if k == "num_ctx" and not 2048 <= v <= 1048576:
             raise ValueError("num_ctx must be between 2048 and 1048576")
+        if k == "perf_temp_limit" and not 50 <= v <= 100:
+            raise ValueError("perf_temp_limit must be between 50 and 100 °C")
+        if k == "perf_cloud_cap" and not 0 <= v <= 10_000_000:
+            raise ValueError("perf_cloud_cap must be between 0 and 10,000,000 tokens")
+        if k == "perf_soak_minutes" and not 1 <= v <= 240:
+            raise ValueError("perf_soak_minutes must be between 1 and 240")
         changes[k] = v
     if any(k in PRESET_FIELDS for k in changes) and "preset" not in changes:
         changes["preset"] = ""  # editing the custom setup leaves the preset (roadmap Decision 8)
@@ -4486,6 +5746,7 @@ class Server:
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.chats = Chats(core)
+        self.perf = PerfControl(core)
         self.open_window: Callable[[str, str], None] | None = None  # set by main(): opens a pywebview window
         self.pulls: dict[str, dict] = {}  # model name -> {done, total, status, error, finished}
         self.engine_task: dict = {}  # {action, text, pct, error, finished}
@@ -4732,6 +5993,22 @@ class Server:
                         except Exception as e:
                             return self._json({"error": _one_line(e)}, 500)
                         return self._json({"found": got})
+                    if url.path == "/api/perf/live":
+                        try:
+                            since = float((q.get("since") or ["0"])[0])
+                        except ValueError:
+                            since = 0.0
+                        return self._json({"meter": server.perf.meter.read(since), **server.perf.status()})
+                    if url.path == "/api/perf/status":
+                        return self._json(server.perf.status())
+                    if url.path == "/api/perf/runs":
+                        return self._json({"runs": list_perf_runs()})
+                    if url.path.startswith("/api/perf/report/"):
+                        rid = url.path[len("/api/perf/report/"):]
+                        f = perf_root() / rid / "report.html"
+                        if not re.fullmatch(r"[0-9_-]{10,40}", rid) or not f.is_file():
+                            return self._json({"error": "no such report"}, 404)
+                        return self._send(200, f.read_bytes(), "text/html; charset=utf-8")
                     if url.path == "/api/events":
                         return self._events(q)
                     if url.path == "/api/chat":
@@ -4834,6 +6111,25 @@ class Server:
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
                 except (ValueError, json.JSONDecodeError):
                     return self._json({"error": "bad json"}, 400)
+                if url.path in ("/api/perf/plan", "/api/perf/run"):
+                    if not isinstance(body, dict):
+                        return self._json({"error": "bad request"}, 400)
+                    if url.path.endswith("/plan"):
+                        return self._json(server.perf.plan(body))
+                    err = server.perf.start(body)
+                    return self._json({"error": err}, 400) if err else self._json({"ok": True})
+                if url.path == "/api/perf/stop":
+                    server.perf.stop()
+                    return self._json({"ok": True})
+                if url.path == "/api/perf/open":
+                    rid = str(body.get("id") or "") if isinstance(body, dict) else ""
+                    if not re.fullmatch(r"[0-9_-]{10,40}", rid) or not (perf_root() / rid / "report.html").is_file():
+                        return self._json({"error": "no such report"}, 404)
+                    link = f"http://127.0.0.1:{server.port}/api/perf/report/{rid}?t={server.token}"
+                    if server.open_window is None:
+                        return self._json({"opened": False, "url": link})
+                    server.open_window(link, f"Performance report {rid}")
+                    return self._json({"opened": True})
                 if url.path == "/api/ask":
                     question = str(body.get("question") or "").strip() if isinstance(body, dict) else ""
                     mode = body.get("mode") if isinstance(body, dict) else None
@@ -4997,6 +6293,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="install the engine, pull a tiny model, ask a question (needs network)")
     p.add_argument("--model", default=ENGINE_SELFTEST_MODEL, help="model for --engine-selftest")
     p.add_argument("--no-window", action="store_true", help="open in the default browser instead of a window")
+    p.add_argument("--stress", action="store_true",
+                   help="run the performance stress test (roadmap v0.4 Stage 0) and write a report")
+    p.add_argument("--tests", default="cold_load,speed,ramp,context,internals",
+                   help="--stress tests, comma list of: " + ",".join(PERF_TESTS))
+    p.add_argument("--models", default="",
+                   help="--stress models, comma list; cloud as provider/model, e.g. openai/gpt-5-mini "
+                        "(default: the role models)")
+    p.add_argument("--workloads", default="", help="--stress workloads, comma list (default: all)")
+    p.add_argument("--minutes", type=float, default=None, help="--stress soak length in minutes")
+    p.add_argument("--cloud", default="", help="--stress cloud providers allowed to run, comma list")
+    p.add_argument("--install", action="store_true",
+                   help="--stress: install the built-in engine and download missing local models first (CI)")
     p.add_argument("--prewarm", action="store_true",
                    help="load every heavy module and the embedding model once, then exit (run by the installer)")
     return p.parse_args(argv)
@@ -5425,6 +6733,71 @@ def _show(url: str, no_window: bool, width: int = 1200, height: int = 850) -> No
     webview.start()
 
 
+def _stress_cli(args: argparse.Namespace, core: "Core | None" = None, root: Path | None = None) -> int:
+    """--stress: run the chosen tests, print progress, write report.json + report.html."""
+    if core is None:
+        core = Core()
+        try:
+            return _stress_cli(args, core, root)
+        finally:
+            core.shutdown()
+    s = core.get_settings()
+    split = lambda v: [x.strip() for x in (v or "").split(",") if x.strip()]  # noqa: E731
+    models = split(args.models)
+    if s.provider == "engine" and getattr(args, "install", False) and not core.engine.installed_version():
+        print("Installing the built-in engine…")
+        core.install_engine()
+    if s.provider == "engine" and not core.engine.running():
+        with contextlib.suppress(Exception):
+            core.start_engine()
+    if getattr(args, "install", False):
+        have = {m.name for m in core.models().installed()}
+        for spec in models:
+            m = PerfModel.parse(spec)
+            if m.provider == "local" and _tagged(m.name) not in have and m.name not in have:
+                print(f"Downloading {m.name}…")
+                for _ in core.models().pull(m.name):
+                    pass
+    if not models:
+        for r in ROLES:
+            prov, model, _ = role(s, r)
+            spec = model if prov not in CLOUD_IDS else f"{prov}/{model}"
+            if model and spec not in models:
+                models.append(spec)
+    req = {"tests": split(args.tests), "models": models, "workloads": split(args.workloads),
+           "minutes": args.minutes, "cloud_ok": split(args.cloud)}
+    ctl = PerfControl(core)
+    plan = ctl.plan(req)
+    print(f"Stress test: {', '.join(plan['tests'])} on {', '.join(plan['models']) or 'no models'}")
+    if plan["cloud_tokens"]:
+        print(f"Cloud tokens, at most: {plan['cloud_tokens']:,} (cap {plan['cloud_cap']:,})")
+    err = ctl.start(req, root)
+    if err:
+        print(err)
+        return 2
+    seen = 0
+    try:
+        while not ctl.test.progress.get("saved"):
+            log = ctl.test.progress["log"]
+            for line in log[seen:]:
+                print(line)
+            seen = len(log)
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        ctl.stop()
+        while not ctl.test.progress.get("saved"):
+            time.sleep(0.2)
+    for line in ctl.test.progress["log"][seen:]:
+        print(line)
+    p = ctl.test.progress
+    if p.get("report_id"):
+        print(f"Report: {(root or perf_root()) / p['report_id'] / 'report.html'}")
+    if p.get("aborted"):
+        print(f"Ended early: {p.get('error')}")
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_std_streams()
     args = parse_args(argv)
@@ -5436,6 +6809,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_selftest("engine-selftest", lambda: _engine_selftest_body(args.model))
     if args.prewarm:
         return _prewarm()
+    if args.stress:
+        return _stress_cli(args)
 
     _startup_log("modules loaded")
     core = Core()
