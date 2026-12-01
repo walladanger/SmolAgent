@@ -264,8 +264,8 @@ parallel tools, budgets, cancel. Same `Core.ask` events so the GUI keeps working
    - builds messages (system prompt, compacted history, question, attachments);
    - streams one model turn, forwarding `delta`/`thinking` events;
    - runs the turn's tool calls **in parallel** (thread pool, max 4), forwards `tool_start`/`tool_end`;
-   - feeds results back (text as `role: tool`; images as a following `role: user` message with `images`,
-     the place every vision model's chat template accepts them);
+   - feeds results back (text as `role: tool`; images where the model's chat template shows them: on the
+     tool message, or a following `role: user` message; the bench checks which works per model);
    - stops on a turn with no tool calls (that text is the answer), on the budget (D3: asks once for the
      best answer, emits `budget`), or on **cancel** (an event flag checked between deltas; the HTTP stream
      is closed);
