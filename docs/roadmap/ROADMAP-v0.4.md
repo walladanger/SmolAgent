@@ -134,10 +134,16 @@ Recommended, waiting for the owner (recommended choice first):
 - **D2 Answer format:** streamed Markdown with citations; procedures/diagnoses turned into step cards by a
   second structured-output call (Ollama `format`, provider JSON schema), with a two-pass "answer, then
   format" fallback for models that break schemas. *Alt:* a `show_steps` tool.
-- **D3 Step budget:** no small fixed cap (as opencode, DeepSeek Harness, ZCode): the loop runs until the
-  model stops calling tools or the answer passes its completion check; soft budget nudges via reminders;
-  a hard cap (default 50 tool rounds, setting) disables tools and asks for a summary of what was found and
-  what is left, then the UI offers **Keep going**.
+- **D3 Tool budget (owner asked for a slider, 2026-12-01):** the loop runs until the model stops calling
+  tools or the answer passes its completion check, inside limits the owner sets **per model panel**:
+  - **Max tool calls per answer** slider: 1–100 plus Unlimited. Suggested defaults 25 for local models and
+    50 for cloud models, replaced by each model's bench-measured sweet spot once known (Stage 8).
+  - **Max time per answer** slider: off, or 1–30 minutes.
+  - Reminders at 50 % and 80 % of either limit tell the model to start wrapping up (ZCode-style budget
+    warnings). At the limit, tools switch off and the model writes up what it found and what is left;
+    **Keep going** grants one more budget of the same size.
+  - Advanced: repeat-call reminder threshold (default 3 identical calls).
+  - The same sliders set each council member's per-round budget (C3).
 - **D4 Thinking:** streamed into a collapsible Thinking panel; kept in the chat file and Models log; never
   sent back to the model on later turns.
 - **D5 Web:** `web_search`/`fetch_page` offered only while a Web switch is on; web facts labelled as web.
@@ -317,7 +323,8 @@ smolagents and LiteLLM are gone; no bench case worse than baseline.
 4. **Stop** (button and Esc) cancels the stream and tools within 1 s; the partial answer is kept, marked
    "stopped".
 5. Footer per answer: model, engine/GPU, total time, time to first token, tokens/s, tool calls, load time.
-6. Budget reached → **Keep going**.
+6. Budget meter in the tool timeline ("tool calls 12 / 25 · 1:40 / 5:00"); limit reached → the model's
+   write-up of what it found and what is left, and a **Keep going** button (D3).
 
 **Done when.** First words appear while the model is still writing; Stop works within 1 s.
 
@@ -375,7 +382,9 @@ ids that render in the GUI.
 
 1. Profiles from the engine (capabilities, context length, family, template), cloud specs, and the bench:
    think default and switch style, sampling, useful context, KV type, vision flag, **measured VRAM**,
-   **tool-call reliability** and **council reliability** scores.
+   **tool-call reliability** and **council reliability** scores, and a **recommended tool budget**: the
+   smallest max-tool-calls value at which the model's bench accuracy stops improving (fills the D3 slider
+   default for that model).
 2. System prompt: VW/Audi-literate specialist; manuals/store are the authority and always cited; general
    knowledge and web allowed and labelled; ask when ambiguous; use tools freely. Short and stable.
 3. Thinking per model and per question (owner toggle + "think harder" for diagnosis).
@@ -433,7 +442,8 @@ llama.cpp and with one model on each engine (R1); a simulated 6-GPU inventory pl
    researcher's answer against the cited sources with the same tools; corrections only with a quote), or
    **Council member**. One Researcher unless consensus is on.
 4. **Consensus** switch: every panel becomes a council member (Stage 11); off restores the purposes.
-5. Panels show profile details (Stage 8); saved panel sets replace presets; v0.3 settings migrate.
+5. Each panel has the **budget sliders** (D3: max tool calls, max time) with the model's recommended value
+   marked; panels show profile details (Stage 8); saved panel sets replace presets; v0.3 settings migrate.
 
 **Done when.** The owner builds a 1-model set-up, a researcher + 3 checkers (2 local + 2 cloud), and a
 4-member council (2 local + 2 cloud) in the UI, and each answers.
@@ -538,4 +548,5 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | c3068a5 | Audit of build/v0.3 at c0fb08e; scope answers recorded. |
 | 2026-12-01 | plan | 6eb209e | Logs panel, model panels, council added; GUI stays behind the AgentLoop contract. |
 | 2026-12-01 | plan | 7886ee7 | Deep research + source review of 8 harness candidates. Rulings: D1′ own loop default with Strands as challenger (bake-off in Stage 2); E1 Ollama, llama.cpp or both. Hard requirements R1 (2 local + 2 cloud at once) and R2 (scales with GPUs; target 6 GPUs / 8 models). New stages: knowledge store (7) and engines + GPU placement (9); council reworked as an evidence-gated research jury. |
-| 2026-12-01 | plan | (this commit) | Loop mechanics from opencode, DeepSeek Harness and ZCode (read in source) added to Stage 2; D3 changed to run-until-done with a completion check and a high hard cap. |
+| 2026-12-01 | plan | ce904c4 | Loop mechanics from opencode, DeepSeek Harness and ZCode (read in source) added to Stage 2; D3 changed to run-until-done with a completion check and a high hard cap. |
+| 2026-12-01 | plan | (this commit) | D3 becomes per-panel budget sliders (max tool calls 1–100/Unlimited, max time), wrap-up reminders at 50/80 %, Keep going; bench measures each model's recommended budget. |
