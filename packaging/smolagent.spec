@@ -10,7 +10,7 @@ WIN = sys.platform == "win32"
 datas = []
 # smolagents: its prompt templates (smolagents/prompts/*.yaml, a data-only folder with no __init__.py) are
 # loaded at agent creation via importlib.resources; static analysis can't see them.
-for pkg in ("rapidocr_onnxruntime", "fastembed", "smolagents"):
+for pkg in ("rapidocr_onnxruntime", "fastembed", "smolagents", "docx"):  # docx: the blank Word template
     datas += collect_data_files(pkg)
 datas += [
     (str(ROOT / "packaging" / "models"), "models"),
@@ -21,7 +21,7 @@ datas += [
 hiddenimports = []
 for pkg in ("smolagents", "keyring.backends"):
     hiddenimports += collect_submodules(pkg)
-hiddenimports += ["webview"]
+hiddenimports += ["webview", "docx", "openpyxl"]  # docx, openpyxl: Settings → Logs exports (imported on use)
 binaries = []
 # litellm imports most of its submodules lazily/dynamically, and tiktoken finds its encodings through the
 # tiktoken_ext namespace plugin; PyInstaller's static analysis sees neither, so collect them whole.

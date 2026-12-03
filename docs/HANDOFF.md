@@ -71,24 +71,31 @@ starts unticked when another GPU exists; single-GPU and CPU-only must work.
 ## 3. Where things are
 
 ```
-app.py   (~5,360 lines)
-  # ===== CONFIG =====   (line ~25)   Settings (v3), HTML_PRESETS + apply_html_preset, migrate_v1/v2, route()
-  # ===== INGEST =====   (~284)       extract_pages, OCR (ocr_png), chunking, make_sample_pdf
-  # ===== INDEX =====    (~423)       Embedder, Library (SQLite + BM25 + vectors), search(), manuals(), stats()
-  # ===== AGENT =====    (~743)       SYSTEM_PROMPT, tools, cloud providers, web_key, STRUCTURED_PROMPT,
-                                      parse_answer() (kinds howto/diag/look/check), build_agent()
-  # ===== ENGINE =====   (~1154)      Engine, detect_gpus, gpu_live (/api/gpu), resolve_gpus, Job Objects
-  # ===== MODELS =====   (~1729)      Models (pull/delete/installed), RoleSlots
-  # ===== CORE =====     (~2021)      page service (render_page_jpeg, figure_boxes, parse_legend, page_meta,
+app.py   (~8,010 lines)
+  # ===== CONFIG =====   (line ~28)   Settings (v3), HTML_PRESETS + apply_html_preset, migrate_v1/v2, route()
+  # ===== LOGGING =====  (~295)       v0.4 Stage 1: Telemetry (TELEMETRY: App + Models JSONL per session, levels,
+                                      retention, move), redaction, read_log_rows, export_log (8 formats),
+                                      Python logging + crash hooks
+  # ===== INGEST =====   (~982)       extract_pages, OCR (ocr_png), chunking, make_sample_pdf
+  # ===== INDEX =====    (~1121)      Embedder, Library (SQLite + BM25 + vectors), search(), manuals(), stats()
+  # ===== AGENT =====    (~1468)      SYSTEM_PROMPT, tools, cloud providers, web_key, STRUCTURED_PROMPT,
+                                      parse_answer() (kinds howto/diag/look/check), LoggedLiteLLMModel,
+                                      build_agent()
+  # ===== ENGINE =====   (~1974)      Engine, detect_gpus, gpu_live (/api/gpu), resolve_gpus, Job Objects
+  # ===== MODELS =====   (~2552)      Models (pull/delete/installed/load), RoleSlots
+  # ===== CORE =====     (~2877)      page service (render_page_jpeg, figure_boxes, parse_legend, page_meta,
                                       find_figure), Stage 7 locate_part (find_arrows, follow_leader,
                                       vision_box), Stage 10 uploads / describe_point / point_text, Stage 11
                                       WebSearch + web_extras, Stage 9 diff_answers / debate helpers,
                                       ChatSession, Core (settings, engine, preload, ask, _ask_checked,
                                       _debate, _review, _task_for, web_extras, _summarise, vision_locator)
-  # ===== SERVER =====   (~4198)      state_dict, models_dict, use_model, apply_settings_patch, ChatRun, Chats,
-                                      Server (all /api routes + background tasks: pulls, engine, index,
-                                      setup download), ui_dir()
-  # ===== ENTRY =====    (~4932)      argparse, selftests, _background_startup, _show(), main()
+  # ===== PERF =====     (~5181)      v0.4 Stage 0: PerfMeter, StressTest, raw engine + cloud streaming calls,
+                                      reports, PerfControl (/api/perf/*)
+  # ===== SERVER =====   (~6440)      state_dict, models_dict, use_model, apply_settings_patch, ChatRun, Chats,
+                                      Server (all /api routes incl. /api/logs/* + background tasks: pulls,
+                                      engine, index, setup download), ui_dir()
+  # ===== ENTRY =====    (~7394)      argparse, selftests, _background_startup, _show(), main(),
+                                      start_telemetry(), --stress CLI
 ui/index.html     markup (from the prototype); fonts.css + fonts/ = bundled fonts (offline)
 ui/app.css        all styles (from the prototype) + small v0.3 additions at the end
 ui/app.js         one block `{ … }`: prototype code first (demo data, state S, renderers, viewer, settings,

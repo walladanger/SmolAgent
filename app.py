@@ -90,6 +90,11 @@ class Settings:
     perf_temp_limit: int = 85  # Settings → Performance: any GPU at this °C stops a stress test
     perf_cloud_cap: int = 200_000  # cloud tokens (in + out) one stress test may use
     perf_soak_minutes: int = 5
+    log_level_app: str = "normal"  # Settings → Logs: off | errors | normal | detailed | everything
+    log_level_models: str = "normal"
+    logs_folder: str = ""  # "" = data_dir()/logs; changed only through /api/logs/location, which moves the logs
+    logs_keep_sessions: int = 30  # keep the last N app runs …
+    logs_keep_mb: int = 500  # … and at most this many MB of logs in all
 
 
 # v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
@@ -285,6 +290,692 @@ def load_settings() -> Settings:
 
 def save_settings(s: Settings) -> None:
     _config_path().write_text(json.dumps(asdict(s), indent=2), encoding="utf-8")
+
+
+# ===== LOGGING =====
+# Telemetry (roadmap v0.4 Stage 1): two JSON Lines streams per app run, App and Models, each at its own level
+# (Off · Errors · Normal · Detailed · Everything). One folder per run: <logs>/<yyyy-mm-dd_hh-mm-ss>/app.jsonl +
+# models.jsonl. Keys and tokens are redacted before anything is written. Nothing here imports a heavy module;
+# the Word, Excel and PDF writers are imported only when an export asks for them.
+import logging  # noqa: E402
+import traceback  # noqa: E402
+from contextvars import ContextVar  # noqa: E402
+
+LOG_LEVELS = ("off", "errors", "normal", "detailed", "everything")
+LOG_LEVEL_NAMES = {"off": "Off", "errors": "Errors", "normal": "Normal", "detailed": "Detailed",
+                   "everything": "Everything"}
+LOG_EVENT_RANK = {"error": 1, "warning": 1, "info": 2, "detail": 3, "trace": 4}  # the setting that records it
+LOG_EVENT_NAMES = {"error": "Error", "warning": "Warning", "info": "Info", "detail": "Detail", "trace": "Trace"}
+LOG_STREAMS = ("app", "models")
+LOG_STREAM_NAMES = {"app": "App", "models": "Models"}
+LOG_SESSION_RE = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d{1,3})?")
+LOG_EXPORTS_DIR = "exports"
+LOG_EXPORT_FORMATS = ("md", "pdf", "docx", "xlsx", "csv", "html", "txt", "jsonl")
+LOG_EXPORT_NAMES = {"md": "Markdown", "pdf": "PDF", "docx": "Word", "xlsx": "Excel", "csv": "CSV", "html": "HTML",
+                    "txt": "Text", "jsonl": "JSON Lines"}
+LOG_TEXT_MAX = 200_000  # one string field, characters; longer text is cut with a marker
+LOG_PREVIEW = 600  # reply and tool-result preview at Normal
+LOG_VIEW_TAIL = 2000  # rows the viewer shows at most
+LOG_POLL_PATHS = ("/api/state", "/api/gpu", "/api/perf/live", "/api/perf/status", "/api/events", "/api/chat",
+                  "/api/logs/")  # polled by the UI: recorded at Everything only
+REDACTED = "[redacted]"
+
+# Shapes of keys and tokens. Saved keys are also redacted by value (Telemetry.add_secret), whatever their shape.
+_SECRET_RES = (
+    (re.compile(r"\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_\-]{16,}"), REDACTED),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), REDACTED),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"), REDACTED),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), REDACTED),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), REDACTED),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), REDACTED),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/\-]{8,}=*"), r"\1 " + REDACTED),
+    (re.compile(r"(?i)((?:api[_-]?key|x-api-key|x-goog-api-key|access[_-]?token|token|password|secret)"
+                r"[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,}]{6,}"), r"\1" + REDACTED),
+    (re.compile(r"(?i)([?&](?:t|key|token|api_key|apikey|access_token|sig)=)[^&\s\"'#]+"), r"\1" + REDACTED),
+)
+_SECRET_FIELD = re.compile(r"(?i)^(?:.*[_\-])?(?:api[_\-]?key|apikey|authorization|token|secret|password|passwd|"
+                           r"cookie|credentials?)$")
+_DATA_URL = re.compile(r"data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]{64,})")
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+_log_ctx: ContextVar[dict] = ContextVar("smolagent_log_ctx", default={})
+
+
+def redact_text(text: str, secrets_: tuple[str, ...] = ()) -> str:
+    for s in secrets_:
+        if s and s in text:
+            text = text.replace(s, REDACTED)
+    for rx, rep in _SECRET_RES:
+        text = rx.sub(rep, text)
+    return _DATA_URL.sub(lambda m: f"[{m.group(1)} {len(m.group(2)) * 3 // 4 // 1024} KB]", text)
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + f"…[{len(text) - limit:,} more characters]"
+
+
+def log_clean(v, secrets_: tuple[str, ...] = (), limit: int = LOG_TEXT_MAX, _depth: int = 0):
+    """A JSON-safe, redacted copy of `v`: secrets out, images as a short description, long text cut."""
+    if _depth > 12:
+        return "…"
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    if isinstance(v, str):
+        return _cut(redact_text(v, secrets_), limit)
+    if isinstance(v, (bytes, bytearray)):
+        return f"[{len(v):,} bytes]"
+    if isinstance(v, Path):
+        return str(v)
+    if isinstance(v, dict):
+        out = {}
+        for k, x in list(v.items())[:500]:
+            k = str(k)
+            out[k] = REDACTED if (_SECRET_FIELD.match(k) and isinstance(x, str) and x) else \
+                log_clean(x, secrets_, limit, _depth + 1)
+        return out
+    if isinstance(v, (list, tuple, set)):
+        items = list(v)
+        out = [log_clean(x, secrets_, limit, _depth + 1) for x in items[:1000]]
+        if len(items) > 1000:
+            out.append(f"…[{len(items) - 1000:,} more items]")
+        return out
+    size = getattr(v, "size", None)
+    if hasattr(v, "mode") and isinstance(size, tuple) and len(size) == 2:  # a PIL image
+        return f"[image {size[0]}×{size[1]}]"
+    if hasattr(v, "model_dump"):
+        with contextlib.suppress(Exception):
+            return log_clean(v.model_dump(), secrets_, limit, _depth + 1)
+    if hasattr(v, "__dataclass_fields__"):
+        with contextlib.suppress(Exception):
+            return log_clean(asdict(v), secrets_, limit, _depth + 1)
+    return _cut(redact_text(repr(v), secrets_), limit)
+
+
+def logs_default_root() -> Path:
+    return data_dir() / "logs"
+
+
+def log_session_name(now: datetime | None = None) -> str:
+    return (now or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
+
+
+def _dir_bytes(p: Path) -> int:
+    total = 0
+    for f in p.rglob("*"):
+        with contextlib.suppress(OSError):
+            if f.is_file():
+                total += f.stat().st_size
+    return total
+
+
+class Telemetry:
+    """The App and Models logs of this app run. Inactive (writes nothing) until start(); everything calls it
+    through the module-level TELEMETRY. Thread-safe; every line is flushed as it is written."""
+
+    def __init__(self) -> None:
+        self.root: Path | None = None
+        self.session: str | None = None
+        self.levels = {"app": "normal", "models": "normal"}
+        self.keep_sessions, self.keep_mb = 30, 500
+        self._files: dict[str, object] = {}
+        self._lock = threading.RLock()
+        self._secrets: set[str] = set()
+        self._seq = 0
+        self._counts: dict[tuple[str, int], int] = {}  # (path, size) -> line count, for the session list
+
+    # ---- set-up ----
+    def start(self, root: Path | None = None, s: "Settings | None" = None, now: datetime | None = None) -> Path:
+        """Open a new session folder under `root` (default: the Save location setting) and apply retention."""
+        with self._lock:
+            self.close()
+            if s is not None:
+                self.configure(s, retention=False)
+            base = Path(root) if root is not None else (Path(s.logs_folder) if s and s.logs_folder else
+                                                        logs_default_root())
+            base.mkdir(parents=True, exist_ok=True)
+            name = log_session_name(now)
+            folder, n = base / name, 1
+            while folder.exists():
+                n += 1
+                folder = base / f"{name}-{n}"
+            folder.mkdir()
+            self.root, self.session = base, folder.name
+            for st in LOG_STREAMS:
+                self._files[st] = open(folder / f"{st}.jsonl", "a", encoding="utf-8", newline="\n")
+            self.app("session", "Session started", folder=str(folder), python=sys.version.split()[0],
+                     platform=sys.platform, frozen=bool(getattr(sys, "frozen", False)), pid=os.getpid(),
+                     levels=dict(self.levels))
+            self.apply_retention()
+            return folder
+
+    def close(self) -> None:
+        with self._lock:
+            for f in self._files.values():
+                with contextlib.suppress(Exception):
+                    f.close()
+            self._files = {}
+
+    def stop(self) -> None:
+        with self._lock:
+            if self.session:
+                self.app("session", "Session ended")
+            self.close()
+            self.session = None
+
+    @property
+    def active(self) -> bool:
+        return bool(self._files)
+
+    def folder(self) -> Path | None:
+        return self.root / self.session if self.root and self.session else None
+
+    def configure(self, s: "Settings", retention: bool = True) -> None:
+        with self._lock:
+            old = dict(self.levels)
+            self.levels = {"app": s.log_level_app, "models": s.log_level_models}
+            self.keep_sessions, self.keep_mb = s.logs_keep_sessions, s.logs_keep_mb
+            if self.active and old != self.levels:
+                self.app("settings", "Log levels changed", levels=dict(self.levels), was=old)
+        if retention and self.active:
+            self.apply_retention()
+
+    def add_secret(self, value: str | None) -> None:
+        """A key or token that must never reach a file (saved keys, the UI token)."""
+        if value and len(value) >= 6:
+            self._secrets.add(value)
+
+    # ---- writing ----
+    def on(self, stream: str, lvl: str = "info") -> bool:
+        """True when `stream` records events of level `lvl` (cheap: call it before building a big payload)."""
+        return self.active and LOG_EVENT_RANK[lvl] <= LOG_LEVELS.index(self.levels.get(stream, "off"))
+
+    def emit(self, stream: str, lvl: str, cat: str, msg: str, data: dict | None = None) -> dict | None:
+        if not self.on(stream, lvl):
+            return None
+        secrets_ = tuple(sorted(self._secrets, key=len, reverse=True))
+        now = time.time()
+        ctx = _log_ctx.get()
+        rec = {"t": datetime.fromtimestamp(now).isoformat(timespec="milliseconds"), "ts": round(now, 3),
+               "stream": stream, "lvl": lvl, "cat": cat, "msg": _cut(redact_text(str(msg), secrets_), 4000)}
+        payload = {**ctx, **(data or {})}
+        if payload:
+            rec["data"] = log_clean(payload, secrets_)
+        with self._lock:
+            f = self._files.get(stream)
+            if f is None:
+                return None
+            self._seq += 1
+            rec["seq"] = self._seq
+            try:
+                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+                f.flush()
+            except (OSError, ValueError):  # a full disk or a closed file must never stop the app
+                return None
+        return rec
+
+    def app(self, cat: str, msg: str, lvl: str = "info", **data) -> dict | None:
+        return self.emit("app", lvl, cat, msg, data)
+
+    def model(self, cat: str, msg: str, lvl: str = "info", **data) -> dict | None:
+        return self.emit("models", lvl, cat, msg, data)
+
+    def error(self, cat: str, msg: str, exc: BaseException | None = None, stream: str = "app", **data) -> None:
+        if exc is not None and self.on(stream, "error"):
+            data["traceback"] = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        self.emit(stream, "error", cat, msg, data)
+
+    def warning(self, cat: str, msg: str, **data) -> None:
+        self.emit("app", "warning", cat, msg, data)
+
+    @contextlib.contextmanager
+    def context(self, **fields_) -> Iterator[None]:
+        """Fields added to every record written in this block on this thread (chat id, purpose, role)."""
+        token = _log_ctx.set({**_log_ctx.get(), **{k: v for k, v in fields_.items() if v is not None}})
+        try:
+            yield
+        finally:
+            _log_ctx.reset(token)
+
+    # ---- sessions on disk ----
+    def base_dir(self, s: "Settings | None" = None) -> Path:
+        if self.root is not None:
+            return self.root
+        return Path(s.logs_folder) if s and s.logs_folder else logs_default_root()
+
+    def sessions(self, s: "Settings | None" = None) -> list[dict]:
+        base = self.base_dir(s)
+        out = []
+        if not base.is_dir():
+            return out
+        for d in base.iterdir():
+            if not (d.is_dir() and LOG_SESSION_RE.fullmatch(d.name)):
+                continue
+            row = {"id": d.name, "current": d.name == self.session, "bytes": 0}
+            for st in LOG_STREAMS:
+                f = d / f"{st}.jsonl"
+                size = f.stat().st_size if f.is_file() else 0
+                row["bytes"] += size
+                row[f"{st}_lines"] = self._lines(f, size)
+            out.append(row)
+        out.sort(key=lambda r: r["id"], reverse=True)
+        return out
+
+    def _lines(self, f: Path, size: int) -> int:
+        if not size:
+            return 0
+        key = (str(f), size)
+        if key not in self._counts:
+            n = 0
+            with contextlib.suppress(OSError), open(f, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    n += chunk.count(b"\n")
+            if len(self._counts) > 2000:
+                self._counts.clear()
+            self._counts[key] = n
+        return self._counts[key]
+
+    def session_dir(self, sid: str, s: "Settings | None" = None) -> Path | None:
+        """The folder of session `sid`, or None (never a path outside the logs folder)."""
+        if not isinstance(sid, str) or not LOG_SESSION_RE.fullmatch(sid):
+            return None
+        d = self.base_dir(s) / sid
+        return d if d.is_dir() else None
+
+    def apply_retention(self) -> list[str]:
+        """Delete the oldest sessions beyond the last N, then beyond N MB in all. Never the current one."""
+        removed: list[str] = []
+        rows = self.sessions()  # newest first
+        total = 0
+        for i, r in enumerate(rows):
+            total += r["bytes"]
+            if r["current"]:
+                continue
+            if i >= self.keep_sessions or total > self.keep_mb * 1024 * 1024:
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(self.base_dir() / r["id"])
+                    removed.append(r["id"])
+                    total -= r["bytes"]
+        if removed:
+            self.app("logs", f"Removed {len(removed)} old log session(s)", sessions=removed)
+        return removed
+
+    def clear_old(self) -> dict:
+        """Delete every session except this run's."""
+        removed, freed = [], 0
+        for r in self.sessions():
+            if r["current"]:
+                continue
+            try:
+                shutil.rmtree(self.base_dir() / r["id"])
+            except OSError:
+                continue
+            removed.append(r["id"])
+            freed += r["bytes"]
+        self.app("logs", f"Cleared {len(removed)} old log session(s)", freed_bytes=freed)
+        return {"removed": len(removed), "freed_bytes": freed}
+
+    def move(self, new_root: Path) -> Path:
+        """Move every session folder (and exports) to `new_root` and carry on writing there. On any failure
+        everything moved so far goes back and the error is raised; the logs stay where they were."""
+        new = Path(new_root).expanduser()
+        if not new.is_absolute():
+            raise ValueError("Pick a full folder path, like D:\\SmolAgent logs.")
+        new = new.resolve()
+        with self._lock:
+            old = self.base_dir().resolve()
+            if new == old:
+                return new
+            if old in new.parents and new.relative_to(old).parts[0] in (
+                    [r["id"] for r in self.sessions()] + [LOG_EXPORTS_DIR]):
+                raise ValueError("The new folder can't be inside a log session.")
+            new.mkdir(parents=True, exist_ok=True)
+            probe = new / ".smolagent-write-test"
+            try:
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink()
+            except OSError as e:
+                raise ValueError(f"Can't write to {new}: {_one_line(e)}") from e
+            names = [r["id"] for r in self.sessions()] + ([LOG_EXPORTS_DIR] if (old / LOG_EXPORTS_DIR).is_dir() else [])
+            current = self.session
+            names.sort(key=lambda n: n == current)  # this run's folder last: its files are reopened after
+            was_active = self.active
+            self.close()
+            moved: list[tuple[Path, Path]] = []
+            try:
+                for name in names:
+                    src, dst = old / name, new / name
+                    if dst.exists():
+                        if name == LOG_EXPORTS_DIR:
+                            dst.mkdir(exist_ok=True)
+                            for f in src.iterdir():
+                                target = dst / f.name
+                                if target.exists():
+                                    target = dst / f"{f.stem}-moved{f.suffix}"
+                                shutil.move(str(f), str(target))
+                                moved.append((target, f))
+                            with contextlib.suppress(OSError):
+                                src.rmdir()
+                            continue
+                        n = 2
+                        while (new / f"{name}-{n}").exists() and n < 999:
+                            n += 1
+                        dst = new / f"{name}-{n}"
+                    shutil.move(str(src), str(dst))
+                    moved.append((dst, src))
+                    if name == current:
+                        current = dst.name
+            except OSError as e:
+                for dst, src in reversed(moved):
+                    with contextlib.suppress(OSError):
+                        src.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(dst), str(src))
+                if was_active and self.session:
+                    self._reopen(old / self.session)
+                raise ValueError(f"Couldn't move the logs: {_one_line(e)}. They are still in {old}.") from e
+            self.root, self.session = new, current
+            if was_active and current:
+                self._reopen(new / current)
+            self.app("logs", "Logs moved", src=str(old), dst=str(new), sessions=len(names))
+            return new
+
+    def _reopen(self, folder: Path) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        for st in LOG_STREAMS:
+            self._files[st] = open(folder / f"{st}.jsonl", "a", encoding="utf-8", newline="\n")
+
+
+TELEMETRY = Telemetry()
+
+
+# ---- reading and exporting ----
+def read_log_rows(folder: Path, streams: tuple[str, ...] = LOG_STREAMS, level: str = "everything",
+                  query: str = "", offsets: dict[str, int] | None = None) -> tuple[list[dict], dict[str, int]]:
+    """Rows of one session, both streams merged by time, filtered by level (events that level records) and by
+    a case-insensitive search over message, category and details. `offsets` (bytes per stream, from a previous
+    call) reads only what was added since: the live tail. Returns (rows, new offsets)."""
+    rank = LOG_LEVELS.index(level) if level in LOG_LEVELS else len(LOG_LEVELS) - 1
+    q = query.strip().lower()
+    rows: list[dict] = []
+    new_offsets: dict[str, int] = {}
+    for st in LOG_STREAMS:
+        f = folder / f"{st}.jsonl"
+        start = (offsets or {}).get(st, 0)
+        if st not in streams or not f.is_file():
+            new_offsets[st] = start
+            continue
+        with open(f, "rb") as fh:
+            size = fh.seek(0, 2)
+            if start > size:  # the file was replaced: read it again from the start
+                start = 0
+            fh.seek(start)
+            data = fh.read()
+        end = data.rfind(b"\n") + 1  # a half-written last line waits for the next read
+        new_offsets[st] = start + end
+        for line in data[:end].splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or LOG_EVENT_RANK.get(r.get("lvl"), 4) > rank:
+                continue
+            if q and q not in (f"{r.get('msg', '')} {r.get('cat', '')} "
+                               f"{json.dumps(r.get('data', ''), ensure_ascii=False)}").lower():
+                continue
+            r.setdefault("stream", st)
+            rows.append(r)
+    rows.sort(key=lambda r: (r.get("ts", 0), r.get("seq", 0)))
+    return rows, new_offsets
+
+
+def _row_details(r: dict) -> str:
+    """The details of one event as readable text: one line per field; tracebacks, prompts and replies as the
+    multi-line text they are."""
+    d = r.get("data")
+    if not d:
+        return ""
+    if not isinstance(d, dict):
+        return json.dumps(d, ensure_ascii=False, indent=1)
+    out = []
+    for k, v in d.items():
+        if isinstance(v, str) and "\n" in v:
+            out.append(f"{k}:")
+            out.extend("  " + ln for ln in v.rstrip("\n").splitlines())
+        elif isinstance(v, (dict, list)):
+            out.append(f"{k}: " + json.dumps(v, ensure_ascii=False, indent=1))
+        else:
+            out.append(f"{k}: {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}")
+    return "\n".join(out)
+
+
+def _row_cells(r: dict) -> list[str]:
+    return [str(r.get("t", "")).replace("T", " "), LOG_STREAM_NAMES.get(r.get("stream"), r.get("stream", "")),
+            LOG_EVENT_NAMES.get(r.get("lvl"), r.get("lvl", "")), str(r.get("cat", "")), str(r.get("msg", ""))]
+
+
+LOG_EXPORT_COLUMNS = ("Time", "Stream", "Level", "Category", "Message", "Details")
+
+
+def _filter_text(meta: dict) -> str:
+    parts = [f"Session {meta.get('session', '')}", f"Streams: {meta.get('streams', 'App + Models')}",
+             f"Level: {meta.get('level', 'Everything')}"]
+    if meta.get("query"):
+        parts.append(f"Search: \"{meta['query']}\"")
+    parts.append(f"{meta.get('rows', 0):,} events")
+    return " · ".join(parts)
+
+
+def export_log(rows: list[dict], fmt: str, meta: dict) -> bytes:
+    """One export of `rows` in a D6 format: md, pdf, docx, xlsx, csv, html, txt or jsonl."""
+    meta = {**meta, "rows": len(rows)}
+    title = f"SmolAgent log {meta.get('session', '')}"
+    if fmt == "jsonl":
+        return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
+    if fmt == "csv":
+        import csv
+
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\r\n")
+        w.writerow(LOG_EXPORT_COLUMNS)
+        for r in rows:
+            w.writerow(_row_cells(r) + [json.dumps(r["data"], ensure_ascii=False) if r.get("data") else ""])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")  # BOM: Excel opens it as UTF-8
+    if fmt == "txt":
+        out = [title, _filter_text(meta), ""]
+        for r in rows:
+            c = _row_cells(r)
+            out.append(f"{c[0]}  {c[1]:<6}  {c[2]:<7}  {c[3]:<10}  {c[4]}")
+            det = _row_details(r)
+            if det:
+                out.extend("    " + ln for ln in det.splitlines())
+        return ("\n".join(out) + "\n").encode("utf-8")
+    if fmt == "md":
+        def cell(t: str) -> str:
+            return t.replace("\\", "\\\\").replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
+        out = [f"# {title}", "", _filter_text(meta), "", "| " + " | ".join(LOG_EXPORT_COLUMNS) + " |",
+               "|" + "---|" * len(LOG_EXPORT_COLUMNS)]
+        for r in rows:
+            det = json.dumps(r["data"], ensure_ascii=False) if r.get("data") else ""
+            out.append("| " + " | ".join(cell(x) for x in _row_cells(r) + [det]) + " |")
+        return ("\n".join(out) + "\n").encode("utf-8")
+    if fmt in ("html", "pdf"):
+        return _export_html(rows, title, meta) if fmt == "html" else _export_pdf(rows, title, meta)
+    if fmt == "docx":
+        return _export_docx(rows, title, meta)
+    if fmt == "xlsx":
+        return _export_xlsx(rows, title, meta)
+    raise ValueError(f"unknown export format: {fmt}")
+
+
+def _lh(v) -> str:
+    return str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _export_html(rows: list[dict], title: str, meta: dict) -> bytes:
+    body = []
+    for r in rows:
+        c = _row_cells(r)
+        det = _row_details(r)
+        body.append(f'<tr class="{_lh(r.get("lvl", ""))}"><td>{_lh(c[0])}</td><td>{_lh(c[1])}</td><td>{_lh(c[2])}</td>'
+                    f'<td>{_lh(c[3])}</td><td>{_lh(c[4])}'
+                    + (f"<details><summary>Details</summary><pre>{_lh(det)}</pre></details>" if det else "")
+                    + "</td></tr>")
+    return (f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{_lh(title)}</title><style>
+body{{font:13px/1.45 system-ui,sans-serif;margin:24px;color:#1d1f23}}h1{{font-size:18px}}p.m{{color:#5b616b}}
+table{{border-collapse:collapse;width:100%}}th,td{{border-bottom:1px solid #e3e5e8;padding:4px 8px;text-align:left;
+vertical-align:top}}th{{background:#f4f5f7;position:sticky;top:0}}td:first-child{{white-space:nowrap;
+font-variant-numeric:tabular-nums}}tr.error td,tr.warning td{{background:#fff4f2}}
+pre{{white-space:pre-wrap;word-break:break-word;font:12px ui-monospace,Consolas,monospace;margin:4px 0}}
+</style></head><body><h1>{_lh(title)}</h1><p class="m">{_lh(_filter_text(meta))}</p><table><thead><tr>
+{''.join(f'<th>{c}</th>' for c in LOG_EXPORT_COLUMNS[:5])}</tr></thead><tbody>{''.join(body)}</tbody></table>
+</body></html>""").encode("utf-8")
+
+
+def _export_pdf(rows: list[dict], title: str, meta: dict) -> bytes:
+    import pymupdf as fitz  # already a dependency
+
+    parts = [f"<h1>{_lh(title)}</h1><p class='m'>{_lh(_filter_text(meta))}</p>"]
+    for r in rows:
+        c = _row_cells(r)
+        det = _row_details(r)
+        color = "#b42318" if r.get("lvl") in ("error", "warning") else "#1d1f23"
+        parts.append(f"<p style='color:{color}'><b>{_lh(c[0])}</b> · {_lh(c[1])} · {_lh(c[2])} · {_lh(c[3])}<br>"
+                     f"{_lh(c[4])}</p>" + (f"<pre>{_lh(det)}</pre>" if det else ""))
+    css = ("body{font-family:sans-serif;font-size:8pt}h1{font-size:13pt}p{margin:0 0 3pt 0}"
+           "p.m{color:#5b616b;margin-bottom:8pt}pre{font-family:monospace;font-size:7pt;margin:0 0 5pt 12pt}")
+    story = fitz.Story(html="".join(parts), user_css=css)
+    buf = io.BytesIO()
+    writer = fitz.DocumentWriter(buf)
+    page = fitz.paper_rect("a4-l")
+    where = page + (36, 36, -36, -36)
+    more = True
+    while more:
+        dev = writer.begin_page(page)
+        more, _ = story.place(where)
+        story.draw(dev)
+        writer.end_page()
+    writer.close()
+    return buf.getvalue()
+
+
+def _export_docx(rows: list[dict], title: str, meta: dict) -> bytes:
+    import docx
+    from docx.enum.section import WD_ORIENT
+    from docx.shared import Pt
+
+    d = docx.Document()
+    sec = d.sections[0]
+    sec.orientation = WD_ORIENT.LANDSCAPE
+    sec.page_width, sec.page_height = sec.page_height, sec.page_width
+    for side in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
+        setattr(sec, side, Pt(36))
+    d.add_heading(title, level=1)
+    d.add_paragraph(_filter_text(meta))
+    t = d.add_table(rows=1, cols=len(LOG_EXPORT_COLUMNS))
+    t.style = "Table Grid"
+    for i, name in enumerate(LOG_EXPORT_COLUMNS):
+        t.rows[0].cells[i].text = name
+    for r in rows:
+        cells = t.add_row().cells
+        for i, v in enumerate(_row_cells(r) + [_row_details(r)]):
+            cells[i].text = _CTRL.sub("", v)
+    for row in t.rows:
+        for c in row.cells:
+            for p in c.paragraphs:
+                for run in p.runs:
+                    run.font.size = Pt(7.5)
+    buf = io.BytesIO()
+    d.save(buf)
+    return buf.getvalue()
+
+
+def _export_xlsx(rows: list[dict], title: str, meta: dict) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Log"
+    ws.append(list(LOG_EXPORT_COLUMNS))
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for r in rows:
+        cells = _row_cells(r)
+        try:
+            when = datetime.fromisoformat(str(r.get("t")))
+        except ValueError:
+            when = cells[0]
+        det = json.dumps(r["data"], ensure_ascii=False) if r.get("data") else ""
+        ws.append([when] + [_cut(_CTRL.sub("", x), 32000) for x in cells[1:] + [det]])
+    for row in ws.iter_rows(min_row=2, max_col=1):
+        for c in row:
+            c.number_format = "yyyy-mm-dd hh:mm:ss.000"
+    for col, width in zip("ABCDEF", (23, 9, 9, 14, 80, 80)):
+        ws.column_dimensions[col].width = width
+    for row in ws.iter_rows(min_row=2, min_col=5, max_col=6):
+        for c in row:
+            c.alignment = Alignment(wrap_text=False, vertical="top")
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    info = wb.create_sheet("About")
+    info.append([title])
+    info.append([_filter_text(meta)])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+class _TelemetryHandler(logging.Handler):
+    """Python logging into the App log: warnings and errors from any library; the app's own loggers
+    (smolagent.*) at every level."""
+
+    MAP = {logging.CRITICAL: "error", logging.ERROR: "error", logging.WARNING: "warning", logging.INFO: "detail",
+           logging.DEBUG: "trace"}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.WARNING or record.name == "smolagent" or \
+            record.name.startswith("smolagent.")
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            lvl = self.MAP.get(record.levelno, "trace" if record.levelno < logging.INFO else "warning")
+            if not TELEMETRY.on("app", lvl):
+                return
+            data = {"logger": record.name}
+            if record.exc_info and record.exc_info[1] is not None:
+                data["traceback"] = "".join(traceback.format_exception(*record.exc_info))
+            TELEMETRY.emit("app", lvl, "python", record.getMessage(), data)
+        except Exception:  # noqa: BLE001 - logging must never raise
+            pass
+
+
+_LOG_HOOKED = False
+
+
+def install_log_hooks() -> None:
+    """Python logging, uncaught exceptions (main and worker threads) into the App log. Once per process."""
+    global _LOG_HOOKED
+    if _LOG_HOOKED:
+        return
+    _LOG_HOOKED = True
+    h = _TelemetryHandler(level=logging.DEBUG)
+    logging.getLogger().addHandler(h)
+    logging.getLogger("smolagent").setLevel(logging.DEBUG)
+    old_hook, old_thread_hook = sys.excepthook, threading.excepthook
+
+    def hook(et, ev, tb):
+        with contextlib.suppress(Exception):
+            if not issubclass(et, KeyboardInterrupt):
+                TELEMETRY.error("crash", f"Uncaught {et.__name__}: {ev}", ev)
+        old_hook(et, ev, tb)
+
+    def thread_hook(a):
+        with contextlib.suppress(Exception):
+            name = a.thread.name if a.thread else "?"
+            TELEMETRY.error("crash", f"Uncaught {a.exc_type.__name__} in thread {name}: {a.exc_value}", a.exc_value)
+        old_thread_hook(a)
+
+    sys.excepthook = hook
+    threading.excepthook = thread_hook
 
 
 # ===== INGEST =====
@@ -928,25 +1619,31 @@ def cloud_key_rejected_text(provider: str) -> str:
 
 def cloud_key(provider: str) -> str | None:
     try:
-        return keyring.get_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user) or None
+        key = keyring.get_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user) or None
     except Exception:  # noqa: BLE001 - keyring backends raise assorted errors
         return None
+    TELEMETRY.add_secret(key)  # every key the app holds is redacted from the logs by value
+    return key
 
 
 def set_cloud_key(provider: str, key: str) -> None:
+    TELEMETRY.add_secret(key)
     keyring.set_password("SmolAgent", CLOUD_PROVIDERS[provider].key_user, key)
 
 
 def web_key() -> str | None:
     """The Brave Search API key (Settings → Web extras), or None: DuckDuckGo is used then."""
     try:
-        return keyring.get_password("SmolAgent", "brave_api_key") or None
+        key = keyring.get_password("SmolAgent", "brave_api_key") or None
     except Exception:  # noqa: BLE001
         return None
+    TELEMETRY.add_secret(key)
+    return key
 
 
 def set_web_key(key: str) -> None:
     if key:
+        TELEMETRY.add_secret(key)
         keyring.set_password("SmolAgent", "brave_api_key", key)
     else:
         with contextlib.suppress(Exception):
@@ -991,20 +1688,109 @@ def build_model(s: Settings, role_name: str, engine_url: str | None = None, can_
         key = cloud_key(provider)
         if not key:
             raise CloudError(f"No {CLOUD_PROVIDERS[provider].label} API key set. Add an API key in Settings.")
-        return _cloud_model(provider, model, key)
+        return _cloud_model(provider, model, key, role_name)
     base = engine_url if s.provider == "engine" else s.ollama_url
     _point_litellm_at(base)
     kw: dict = {"num_ctx": s.num_ctx, "keep_alive": -1}
     if can_think:
         kw["reasoning_effort"] = "high" if think else "none"
-    return LiteLLMModel(model_id=f"ollama_chat/{model}", api_base=base, **kw)
+    return LoggedLiteLLMModel(model_id=f"ollama_chat/{model}", api_base=base, log_provider="local", log_model=model,
+                              log_role=role_name, **kw)
 
 
-def _cloud_model(provider: str, model: str, key: str, **extra) -> Model:
+def _cloud_model(provider: str, model: str, key: str, role_name: str = "", **extra) -> Model:
     """The cloud path of build_model (also run by --selftest): a LiteLLM model for a cloud provider id,
     with a request timeout and no reasoning_effort (ruling R2)."""
-    return LiteLLMModel(model_id=CLOUD_PROVIDERS[provider].prefix + model, api_key=key, timeout=CLOUD_TIMEOUT_S,
-                        **extra)
+    return LoggedLiteLLMModel(model_id=CLOUD_PROVIDERS[provider].prefix + model, api_key=key,
+                              timeout=CLOUD_TIMEOUT_S, log_provider=provider, log_model=model, log_role=role_name,
+                              **extra)
+
+
+def _log_messages(messages) -> list[dict]:
+    """Chat messages as the Models log keeps them: role, text, tool calls; images as a short description."""
+    out = []
+    for m in messages or []:
+        is_d = isinstance(m, dict)
+        role_ = m.get("role") if is_d else getattr(m, "role", "")
+        content = m.get("content") if is_d else getattr(m, "content", None)
+        parts: list[str] = []
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for p in content:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    parts.append(str(p.get("text") or ""))
+                elif isinstance(p, dict) and p.get("type") in ("image", "image_url"):
+                    parts.append(str(log_clean(p.get("image") or p.get("image_url"))))
+                else:
+                    parts.append(str(log_clean(p)))
+        entry: dict = {"role": str(getattr(role_, "value", role_)), "content": "\n".join(parts)}
+        calls = m.get("tool_calls") if is_d else getattr(m, "tool_calls", None)
+        if calls:
+            entry["tool_calls"] = log_clean(calls)
+        out.append(entry)
+    return out
+
+
+def _log_tool_calls(calls, limit: int | None) -> list[dict]:
+    out = []
+    for c in calls or []:
+        fn = getattr(c, "function", None) or (c.get("function") if isinstance(c, dict) else None) or {}
+        name = getattr(fn, "name", None) or (fn.get("name") if isinstance(fn, dict) else "") or ""
+        args = getattr(fn, "arguments", None) if not isinstance(fn, dict) else fn.get("arguments")
+        args = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, default=str)
+        out.append({"name": name, "arguments": _cut(args or "", limit) if limit else args})
+    return out
+
+
+class LoggedLiteLLMModel(LiteLLMModel):
+    """A LiteLLMModel that writes every request to the Models log (roadmap v0.4 Stage 1). The Stage 2 backends
+    replace it and write the same record. Errors level: failed requests. Normal: model, role, options, tokens,
+    times, tool calls and a reply preview. Detailed: the messages sent, the whole reply and the thinking.
+    Everything: the provider's raw response too."""
+
+    def __init__(self, *args, log_provider: str = "local", log_model: str = "", log_role: str = "", **kw):
+        super().__init__(*args, **kw)
+        self.log_provider, self.log_model, self.log_role = log_provider, log_model, log_role
+
+    def generate(self, messages, stop_sequences=None, response_format=None, tools_to_call_from=None, **kw):
+        if not TELEMETRY.on("models", "error"):
+            return super().generate(messages, stop_sequences, response_format, tools_to_call_from, **kw)
+        name = self.log_model or str(self.model_id)
+        rec: dict = {"model": name, "provider": self.log_provider, "role": self.log_role or None,
+                     "options": {k: v for k, v in self.kwargs.items()
+                                 if k in ("num_ctx", "keep_alive", "reasoning_effort", "timeout")},
+                     "tools": [getattr(t, "name", str(t)) for t in tools_to_call_from or []],
+                     "structured": bool(response_format)}
+        detail = TELEMETRY.on("models", "detail")
+        if detail:
+            rec["messages"] = _log_messages(messages)
+        t0 = time.perf_counter()
+        try:
+            msg = super().generate(messages, stop_sequences, response_format, tools_to_call_from, **kw)
+        except Exception as e:
+            TELEMETRY.error("request", f"{name} failed: {_one_line(e)}", e, stream="models",
+                            seconds=round(time.perf_counter() - t0, 3), **rec)
+            raise
+        secs = time.perf_counter() - t0
+        usage = getattr(msg, "token_usage", None)
+        tin, tout = (getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
+        content = msg.content if isinstance(msg.content, str) else json.dumps(log_clean(msg.content))
+        rec.update(seconds=round(secs, 3), tokens_in=tin, tokens_out=tout,
+                   tok_s=round(tout / secs, 1) if tout and secs > 0 else None,
+                   tool_calls=_log_tool_calls(msg.tool_calls, None if detail else 500))
+        if detail:
+            raw_msg = getattr(getattr(msg, "raw", None), "choices", [None])[0]
+            thinking = getattr(getattr(raw_msg, "message", None), "reasoning_content", None)
+            rec.update(reply=content or "", thinking=thinking or None)
+        else:
+            rec["reply_preview"] = _cut(content or "", LOG_PREVIEW)
+        if TELEMETRY.on("models", "trace"):
+            rec["raw"] = log_clean(getattr(msg, "raw", None))
+        calls = ", ".join(c["name"] for c in rec["tool_calls"])
+        TELEMETRY.model("request", f"{name}: {tout if tout is not None else '?'} tokens in {secs:.1f} s"
+                        + (f", called {calls}" if calls else ""), **rec)
+        return msg
 
 
 # ---- structured answers (HTML UI, roadmap Stage 3) ----
@@ -1739,7 +2525,10 @@ class Engine:
         self._abort.set()  # a start() waiting for readiness gives up and releases the lock
         try:
             with self._lock:
+                was = self._proc is not None and self._proc.poll() is None
                 self._stop_locked()
+            if was:
+                TELEMETRY.app("engine", "Engine stopped")
         finally:
             self._abort.clear()
 
@@ -1892,6 +2681,20 @@ class Models:
         return out
 
     def pull(self, name: str, cancel: threading.Event | None = None) -> Iterator[PullProgress]:
+        TELEMETRY.app("model", f"Downloading {name}")
+        t0 = time.perf_counter()
+        ok = False
+        try:
+            yield from self._pull(name, cancel)
+            ok = True
+        except Exception as e:
+            TELEMETRY.error("model", f"Download of {name} failed: {_one_line(e)}", e)
+            raise
+        finally:
+            if ok:
+                TELEMETRY.app("model", f"Downloaded {name} in {time.perf_counter() - t0:.0f} s")
+
+    def _pull(self, name: str, cancel: threading.Event | None = None) -> Iterator[PullProgress]:
         r = requests.post(f"{self.base}/api/pull", json={"model": name}, stream=True,
                           timeout=(10, None))
         try:
@@ -1920,6 +2723,7 @@ class Models:
     def delete(self, name: str) -> None:
         r = requests.delete(f"{self.base}/api/delete", json={"model": name}, timeout=10)
         r.raise_for_status()
+        TELEMETRY.app("model", f"Deleted {name}")
 
     def search_library(self, query: str, timeout: float = 10) -> list[LibraryModel]:
         try:
@@ -1934,19 +2738,26 @@ class Models:
     def load(self, name: str, num_ctx: int) -> float:
         """Load `name` and pin it (keep_alive -1). Returns the load time in seconds."""
         t0 = time.perf_counter()
-        r = requests.post(f"{self.base}/api/generate",
-                          json={"model": name, "keep_alive": -1, "options": {"num_ctx": num_ctx}},
-                          timeout=(10, 600))
-        d = self._generate_json(r)
+        TELEMETRY.app("model", f"Loading {name} (context {num_ctx:,})", lvl="detail", base=self.base)
+        try:
+            r = requests.post(f"{self.base}/api/generate",
+                              json={"model": name, "keep_alive": -1, "options": {"num_ctx": num_ctx}},
+                              timeout=(10, 600))
+            d = self._generate_json(r)
+        except Exception as e:
+            TELEMETRY.error("model", f"Loading {name} failed: {_one_line(e)}", e, base=self.base)
+            raise
         ns = d.get("load_duration")
-        if isinstance(ns, (int, float)) and ns > 0:
-            return float(ns) / 1e9
-        return time.perf_counter() - t0  # Ollama may omit load_duration for an empty-prompt load
+        secs = float(ns) / 1e9 if isinstance(ns, (int, float)) and ns > 0 else time.perf_counter() - t0
+        TELEMETRY.app("model", f"Loaded {name} in {secs:.1f} s", model=name, seconds=round(secs, 2),
+                      num_ctx=num_ctx, base=self.base)  # (Ollama may omit load_duration for an empty-prompt load)
+        return secs
 
     def unload(self, name: str) -> None:
         r = requests.post(f"{self.base}/api/generate", json={"model": name, "keep_alive": 0},
                           timeout=(10, 600))
         self._generate_json(r)
+        TELEMETRY.app("model", f"Unloaded {name}", model=name, base=self.base)
 
     @staticmethod
     def _generate_json(r) -> dict:
@@ -2026,7 +2837,14 @@ class RoleSlots:
         notices: list[str] = []
         both_fit, resident = True, list(names)
         # One distinct local model: nothing to fit against (ruling R11).
-        if len(names) > 1 and not self._fits({m.name: m for m in self.models.loaded()}, names):
+        present = {m.name: m for m in self.models.loaded()} if len(names) > 1 else {}
+        if present:
+            TELEMETRY.app("placement", "Loaded models and their VRAM", lvl="detail",
+                          models={n: {"size_gb": round(m.size / 1e9, 1), "vram_gb": round(m.size_vram / 1e9, 1)}
+                                  for n, m in present.items()})
+        if len(names) > 1 and not self._fits(present, names):
+            TELEMETRY.app("placement", f"{' and '.join(names)} don't both fit in VRAM: keeping {thorough} only"
+                          + ("" if swapping else " (swapping is off)"))
             both_fit = False
             for n in names:
                 self.models.unload(n)
@@ -2041,12 +2859,16 @@ class RoleSlots:
     def ensure(self, want: str, other: str | None, swapping: bool, both_fit: bool) -> Ensure:
         present = {m.name: m for m in self.models.loaded()}
         if want in present:  # gpu=False: presence is enough
+            TELEMETRY.app("placement", f"{want} is already loaded", lvl="detail")
             return Ensure(want, None, False)
         if not swapping:
             if other is not None and other in present:
+                TELEMETRY.app("placement", f"{want} isn't loaded and swapping is off: {other} answers instead")
                 return Ensure(other, None, True)  # never load mid-chat
+            TELEMETRY.app("placement", f"{want} isn't loaded: the engine loads it with the request", lvl="detail")
             return Ensure(want, None, False)  # Ollama loads it on the chat request
         if not both_fit and other is not None and other != want and other in present:
+            TELEMETRY.app("placement", f"Swapping: unloading {other} to load {want}")
             self.models.unload(other)
         return Ensure(want, self.models.load(want, self.num_ctx), False)
 
@@ -2054,7 +2876,26 @@ class RoleSlots:
 # ===== CORE =====
 from dataclasses import field, replace  # noqa: E402
 
-from smolagents.memory import FinalAnswerStep, ToolCall  # noqa: E402
+from smolagents.memory import ActionStep, FinalAnswerStep, ToolCall  # noqa: E402
+import contextvars  # noqa: E402
+
+
+def log_agent_item(item) -> None:
+    """Tool calls and their results from an agent run, into the Models log."""
+    if isinstance(item, ToolCall):
+        if TELEMETRY.on("models"):
+            args = item.arguments if isinstance(item.arguments, dict) else {"input": item.arguments}
+            TELEMETRY.model("tool", f"Tool call: {item.name}", tool=item.name, arguments=args)
+    elif isinstance(item, ActionStep):
+        if item.error is not None:
+            TELEMETRY.emit("models", "warning", "tool", f"Step {item.step_number}: {_one_line(item.error)}",
+                           {"step": item.step_number})
+        if item.observations and TELEMETRY.on("models"):
+            full = TELEMETRY.on("models", "detail")
+            obs = str(item.observations)
+            TELEMETRY.model("tool", f"Tool result, step {item.step_number} ({len(obs):,} characters)",
+                            step=item.step_number, tools=[c.name for c in item.tool_calls or []],
+                            result=obs if full else _cut(obs, LOG_PREVIEW))
 
 MAX_THUMBNAILS = 6
 PAGE_ZOOM = 1.5
@@ -2543,12 +3384,27 @@ def vision_box(base: str, model: str, png: bytes, part: str, post: Callable = re
     from PIL import Image
 
     w, h = Image.open(io.BytesIO(png)).size
-    r = post(base + "/api/generate", json={"model": model, "prompt": VISION_PROMPT.format(part=part[:80]),
-                                           "images": [base64.b64encode(png).decode()], "format": "json",
-                                           "stream": False, "keep_alive": -1, "options": {"temperature": 0}},
-             timeout=timeout)
-    r.raise_for_status()
-    got = _json_blob(r.json().get("response", ""))
+    prompt = VISION_PROMPT.format(part=part[:80])
+    t0 = time.perf_counter()
+    try:
+        r = post(base + "/api/generate", json={"model": model, "prompt": prompt,
+                                               "images": [base64.b64encode(png).decode()], "format": "json",
+                                               "stream": False, "keep_alive": -1, "options": {"temperature": 0}},
+                 timeout=timeout)
+        r.raise_for_status()
+        d = r.json()
+    except Exception as e:
+        TELEMETRY.error("request", f"{model} (find a part) failed: {_one_line(e)}", e, stream="models",
+                        model=model, provider="local", purpose="locate part", part=part[:80])
+        raise
+    got = _json_blob(d.get("response", ""))
+    if TELEMETRY.on("models"):
+        rec = {"model": model, "provider": "local", "purpose": "locate part", "part": part[:80],
+               "image": f"[image {w}×{h}, {len(png) // 1024} KB]", "seconds": round(time.perf_counter() - t0, 3),
+               "tokens_in": d.get("prompt_eval_count"), "tokens_out": d.get("eval_count"), "reply_preview": got}
+        if TELEMETRY.on("models", "detail"):
+            rec.update(prompt=prompt, reply=d.get("response", ""))
+        TELEMETRY.model("request", f"{model}: looked for \"{part[:40]}\" in a figure", **rec)
     if not got or got.get("found") is False or not all(isinstance(got.get(k), (int, float)) for k in "xywh"):
         return None
     x, y, bw, bh = (float(got[k]) for k in "xywh")
@@ -3192,6 +4048,12 @@ class Core:
                 self.settings = s
                 self.engine.settings = s
                 self._role_models.clear()
+                changed = {f.name: [getattr(old, f.name), getattr(s, f.name)] for f in fields(Settings)
+                           if getattr(old, f.name) != getattr(s, f.name)}
+                if changed:
+                    TELEMETRY.app("settings", "Settings changed: " + ", ".join(changed), changes=changed)
+                    if any(k.startswith("log") for k in changed):
+                        TELEMETRY.configure(s)
                 if self._residency_changed(old, s):
                     self._gen += 1
                     self.both_fit = None
@@ -3264,10 +4126,16 @@ class Core:
                 phase(text)
 
         self._install_text = "Downloading the engine… (0%)"
+        TELEMETRY.app("engine", f"Installing engine {version}")
+        t0 = time.perf_counter()
         try:
             self.engine.install(version, rec, phase=rec_phase)
+        except Exception as e:
+            TELEMETRY.error("engine", f"Engine install failed: {_one_line(e)}", e, version=version)
+            raise
         finally:
             self._install_text = None
+        TELEMETRY.app("engine", f"Engine {version} installed in {time.perf_counter() - t0:.0f} s")
 
     def install_engine(self, progress: Callable[[str, int, int], None] | None = None,
                        phase: Callable[[str], None] | None = None) -> str:
@@ -3332,9 +4200,17 @@ class Core:
             self.gpu_notices = self.gpu_notices + [n for n in choice.notices if n not in self.gpu_notices]
 
     def start_engine(self) -> str:
-        with self._engine_op("starting"):
-            self._apply_gpus()
-            url = self.engine.start()
+        t0 = time.perf_counter()
+        try:
+            with self._engine_op("starting"):
+                self._apply_gpus()
+                url = self.engine.start()
+        except Exception as e:
+            TELEMETRY.error("engine", f"Engine start failed: {_one_line(e)}", e)
+            raise
+        TELEMETRY.app("engine", f"Engine started in {time.perf_counter() - t0:.1f} s", url=url,
+                      version=self.engine.installed_version(), gpus_visible=self.engine.gpu_visible,
+                      gpus=[{"name": g.name, "vram_gb": round(g.vram_mb / 1024, 1)} for g in self._gpus])
         with self._lock:
             self._role_models.clear()
         return url
@@ -3554,7 +4430,30 @@ class Core:
 
     # ---- library ----
     def index_folder(self, folder: str, progress: Callable[[str, int, int], None] | None = None) -> IndexReport:
-        return self.library.index_folder(Path(folder), progress)
+        TELEMETRY.app("index", f"Indexing {folder}")
+        pages = progress is not None and _wants_pages(progress)
+        last = [""]
+
+        def prog(name: str, done: int, total: int, page: int | None = None, n: int | None = None) -> None:
+            if page is None and name != last[0]:
+                last[0] = name
+                TELEMETRY.app("index", f"Indexed {name} ({done}/{total})", lvl="detail")
+            if progress is not None and pages:
+                progress(name, done, total, page, n)
+            elif progress is not None and page is None:
+                progress(name, done, total)
+
+        t0 = time.perf_counter()
+        try:
+            r = self.library.index_folder(Path(folder), prog if (progress or TELEMETRY.on("app", "detail")) else None)
+        except Exception as e:
+            TELEMETRY.error("index", f"Indexing failed: {_one_line(e)}", e, folder=folder)
+            raise
+        TELEMETRY.app("index", f"Indexing done in {time.perf_counter() - t0:.1f} s: {len(r.added)} added, "
+                      f"{len(r.updated)} updated, {len(r.removed)} removed, {len(r.skipped)} skipped",
+                      added=r.added, updated=r.updated, removed=r.removed, skipped=r.skipped,
+                      no_text_pages=len(r.no_text_pages))
+        return r
 
     def library_stats(self) -> dict:
         return self.library.stats()
@@ -3635,6 +4534,7 @@ class Core:
             except (ModelError, requests.RequestException) as e:
                 self.both_fit = None
                 self.load_notices = [f"Couldn't load the role models: {_one_line(e)}"]
+                TELEMETRY.error("model", self.load_notices[0], e)
                 return None
             finally:
                 self._set_loading(None)
@@ -3643,6 +4543,10 @@ class Core:
             self.both_fit = report.both_fit if gen == self._gen else None  # settings changed meanwhile
             notes = list(dict.fromkeys(report.notices + self._spill_notices(slots, report.resident, targets)))
             self.load_notices = notes
+            TELEMETRY.app("model", "Role models ready", load_s={m: round(v, 2) for m, v in report.load_s.items()},
+                          both_fit=report.both_fit, resident=report.resident)
+            for n in notes:
+                TELEMETRY.warning("model", n)
             return report
 
     def preload_async(self) -> threading.Thread:
@@ -3909,6 +4813,7 @@ class Core:
             read: set[tuple[str, int]] = set()
             counts = self.library.page_counts()
             for item in session.agent.run(question, stream=True, reset=False, images=images or None):
+                log_agent_item(item)
                 if isinstance(item, ToolCall):
                     text = self._step_text(item)
                     if text:
@@ -3935,6 +4840,7 @@ class Core:
 
     def _answer_error(self, role_name: str, e: BaseException) -> str:
         """One line for a failed answer; a cloud role whose key was rejected says what to do about it."""
+        TELEMETRY.error("answer", f"{role_name.capitalize()} answer failed: {_one_line(e)}", e, role=role_name)
         provider = role(self.settings, role_name)[0]
         if provider in CLOUD_IDS and is_auth_error(e):
             return cloud_key_rejected_text(provider)
@@ -3970,7 +4876,8 @@ class Core:
         plain = "\n".join(f"- {q[:120]} → {a[:160]}" for q, a in session.history[-8:])
         try:
             model, _ = self._prepare("quick")
-            text = _model_text(model, SUMMARY_PROMPT.format(turns=turns)).strip()
+            with TELEMETRY.context(purpose="summary"):
+                text = _model_text(model, SUMMARY_PROMPT.format(turns=turns)).strip()
         except Exception:  # noqa: BLE001
             text = ""
         return (text or plain)[:2000]
@@ -3982,8 +4889,12 @@ class Core:
             return None
         model, _ = self._prepare("quick")
         car = s.web_car.strip() or car_name(self.library, data.get("sources") or [])
-        return web_extras(data, car, s.web_tips, s.web_exp, search or WebSearch(web_key()),
-                          lambda prompt: _model_text(model, prompt), data_dir() / "web_cache")
+        def ask(prompt: str) -> str:
+            with TELEMETRY.context(purpose="web extras"):
+                return _model_text(model, prompt)
+
+        return web_extras(data, car, s.web_tips, s.web_exp, search or WebSearch(web_key()), ask,
+                          data_dir() / "web_cache")
 
     def _prepare_check(self) -> tuple[Model, str]:
         """The second model of the two-model check (Settings → check_model), loaded on demand."""
@@ -4008,6 +4919,8 @@ class Core:
             hit = self._role_models.get("check")
             if hit is None or hit[0] != key:
                 self._role_models["check"] = (key, build_model(s, "thorough", base, can_think))
+                if isinstance(self._role_models["check"][1], LoggedLiteLLMModel):
+                    self._role_models["check"][1].log_role = "check"
             m = self._role_models["check"][1]
         self._pin(base, _tagged(name), s.provider)
         return m, name
@@ -4016,9 +4929,11 @@ class Core:
         """Run one agent to its final answer, putting ("step", text) / ("done", answer, read) / ("error", e)."""
         counts = self.library.page_counts()
         read: set[tuple[str, int]] = set()
+        _log_ctx.set({**_log_ctx.get(), "member": label})  # this thread's own context copy: every record names it
         try:
             answer = None
             for item in agent.run(question, stream=True, reset=False):
+                log_agent_item(item)
                 if isinstance(item, ToolCall):
                     text = self._step_text(item)
                     if text:
@@ -4051,7 +4966,8 @@ class Core:
         session.structured = True
         session.model = a
         q: _queue.Queue = _queue.Queue()
-        threads = [threading.Thread(target=self._run_agent, args=(ag, question, lab, q), daemon=True)
+        threads = [threading.Thread(target=contextvars.copy_context().run,  # keeps the chat id in the log
+                                    args=(self._run_agent, ag, question, lab, q), daemon=True)
                    for ag, lab in ((session.agent, labels[0]), (session.agent_b, labels[1]))]
         for t in threads:
             t.start()
@@ -4125,7 +5041,8 @@ class Core:
             import queue as _queue
 
             q: _queue.Queue = _queue.Queue()
-            t = threading.Thread(target=self._run_agent, args=(session.agent, question, a_name, q), daemon=True)
+            t = threading.Thread(target=contextvars.copy_context().run,
+                                 args=(self._run_agent, session.agent, question, a_name, q), daemon=True)
             t.start()
             while True:
                 item = q.get()
@@ -4138,7 +5055,8 @@ class Core:
                 break
             data = parse_answer(raw, counts, read)
             yield Event("step", f"[{b_name}] checking the answer against the pages")
-            data = self._review(question, data, b, b_name)
+            with TELEMETRY.context(purpose="review", member=b_name):
+                data = self._review(question, data, b, b_name)
             session.ctx_used = last_tokens(session.agent)
             session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
             yield Event("answer", data["intro"] or data["title"], [], f"{header} · checked by {b_name}", data)
@@ -4163,6 +5081,9 @@ class Core:
         """Diff two structured answers and settle every value that differs (roadmap Stage 9, steps 2-4).
         Yields step Events, then the merged answer dict with an `agreement` block."""
         diffs = diff_answers(da, db)
+        TELEMETRY.model("council", f"{labels[0]} and {labels[1]} differ on {len(diffs)} point(s)",
+                        claims=[{"step": d["step"], "what": d["what"], labels[0]: d["a"].get("show"),
+                                 labels[1]: d["b"].get("show")} for d in diffs])
         resolved, unresolved, agreed = [], [], []
         merged = json.loads(json.dumps(da))
         for d in diffs:
@@ -4176,10 +5097,15 @@ class Core:
                 for m, lab in ((a, labels[0]), (b, labels[1])):
                     prompt = debate_prompt(question, d, texts, history)
                     try:
-                        reply = _json_blob(_model_text(m, prompt)) or {}
+                        with TELEMETRY.context(purpose="debate", member=lab):
+                            reply = _json_blob(_model_text(m, prompt)) or {}
                     except Exception as e:  # noqa: BLE001 - a model that can't answer gives no vote
                         reply = {"error": _one_line(e)}
                     votes.append((lab, reply, vote_supported(reply, d, texts)))
+                    TELEMETRY.model("council", f"Step {d['step']} round {rnd}: {lab} chose version "
+                                    f"{reply.get('keep')}" + ("" if votes[-1][2] else " (quote not on the page)"),
+                                    step=d["step"], what=d["what"], round=rnd, member=lab, ballot=reply,
+                                    supported=votes[-1][2])
                     history.append(f"{lab} chose version {reply.get('keep')} quoting {reply.get('quote')!r}")
                 backed = {v[1].get("keep") for v in votes if v[2]}
                 if len(backed) == 1:
@@ -4188,6 +5114,10 @@ class Core:
                     verdict = (keep, lab[1].get("quote", ""), rnd)
                     break
             va, vb = d["a"]["show"], d["b"]["show"]
+            TELEMETRY.model("council", f"Step {d['step']} ({d['what']}): " + (
+                f"settled in round {verdict[2]}, version {verdict[0]}" if verdict else "not settled after 3 rounds"),
+                step=d["step"], what=d["what"], verdict=verdict and {"keep": verdict[0], "quote": verdict[1],
+                                                                       "round": verdict[2]})
             if verdict is None:
                 unresolved.append({"step": d["step"], "what": d["what"], "a": va, "b": vb,
                                    "a_page": d["a"].get("page"), "b_page": d["b"].get("page")})
@@ -4825,6 +5755,7 @@ class StressTest:
             raise PerfAborted(self.reason)
 
     def _log(self, text: str) -> None:
+        TELEMETRY.app("perf", text)
         with self._lock:
             self.progress["log"].append(f"{time.strftime('%H:%M:%S')}  {text}")
             del self.progress["log"][:-200]
@@ -4872,6 +5803,10 @@ class StressTest:
                 self._set(m.label, "idle")
         row = c.row()
         row.update(test=test, label=m.label)
+        # The same record goes to the Models log (purpose "stress test") and into this run's report.
+        TELEMETRY.emit("models", "info" if c.ok or c.error == "stopped" else "error", "request",
+                       f"{m.label} · {w['name']}: " + (f"{c.gen_tps:.1f} tokens/s writing" if c.gen_tps
+                                                       else (c.error or "done")), {"purpose": "stress test", **row})
         with self._lock:
             self.calls.append(row)
         if not c.ok and c.error != "stopped":
@@ -5118,6 +6053,8 @@ class StressTest:
             return self._report(started)
         watcher.start()
         self.progress["of"] = len(self.tests)
+        TELEMETRY.app("perf", "Stress test started", tests=self.tests, models=[m.label for m in self.models],
+                      minutes=self.minutes, num_ctx=self.num_ctx, temp_limit=self.temp_limit, cloud_cap=self.cloud_cap)
         try:
             for i, t in enumerate(self.tests, 1):
                 self._check()
@@ -5128,6 +6065,7 @@ class StressTest:
             self.progress.update(aborted=True, error=str(e) or "Stopped.")
             self._log(str(e) or "Stopped.")
         except Exception as e:  # noqa: BLE001 - shown to the owner, run report still saved
+            TELEMETRY.error("perf", f"Stress test failed: {_one_line(e)}", e)
             self.progress.update(aborted=True, error=_one_line(e))
             self._log("Error: " + _one_line(e))
         finally:
@@ -5514,7 +6452,7 @@ TOKEN_HEADER = "X-SmolAgent-Token"
 def _settable() -> dict[str, type]:
     out: dict[str, type] = {}
     for f in fields(Settings):
-        if f.name in ("config_version", "gpus_known", "roles_set"):
+        if f.name in ("config_version", "gpus_known", "roles_set", "logs_folder"):  # logs_folder: /api/logs/location
             continue
         default = getattr(Settings(), f.name)
         out[f.name] = type(default) if default is not None else list
@@ -5610,6 +6548,10 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
             raise ValueError("perf_cloud_cap must be between 0 and 10,000,000 tokens")
         if k == "perf_soak_minutes" and not 1 <= v <= 240:
             raise ValueError("perf_soak_minutes must be between 1 and 240")
+        if k == "logs_keep_sessions" and not 1 <= v <= 1000:
+            raise ValueError("logs_keep_sessions must be between 1 and 1,000")
+        if k == "logs_keep_mb" and not 10 <= v <= 100_000:
+            raise ValueError("logs_keep_mb must be between 10 and 100,000 MB")
         changes[k] = v
     if any(k in PRESET_FIELDS for k in changes) and "preset" not in changes:
         changes["preset"] = ""  # editing the custom setup leaves the preset (roadmap Decision 8)
@@ -5618,7 +6560,8 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
 
 _CHOICES = {"provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
             "check_mode": ("off", "review", "consensus"), "thorough_provider": ("local",) + CLOUD_IDS,
-            "quick_provider": ("local",) + CLOUD_IDS, "preset": ("",) + PRESET_IDS}
+            "quick_provider": ("local",) + CLOUD_IDS, "preset": ("",) + PRESET_IDS,
+            "log_level_app": LOG_LEVELS, "log_level_models": LOG_LEVELS}
 
 
 class ChatRun:
@@ -5691,6 +6634,12 @@ class Chats:
 
         def work() -> None:
             searched: list[str] = []
+            _log_ctx.set({"chat": run.id, "purpose": "answer"})  # every App and Models record of this turn
+            TELEMETRY.app("chat", f"Question ({mode}, {len(question)} characters"
+                          + (f", {len(attachments)} attachment(s)" if attachments else "")
+                          + (f", {len(refs)} pointer(s)" if refs else "") + ")", mode=mode)
+            TELEMETRY.app("chat", "Question text", lvl="detail", question=question,
+                          attachments=[a["name"] for a in attachments or []], refs=refs or None)
             try:
                 for ev in self.core.ask(question, run.session, mode, structured=True, attachments=attachments, refs=refs):
                     if ev.kind == "step":
@@ -5709,6 +6658,9 @@ class Chats:
                                             if any(a["kind"] == "image" for a in attachments or []) else "Spec sheet")
                         run.messages.append(msg)
                         run.push({"kind": "answer", **msg})
+                        TELEMETRY.app("chat", f"Answer in {msg['secs']} s: {ev.header}",
+                                      kind=(ev.data or {}).get("kind"), steps=len((ev.data or {}).get("steps") or []),
+                                      searched=searched, context_used=run.session.ctx_used)
                         st = self.core.settings
                         if (st.web_tips or st.web_exp) and (ev.data or {}).get("kind") in ("howto", "diag"):
                             run.push({"kind": "step", "text": "searching the web for tips and owner experiences"})
@@ -5720,9 +6672,11 @@ class Chats:
                                 msg["extras"] = extras
                                 run.push({"kind": "extras", "at": len(run.messages) - 1, "extras": extras})
                     else:
+                        TELEMETRY.error("chat", ev.text)
                         run.messages.append({"who": "error", "text": ev.text})
                         run.push({"kind": "error", "text": ev.text})
             except Exception as e:  # never leave the UI waiting
+                TELEMETRY.error("chat", f"Something went wrong: {_one_line(e)}", e)
                 run.messages.append({"who": "error", "text": f"Something went wrong: {_one_line(e)}"})
                 run.push({"kind": "error", "text": f"Something went wrong: {_one_line(e)}"})
             finally:
@@ -5735,6 +6689,16 @@ class Chats:
                 run.push({"kind": "done"})
 
         threading.Thread(target=work, name=f"chat-{run.id}", daemon=True).start()
+
+
+def open_in_os(path: Path) -> None:
+    """Open a file or folder the way a double-click would (Explorer on Windows)."""
+    if sys.platform == "win32":
+        os.startfile(str(path))  # noqa: S606 - a path the app made itself
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 class Server:
@@ -5753,6 +6717,9 @@ class Server:
         self.index_task: dict = {}  # {folder, text, pct, report, error, finished}
         self.setup_task: dict = {}  # {items: [{name, pct, status, error}], finished, error}
         self.pick_folder: Callable[[], str | None] | None = None  # set by main(): the Windows folder picker
+        self.save_file: Callable[[str, str], str | None] | None = None  # set by main(): Save As (folder, name)
+        self.exported: set[str] = set()  # log exports made this run: the only files /api/logs/open opens
+        TELEMETRY.add_secret(self.token)
 
     # ---- Library and first-run setup (roadmap Stage 13) ----
     def start_index(self, folder: str) -> str | None:
@@ -5913,12 +6880,139 @@ class Server:
         threading.Thread(target=run, name=f"engine-{action}", daemon=True).start()
         return None
 
+    # ---- Settings → Logs (roadmap v0.4 Stage 1) ----
+    def logs_info(self) -> dict:
+        s = self.core.get_settings()
+        root = TELEMETRY.root or (Path(s.logs_folder) if s.logs_folder else logs_default_root())
+        return {"root": str(root), "default_root": str(logs_default_root()), "current": TELEMETRY.session,
+                "sessions": TELEMETRY.sessions(s), "formats": [[f, LOG_EXPORT_NAMES[f]] for f in LOG_EXPORT_FORMATS]}
+
+    @staticmethod
+    def _log_query(q: dict) -> tuple[tuple[str, ...], str, str]:
+        g = lambda k, d="": (q.get(k) or [d])[0]  # noqa: E731
+        streams = tuple(x for x in str(g("streams", "app,models")).split(",") if x in LOG_STREAMS) or LOG_STREAMS
+        level = g("level", "everything")
+        return streams, level if level in LOG_LEVELS[1:] else "everything", str(g("q"))[:200]
+
+    def logs_read(self, q: dict) -> tuple[dict, int]:
+        sid = (q.get("session") or [""])[0] or TELEMETRY.session or ""
+        folder = TELEMETRY.session_dir(sid, self.core.get_settings())
+        if folder is None:
+            return {"error": "no such log session"}, 404
+        streams, level, query = self._log_query(q)
+        cursor = (q.get("cursor") or [""])[0]
+        offsets = None
+        if cursor:
+            try:
+                offsets = {k: int(v) for k, v in (x.split(":") for x in cursor.split(",")) if k in LOG_STREAMS}
+            except ValueError:
+                offsets = None
+        rows, new = read_log_rows(folder, streams, level, query, offsets)
+        dropped = max(0, len(rows) - LOG_VIEW_TAIL)
+        rows = rows[-LOG_VIEW_TAIL:]
+        for r in rows:  # the viewer shows a record up to 20,000 characters; exports have it whole
+            if r.get("data") is not None:
+                text = json.dumps(r["data"], ensure_ascii=False)
+                if len(text) > 20_000:
+                    r["data"] = {"note": "Shortened in the viewer: export the session for the full record.",
+                                 "start": text[:20_000]}
+        return {"session": sid, "rows": rows, "dropped": dropped, "current": sid == TELEMETRY.session,
+                "cursor": ",".join(f"{k}:{v}" for k, v in new.items())}, 200
+
+    def logs_export(self, body: dict) -> tuple[dict, int]:
+        sid = str(body.get("session") or TELEMETRY.session or "")
+        folder = TELEMETRY.session_dir(sid, self.core.get_settings())
+        fmt = str(body.get("format") or "")
+        if folder is None:
+            return {"error": "no such log session"}, 404
+        if fmt not in LOG_EXPORT_FORMATS:
+            return {"error": f"format must be one of: {', '.join(LOG_EXPORT_FORMATS)}"}, 400
+        q = {k: [str(body.get(k) or "")] for k in ("streams", "level", "q")}
+        streams, level, query = self._log_query({k: v for k, v in q.items() if v[0]})
+        rows, _ = read_log_rows(folder, streams, level, query)
+        meta = {"session": sid, "streams": " + ".join(LOG_STREAM_NAMES[x] for x in streams),
+                "level": LOG_LEVEL_NAMES[level], "query": query}
+        try:
+            data = export_log(rows, fmt, meta)
+        except Exception as e:
+            TELEMETRY.error("logs", f"Export to {LOG_EXPORT_NAMES[fmt]} failed: {_one_line(e)}", e)
+            return {"error": f"Couldn't export: {_one_line(e)}"}, 500
+        tag = "" if streams == LOG_STREAMS else "_" + "-".join(streams)
+        tag += "" if level == "everything" else f"_{level}"
+        name = f"smolagent-log_{sid}{tag}.{fmt}"
+        out_dir = TELEMETRY.base_dir(self.core.get_settings()) / LOG_EXPORTS_DIR
+        target: Path | None = None
+        if self.save_file is not None and not body.get("no_dialog"):
+            out_dir.mkdir(parents=True, exist_ok=True)
+            picked = self.save_file(str(out_dir), name)
+            if not picked:
+                return {"cancelled": True}, 200
+            target = Path(picked)
+            if target.suffix.lower() != f".{fmt}":
+                target = target.with_name(target.name + f".{fmt}")
+        if target is None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target = out_dir / name
+        try:
+            target.write_bytes(data)
+        except OSError as e:
+            return {"error": f"Couldn't save {target}: {_one_line(e)}"}, 500
+        self.exported.add(str(target))
+        TELEMETRY.app("logs", f"Exported {len(rows):,} events to {LOG_EXPORT_NAMES[fmt]}", path=str(target))
+        return {"path": str(target), "name": target.name, "rows": len(rows), "bytes": len(data)}, 200
+
+    def logs_open(self, body: dict) -> tuple[dict, int]:
+        what = body.get("what")
+        s = self.core.get_settings()
+        if what == "folder":
+            path = TELEMETRY.base_dir(s)
+            path.mkdir(parents=True, exist_ok=True)
+        elif what == "session":
+            path = TELEMETRY.session_dir(str(body.get("session") or ""), s)
+            if path is None:
+                return {"error": "no such log session"}, 404
+        elif what in ("export", "export-folder"):
+            p = str(body.get("path") or "")
+            if p not in self.exported:
+                return {"error": "only a file exported in this run can be opened"}, 404
+            path = Path(p) if what == "export" else Path(p).parent
+        else:
+            return {"error": "what must be folder, session, export or export-folder"}, 400
+        try:
+            open_in_os(path)
+        except Exception as e:
+            return {"error": f"Couldn't open {path}: {_one_line(e)}", "path": str(path)}, 500
+        return {"opened": True, "path": str(path)}, 200
+
+    def logs_location(self, body: dict) -> tuple[dict, int]:
+        folder = str(body.get("folder") or "").strip().strip('"')
+        if body.get("default"):
+            folder = str(logs_default_root())
+        if not folder:
+            return {"error": "Pick a folder for the logs."}, 400
+        try:
+            new = TELEMETRY.move(Path(folder))
+        except ValueError as e:
+            return {"error": str(e)}, 400
+        value = "" if new == logs_default_root().resolve() else str(new)
+        self.core.update_settings(lambda st: replace(st, logs_folder=value))
+        return {**self.logs_info(), "state": state_dict(self.core, with_status=False)}, 200
+
     def start(self) -> str:
         server = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):  # quiet: the UI shows errors itself
                 pass
+
+            def log_request(self, code="-", size="-") -> None:
+                """Every request into the App log: Detailed, polling at Everything. Never the query string
+                (it can carry the token)."""
+                path = urlparse(self.path).path
+                lvl = "trace" if path.startswith(LOG_POLL_PATHS) or not path.startswith("/api/") else "detail"
+                if TELEMETRY.on("app", lvl):
+                    TELEMETRY.emit("app", lvl, "server", f"{self.command} {path} {code}",
+                                   {"status": code if isinstance(code, int) else str(code)})
 
             def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
                 self.send_response(code)
@@ -6009,6 +7103,11 @@ class Server:
                         if not re.fullmatch(r"[0-9_-]{10,40}", rid) or not f.is_file():
                             return self._json({"error": "no such report"}, 404)
                         return self._send(200, f.read_bytes(), "text/html; charset=utf-8")
+                    if url.path == "/api/logs/sessions":
+                        return self._json(server.logs_info())
+                    if url.path == "/api/logs/read":
+                        body, code = server.logs_read(q)
+                        return self._json(body, code)
                     if url.path == "/api/events":
                         return self._events(q)
                     if url.path == "/api/chat":
@@ -6169,6 +7268,23 @@ class Server:
                     return self._json({"chat": server.chats.get(None).id})
                 if not isinstance(body, dict):
                     return self._json({"error": "expected an object"}, 400)
+                if url.path.startswith("/api/logs/"):
+                    act = url.path[len("/api/logs/"):]
+                    if act == "export":
+                        return self._json(*server.logs_export(body))
+                    if act == "open":
+                        return self._json(*server.logs_open(body))
+                    if act == "clear":
+                        return self._json(TELEMETRY.clear_old())
+                    if act == "location":
+                        return self._json(*server.logs_location(body))
+                    if act == "ui":
+                        evs = body.get("events") if isinstance(body.get("events"), list) else []
+                        for ev in evs[:50]:
+                            if isinstance(ev, dict) and ev.get("action"):
+                                TELEMETRY.app("ui", str(ev["action"])[:200], where=str(ev.get("where") or "")[:80])
+                        return self._json({"ok": True})
+                    return self._json({"error": "not found"}, 404)
                 if url.path == "/api/library/index":
                     err = server.start_index(str(body.get("folder") or server.core.get_settings().pdf_folder or ""))
                     return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
@@ -6311,9 +7427,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _startup_log(msg: str) -> None:
-    """One timed startup line (to app.log in the windowed exe): seconds since app.py started importing."""
-    print(f"{datetime.now().isoformat(timespec='seconds')} startup +{time.perf_counter() - _T0:.1f}s: {msg}",
-          flush=True)
+    """One timed startup phase: the App log (Normal) and the console. Seconds since app.py started importing."""
+    secs = time.perf_counter() - _T0
+    TELEMETRY.app("startup", msg, seconds=round(secs, 2))
+    print(f"{datetime.now().isoformat(timespec='seconds')} startup +{secs:.1f}s: {msg}", flush=True)
 
 
 PREWARM_MODULES = ("litellm", "smolagents", "fastembed", "onnxruntime", "rapidocr_onnxruntime", "pymupdf", "PIL.Image",
@@ -6345,12 +7462,16 @@ def _prewarm() -> int:
 
 
 def _ensure_std_streams() -> None:
-    """A windowed exe has no stdout/stderr: send both to data_dir()/logs/app.log."""
+    """A windowed exe has no stdout/stderr: send both to data_dir()/logs/app.log (the raw console; the App and
+    Models logs are the real record). Over 5 MB it starts again, keeping the previous one as app.log.old."""
     global _std_log
     if sys.stdout is not None and sys.stderr is not None:
         return
     logs = data_dir() / "logs"
     logs.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        if (logs / "app.log").stat().st_size > 5 * 1024 * 1024:
+            os.replace(logs / "app.log", logs / "app.log.old")
     _std_log = open(logs / "app.log", "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
         sys.stdout = _std_log
@@ -6702,6 +7823,7 @@ def _background_startup(core: Core, index: Callable[[str], object]) -> None:
         try:
             preload()
         except Exception as e:
+            TELEMETRY.error("model", f"Model preload failed: {_one_line(e)}", e)
             print(f"model preload failed: {_one_line(e)}", file=sys.stderr)
 
     local_role = any(role(s, r)[0] not in CLOUD_IDS for r in ROLES)
@@ -6809,9 +7931,35 @@ def main(argv: list[str] | None = None) -> int:
         return _run_selftest("engine-selftest", lambda: _engine_selftest_body(args.model))
     if args.prewarm:
         return _prewarm()
-    if args.stress:
-        return _stress_cli(args)
+    start_telemetry()
+    try:
+        if args.stress:
+            return _stress_cli(args)
+        return _run_app(args)
+    finally:
+        TELEMETRY.stop()
 
+
+def start_telemetry(s: Settings | None = None) -> Path | None:
+    """Open this run's App and Models logs (Settings → Logs) and hook Python logging and crashes into them.
+    Saved keys are read once so they are redacted by value from the first line on."""
+    s = s or load_settings()
+    try:
+        folder = TELEMETRY.start(s=s)
+    except OSError as e:  # an unwritable log folder must not stop the app: fall back to the default
+        print(f"logs: {s.logs_folder}: {_one_line(e)}; using the default folder", file=sys.stderr)
+        try:
+            folder = TELEMETRY.start(logs_default_root(), s=s)
+        except OSError:
+            return None
+    install_log_hooks()
+    for p in CLOUD_IDS:
+        cloud_key(p)
+    web_key()
+    return folder
+
+
+def _run_app(args: argparse.Namespace) -> int:
     _startup_log("modules loaded")
     core = Core()
     server = Server(core, ui_dir())
@@ -6835,6 +7983,19 @@ def main(argv: list[str] | None = None) -> int:
             return got[0] if got else None
 
         server.pick_folder = _pick_folder
+
+        def _save_file(folder: str, name: str) -> str | None:
+            import webview
+
+            if not webview.windows:
+                return None
+            kind = getattr(getattr(webview, "FileDialog", None), "SAVE", None) or webview.SAVE_DIALOG
+            got = webview.windows[0].create_file_dialog(kind, directory=folder, save_filename=name)
+            if not got:
+                return None
+            return got if isinstance(got, str) else got[0]
+
+        server.save_file = _save_file
     _background_startup(core, server.start_index)
     try:
         _show(url, args.no_window, 1400, 900)

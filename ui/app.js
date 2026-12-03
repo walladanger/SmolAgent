@@ -113,8 +113,9 @@ const engTag=()=>{if(DEMO)return '<span class="tag ok" style="align-self:flex-st
   if(e.job)return `<span class="tag warn" style="align-self:flex-start">${esc(e.job)}… ${t&&!t.finished?esc(t.text):''}</span>`;
   if(!e.installed)return `<span class="tag bad" style="align-self:flex-start">Not installed</span><span role="button" tabindex="0" class="tag acc" id="engInstall" style="align-self:flex-start;cursor:pointer">Install engine</span>`;
   return `<span class="tag ${e.running?'ok':'warn'}" style="align-self:flex-start">${e.running?'Running':'Stopped'} · Ollama ${esc(e.installed)} · ${S.cpu?'CPU only':on+' GPU'+(on===1?'':'s')}</span>`};
-const SECS=[['models','Models','models'],['gpus','GPUs','chip'],['engine','Engine','engine'],['cloud','Cloud','cloud'],['web','Web extras','book'],['display','Display','panel'],['perf','Performance','chip']];
+const SECS=[['models','Models','models'],['gpus','GPUs','chip'],['engine','Engine','engine'],['cloud','Cloud','cloud'],['web','Web extras','book'],['display','Display','panel'],['perf','Performance','chip'],['logs','Logs','log']];
 const renderCfg=()=>{$('#side').innerHTML=SECS.map(([k,t,i])=>`<a href="#config" data-sec="${k}" aria-current="${S.sec===k}">${ic(i)}${t}</a>`).join('')+`<a href="#setup" data-v="setup">${ic('wrench')}Run setup again</a>`;
+if(S.sec==='logs'&&$('#lgRoot')){lgSoft();return}  // the viewer keeps its rows, scroll and open details
 let h='';
 if(S.sec==='models')h=`<div class="sec"><header><h2>Models</h2><p>Pick a preset, or set each role yourself below.</p></header>
 <div class="box sec"><div class="lab" style="justify-content:space-between"><div><b>Presets</b><small>${esc(HELP.presets[0])}</small></div>${hb('presets')}</div><div class="cards pre">${presetCards()}</div></div>
@@ -135,6 +136,7 @@ if(S.sec==='cloud')h=`<div class="sec"><header><h2>Cloud</h2><p>Optional. A role
 if(S.sec==='web')h=`<div class="sec"><header><h2>Web extras</h2><p>Extra context from the internet, shown under each step when you press Expand. The manual stays the authority. With both off, SmolAgent never goes online.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Community tips</b><small>Tips and tricks from DIY guides and parts suppliers, with a link to each source. Shown in a blue box marked “not in the manual”.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wTips" ${S.webTips?'checked':''}>${S.webTips?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Owner experiences</b><small>What owners report from doing the job themselves, gathered from forums, with links. Shown in a purple box.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wExp" ${S.webExp?'checked':''}>${S.webExp?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Car for web searches</b><small>Leave empty to read it from the manual (for example “VW Passat CC 2009”).</small></div></div></div><div class="ctl"><input type="text" id="webCar" value="${esc(S.webCar||'')}" placeholder="2014 VW CC" style="flex:1" aria-label="Car for web searches"></div></div><div class="row"><div><div class="lab"><div><b>Brave Search API key</b><small>Optional. Without a key SmolAgent searches DuckDuckGo; with one it uses Brave Search.</small></div></div></div><div class="ctl"><input type="password" id="braveKey" placeholder="${S.keys.brave?'Saved · paste to replace':'Paste Brave API key'}" style="flex:1" aria-label="Brave Search API key"><button type="button" id="braveSave">Save</button></div></div><div class="row"><div><div class="lab"><div><b>How it works</b><small>A web search runs once per job, after the manual answer, and the results are kept with the chat. Your question goes to the search provider; your manuals and files never do.</small></div></div></div><div class="ctl"></div></div></div></div>`;
 if(S.sec==='display')h=`<div class="sec"><header><h2>Display</h2><p>How the chat looks.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Glass chat bar</b><small>The message box floats over the chat with a frosted, see-through background, and the chat scrolls under it. Turn off for a solid bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="glassT" ${S.glass?'checked':''}>${S.glass?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Fade at the top of the chat</b><small>Messages blur out as they scroll under the title bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="fadeT" ${S.fade?'checked':''}>${S.fade?'On':'Off'}</label></div></div></div></div>`;
 if(S.sec==='perf')h=perfHtml();
+if(S.sec==='logs')h=logsHtml();
 $('#cfgBox').innerHTML=h;if(S.sec==='perf')pDraw()};
 const LIB=[['Body_Exterior.pdf',412,96],['Body_Interior.pdf',388,71],['Engine_Mechanical.pdf',521,130],['Engine_Electrical.pdf',466,88],['Fuel_Injection_Ignition.pdf',302,64],['Brakes.pdf',244,57],['Suspension_Steering.pdf',318,79],['Wiring_Diagrams.pdf',890,860]];
 const renderLib=()=>{if(!DEMO)return renderLibReal();$('#libBox').innerHTML=`<header><h2>Library</h2><p style="color:var(--mute);margin:4px 0 0">8 manuals · 3,541 pages · 1,445 diagram pages read with OCR</p></header>
@@ -342,7 +344,7 @@ S.ctx=s.num_ctx;S.kv=s.kv_cache;S.swap=s.swapping;S.engine=s.provider==='engine'
 S.roles.thorough={...S.roles.thorough,prov:s.thorough_provider,model:s.thorough_model,think:s.thorough_think};
 S.roles.quick={...S.roles.quick,prov:s.quick_provider,model:s.quick_model,think:s.quick_think};
 S.notices=st.notices;Object.keys(st.keys||{}).forEach(k=>S.keys[k]=st.keys[k]?'••••••••':'');
-S.perfCfg={temp:s.perf_temp_limit,cap:s.perf_cloud_cap,min:s.perf_soak_minutes};S.preset=s.preset||'custom';S.webCar=s.web_car||'';S.check={mode:s.check_mode,model:s.check_model};S.webTips=s.web_tips;S.webExp=s.web_exp;
+S.perfCfg={temp:s.perf_temp_limit,cap:s.perf_cloud_cap,min:s.perf_soak_minutes};S.logCfg={app:s.log_level_app,models:s.log_level_models,keep:s.logs_keep_sessions,mb:s.logs_keep_mb,folder:s.logs_folder};S.preset=s.preset||'custom';S.webCar=s.web_car||'';S.check={mode:s.check_mode,model:s.check_model};S.webTips=s.web_tips;S.webExp=s.web_exp;
 if(S.glass!==s.ui_glass||S.fade!==s.ui_fade){S.glass=s.ui_glass;S.fade=s.ui_fade;applyLook()}
 if(st.engine)S.mdir=st.engine.models_dir;const lt=st.load_times||{};S.roles.thorough.load=lt.thorough!=null?lt.thorough.toFixed(1):'–';S.roles.quick.load=lt.quick!=null?lt.quick.toFixed(1):'–';
 CLOUDS.forEach(c=>{if(st.keys&&st.keys[c]&&!S.conn[c])S.conn[c]=[...new Set(['thorough','quick'].map(r=>S.roles[r]).filter(R=>R.prov===c&&R.model).map(R=>R.model))]});
@@ -615,4 +617,88 @@ $('#cfgBox').addEventListener('change',e=>{const t=e.target,d=t.dataset;
   if(d.pcloud){t.checked?P.cloudOn.add(d.pcloud):P.cloudOn.delete(d.pcloud);P.plan=null;return}
   if(t.id==='pCloudM'){P.cloudModels=t.value;P.plan=null}});
 $('#cfgBox').addEventListener('toggle',e=>{const d=e.target.dataset;if(d&&d.pfold){P.open[d.pfold]=e.target.open;if(d.pfold==='m'&&e.target.open)pDraw()}},true);
+// ---- Settings → Logs (roadmap v0.4 Stage 1): levels, location, retention, viewer, exports ----
+const L={info:null,session:'',streams:'app,models',level:'everything',q:'',rows:[],dropped:0,cursor:'',current:false,live:true,open:{s:true,v:true},exp:'xlsx',last:null,busy:false,qT:0,uiQ:[]};
+const LGLEV=[['off','Off'],['errors','Errors'],['normal','Normal'],['detailed','Detailed'],['everything','Everything']];
+const LGHELP={app:{off:'Nothing is written.',errors:'Errors and warnings, with the full traceback.',normal:'Also startup, settings changes, engine start and stop, model downloads and loads, indexing, questions and answers, stress tests and what you click.',detailed:'Also every request to the app’s server, where models are placed and why, each file indexed and the text of each question.',everything:'Also the interface’s polling and every debug line.'},
+  models:{off:'Nothing is written.',errors:'Failed requests, with the error.',normal:'Every request: model, role, options, tokens in and out, time, speed, tool calls, a reply preview, and the council’s claims, ballots and verdicts.',detailed:'Also the messages sent (images as a short note), the whole reply and the model’s thinking.',everything:'Also the provider’s raw response.'}};
+const LGEV={error:'Error',warning:'Warning',info:'Info',detail:'Detail',trace:'Trace'};
+const lgBytes=b=>b>=1048576?(b/1048576).toFixed(1)+' MB':b>=1024?Math.round(b/1024)+' KB':b+' B';
+const lgWhen=id=>esc(id.replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-(\d\d)(-\d+)?$/,'$1 $2:$3:$4$5'));
+function lgSessOpts(){const ss=(L.info&&L.info.sessions)||[];return ss.map(s=>`<option value="${esc(s.id)}" ${s.id===L.session?'selected':''}>${lgWhen(s.id)}${s.current?' · this run':''} · ${(s.app_lines+s.models_lines).toLocaleString()} events · ${lgBytes(s.bytes)}</option>`).join('')}
+function lgRow(r,i){const lv=r.lvl||'info',st=r.stream||'app',t=String(r.t||'').slice(11,23);
+  return `<div class="lgr lv-${esc(lv)}" data-lgi="${i}" tabindex="0" role="button" aria-expanded="false"><span class="lgt">${esc(t)}</span><span class="tag lgs-${esc(st)}">${st==='models'?'Models':'App'}</span><span class="tag ${lv==='error'?'bad':lv==='warning'?'warn':''}">${LGEV[lv]||esc(lv)}</span><span class="lgc">${esc(r.cat||'')}</span><span class="lgm">${esc(r.msg||'')}${r.data?' <i class="lgmore">…</i>':''}</span></div>`}
+function lgList(){if(!L.rows.length)return `<p class="pm" style="padding:10px">${L.busy?'Loading…':'Nothing here'+(L.q||L.level!=='everything'||L.streams!=='app,models'?' for these filters.':' yet.')}</p>`;
+  return (L.dropped?`<p class="pm" style="padding:4px 10px">Showing the last ${L.rows.length.toLocaleString()} events; ${L.dropped.toLocaleString()} earlier ones are in the export.</p>`:'')+L.rows.map(lgRow).join('')}
+function lgLevelRow(k,t){const lc=S.logCfg||{};const v=lc[k]||'normal';
+  return `<div class="row"><div><div class="lab"><div><b>${t}</b><small id="lgHelp-${k}">${esc(LGHELP[k][v])}</small></div></div></div><div class="ctl"><div class="seg lgseg" role="radiogroup" aria-label="${t}">${LGLEV.map(([x,n])=>`<button type="button" role="radio" aria-checked="${v===x}" data-lglevel="${k}" data-v="${x}" class="${v===x?'on':''}">${n}</button>`).join('')}</div></div></div>`}
+function logsHtml(){if(DEMO)return `<div class="sec"><header><h2>Logs</h2><p>The App and Models logs work in the app itself, not in this demo.</p></header></div>`;
+  if(!L.info)lgLoad();const lc=S.logCfg||{},info=L.info||{},root=info.root||'',isDef=!lc.folder;
+  const streams=[['app,models','Both'],['app','App'],['models','Models']];
+  return `<div class="sec" id="lgRoot"><header><h2>Logs</h2><p>Two logs for every run of the app: <b>App</b> (what SmolAgent did) and <b>Models</b> (every request to a model). Keys and tokens are never written to either, nor to an export.</p></header>
+<details class="box sec" ${L.open.s?'open':''} data-lgfold="s"><summary><b>What to record</b></summary>
+${lgLevelRow('app','App log')}${lgLevelRow('models','Models log')}
+<div class="row"><div><div class="lab"><div><b>Save location</b><small>One folder per run inside it. Changing it moves every log there.</small></div></div></div><div class="ctl" style="flex-wrap:wrap"><code class="lgpath" title="${esc(root)}">${esc(root||'…')}</code><button type="button" data-lg="move">Change…</button><button type="button" data-lg="folder">Open folder</button>${isDef?'':'<button type="button" data-lg="default">Use default</button>'}</div></div>
+<div class="row"><div><div class="lab"><div><b>Keep</b><small>Older runs are deleted when either limit is passed. This run is never deleted.</small></div></div></div><div class="ctl" style="flex-wrap:wrap"><label>Last <input type="number" id="lgKeep" min="1" max="1000" value="${lc.keep||30}" style="width:80px"> runs</label><label>up to <input type="number" id="lgMb" min="10" max="100000" step="50" value="${lc.mb||500}" style="width:100px"> MB</label><button type="button" data-lg="clear">Clear old logs</button></div></div>
+</details>
+<details class="box sec" ${L.open.v?'open':''} data-lgfold="v"><summary><b>Viewer</b></summary>
+<div class="lgbar"><select id="lgSess" aria-label="Log session">${lgSessOpts()}</select>
+<div class="seg lgseg" role="radiogroup" aria-label="Which log">${streams.map(([v,n])=>`<button type="button" role="radio" aria-checked="${L.streams===v}" class="${L.streams===v?'on':''}" data-lgstream="${v}">${n}</button>`).join('')}</div>
+<select id="lgLevel" aria-label="Show">${[['everything','Everything recorded'],['detailed','Detailed and above'],['normal','Normal and above'],['errors','Errors and warnings']].map(([v,n])=>`<option value="${v}" ${L.level===v?'selected':''}>${n}</option>`).join('')}</select>
+<input type="text" id="lgQ" value="${esc(L.q)}" placeholder="Search messages and details" aria-label="Search the log" style="flex:1;min-width:180px">
+<label class="toggle" title="${L.current?'New events appear as they happen':'Only this run’s log grows'}"><input type="checkbox" id="lgLive" ${L.live&&L.current?'checked':''} ${L.current?'':'disabled'}>Live</label></div>
+<div class="lglist" id="lgList" aria-live="off">${lgList()}</div>
+<div class="lgbar" style="margin-top:10px"><span class="pm" style="margin:0">Export what the viewer shows (all of it, not only the last 2,000):</span><select id="lgFmt" aria-label="Export format">${lgFmtOpts()}</select><button type="button" class="pri" data-lg="export">Export</button></div>
+<div id="lgOut">${lgOut()}</div></details></div>`}
+function lgOut(){const x=L.last;if(!x)return '';return `<div class="prow"><b>Saved</b><span title="${esc(x.path)}">${esc(x.name)} · ${x.rows.toLocaleString()} events · ${lgBytes(x.bytes)}</span><button type="button" data-lg="openx">Open</button><button type="button" data-lg="showx">Show in folder</button></div>`}
+async function lgLoad(){try{L.info=await api('/api/logs/sessions');if(!L.session||!(L.info.sessions||[]).some(s=>s.id===L.session))L.session=L.info.current||((L.info.sessions||[])[0]||{}).id||'';lgSoft();await lgRead(true)}catch(e){toast(e.message)}}
+async function lgRead(reset){if(DEMO||!L.session)return;const tail=!reset&&L.cursor;if(reset){L.busy=true}
+  const p=new URLSearchParams({session:L.session,streams:L.streams,level:L.level,q:L.q});if(tail)p.set('cursor',L.cursor);
+  try{const r=await api('/api/logs/read?'+p);L.current=r.current;L.cursor=r.cursor;
+    if(tail){if(!r.rows.length)return;const el=$('#lgList'),pin=el&&el.scrollHeight-el.scrollTop-el.clientHeight<40;const base=L.rows.length;L.rows=L.rows.concat(r.rows);
+      if(L.rows.length>2000){L.dropped+=L.rows.length-2000;L.rows=L.rows.slice(-2000);lgPaint(true);return}
+      if(el){if(!base)el.innerHTML='';el.insertAdjacentHTML('beforeend',r.rows.map((x,i)=>lgRow(x,base+i)).join(''));if(pin)el.scrollTop=el.scrollHeight}}
+    else{L.rows=r.rows;L.dropped=r.dropped;L.busy=false;lgPaint(true)}}catch(e){L.busy=false;if(reset)toast(e.message)}}
+function lgPaint(bottom){const el=$('#lgList');if(!el)return;el.innerHTML=lgList();if(bottom)el.scrollTop=el.scrollHeight;const lv=$('#lgLive');if(lv){lv.disabled=!L.current;lv.checked=L.live&&L.current}}
+function lgRender(){const r=$('#lgRoot');if(r)r.remove();renderCfg()}
+function lgFmtOpts(){return(((L.info||{}).formats)||[['xlsx','Excel']]).map(([f,n])=>`<option value="${f}" ${L.exp===f?'selected':''}>${n} (.${f})</option>`).join('')}
+function lgSoft(){const s=$('#lgSess');if(s&&document.activeElement!==s)s.innerHTML=lgSessOpts();const f=$('#lgFmt');if(f&&document.activeElement!==f&&f.options.length<2)f.innerHTML=lgFmtOpts();const c=$('.lgpath');if(c&&L.info){c.textContent=L.info.root;c.title=L.info.root}}
+setInterval(()=>{if(DEMO||document.hidden||S.view!=='config'||S.sec!=='logs'||!L.live||!L.current||!L.cursor)return;lgRead(false)},1500);
+setInterval(()=>{if(DEMO||document.hidden||S.view!=='config'||S.sec!=='logs')return;api('/api/logs/sessions').then(i=>{L.info=i;lgSoft()}).catch(()=>{})},10000);
+async function lgSet(obj){try{applyState(await api('/api/settings',{method:'POST',body:JSON.stringify(obj)}));toast('Saved')}catch(e){toast(e.message)}}
+$('#cfgBox').addEventListener('click',async e=>{
+  const lv=e.target.closest('[data-lglevel]');if(lv){const k=lv.dataset.lglevel,v=lv.dataset.v;await lgSet({['log_level_'+k]:v});lv.parentNode.querySelectorAll('button').forEach(b=>{const on=b.dataset.v===v;b.classList.toggle('on',on);b.setAttribute('aria-checked',on)});const h=$('#lgHelp-'+k);if(h)h.textContent=LGHELP[k][v];return}
+  const sb=e.target.closest('[data-lgstream]');if(sb){L.streams=sb.dataset.lgstream;sb.parentNode.querySelectorAll('button').forEach(b=>{const on=b===sb;b.classList.toggle('on',on);b.setAttribute('aria-checked',on)});await lgRead(true);return}
+  const row=e.target.closest('.lgr');if(row){lgToggle(row);return}
+  const b=e.target.closest('[data-lg]');if(!b)return;const a=b.dataset.lg;
+  try{
+    if(a==='folder'){await post('/api/logs/open',{what:'folder'});return}
+    if(a==='move'||a==='default'){let folder='';if(a==='move'){let r=null;try{r=await post('/api/pick-folder',{})}catch(err){r=null}
+      if(r){folder=r.folder||'';if(!folder)return}else{folder=(prompt('Folder for the logs (full path):',(L.info||{}).root||'')||'').trim();if(!folder)return}}
+      b.disabled=true;toast('Moving the logs…');const r=await post('/api/logs/location',a==='default'?{default:true}:{folder});if(r.state)applyState(r.state);L.info=r;L.last=null;toast('Logs moved to '+r.root);lgRender();return}
+    if(a==='clear'){const n=((L.info||{}).sessions||[]).filter(s=>!s.current).length;if(!n){toast('No old logs to clear');return}if(!confirm(`Delete ${n} old log folder${n>1?'s':''}? This run’s log stays. This can’t be undone.`))return;const r=await post('/api/logs/clear',{});toast(`Cleared ${r.removed} · freed ${lgBytes(r.freed_bytes)}`);L.session=L.info.current;await lgLoad();return}
+    if(a==='export'){b.disabled=true;b.textContent='Exporting…';try{const r=await post('/api/logs/export',{session:L.session,streams:L.streams,level:L.level,q:L.q,format:L.exp});if(r.cancelled)return;L.last=r;const o=$('#lgOut');if(o)o.innerHTML=lgOut();toast('Exported '+r.name)}finally{b.disabled=false;b.textContent='Export'}return}
+    if(a==='openx'||a==='showx'){if(L.last)await post('/api/logs/open',{what:a==='openx'?'export':'export-folder',path:L.last.path});return}
+  }catch(err){toast(err.message);b.disabled=false}});
+function lgToggle(row){const nx=row.nextElementSibling;if(nx&&nx.classList.contains('lgd')){nx.remove();row.setAttribute('aria-expanded','false');return}
+  const r=L.rows[+row.dataset.lgi];if(!r)return;row.setAttribute('aria-expanded','true');
+  row.insertAdjacentHTML('afterend',`<pre class="lgd">${esc(r.t||'')} · ${esc(r.stream||'')} · ${esc(r.lvl||'')} · ${esc(r.cat||'')}\n${esc(r.msg||'')}${r.data?'\n\n'+esc(lgDetails(r.data)):''}</pre>`)}
+function lgDetails(d){if(typeof d!=='object'||Array.isArray(d))return JSON.stringify(d,null,2);  // tracebacks, prompts and replies as real lines
+  return Object.entries(d).map(([k,v])=>typeof v==='string'&&v.includes('\n')?k+':\n'+v.replace(/\n$/,'').split('\n').map(x=>'  '+x).join('\n'):k+': '+(typeof v==='string'?v:JSON.stringify(v,null,2))).join('\n')}
+$('#cfgBox').addEventListener('keydown',e=>{const row=e.target.closest&&e.target.closest('.lgr');if(row&&(e.key==='Enter'||e.key===' ')){e.preventDefault();lgToggle(row)}});
+$('#cfgBox').addEventListener('change',async e=>{const t=e.target;
+  if(t.id==='lgSess'){L.session=t.value;L.cursor='';await lgRead(true);return}
+  if(t.id==='lgLevel'){L.level=t.value;await lgRead(true);return}
+  if(t.id==='lgLive'){L.live=t.checked;if(L.live)lgRead(false);return}
+  if(t.id==='lgFmt'){L.exp=t.value;return}
+  if(t.id==='lgKeep'||t.id==='lgMb'){const v=parseInt(t.value,10);if(isNaN(v))return;await lgSet(t.id==='lgKeep'?{logs_keep_sessions:v}:{logs_keep_mb:v});lgLoad();return}});
+$('#cfgBox').addEventListener('input',e=>{if(e.target.id!=='lgQ')return;clearTimeout(L.qT);L.qT=setTimeout(()=>{L.q=e.target.value;lgRead(true)},300)});
+$('#cfgBox').addEventListener('toggle',e=>{const d=e.target.dataset;if(d&&d.lgfold)L.open[d.lgfold]=e.target.open},true);
+// What you click, for the App log (Normal and above). Labels only: never what is typed into a box.
+document.addEventListener('click',e=>{if(DEMO)return;const lc=S.logCfg||{};if(!['normal','detailed','everything'].includes(lc.app))return;
+  const el=e.target.closest&&e.target.closest('button,a,summary,[role=button],input[type=checkbox],input[type=radio],select');if(!el||el.closest('#lgList'))return;
+  let label=(el.getAttribute('aria-label')||el.title||(el.tagName==='INPUT'?(el.closest('label')||{}).textContent:el.textContent)||el.id||el.tagName).replace(/\s+/g,' ').trim().slice(0,80);
+  if(el.tagName==='INPUT')label+=el.checked?' (on)':' (off)';
+  L.uiQ.push({action:'Clicked '+label,where:S.view+(S.view==='config'?' › '+S.sec:'')})},true);
+setInterval(()=>{if(!L.uiQ.length)return;const ev=L.uiQ.splice(0,50);post('/api/logs/ui',{events:ev}).catch(()=>{})},2000);
 }

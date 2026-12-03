@@ -8,3 +8,5 @@ smolagents[litellm]>=1.26
 keyring>=24
 requests>=2.31
 pywebview>=6
+python-docx>=1.1  # Settings → Logs: Word export (D6)
+openpyxl>=3.1  # Settings → Logs: Excel export (D6)

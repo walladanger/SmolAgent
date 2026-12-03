@@ -8,7 +8,7 @@
 **Status board** (tick when the stage is done, committed and pushed)
 
 - [ ] Stage 0: Performance meter and stress test (baseline first) (built on build/v0.4; waiting for the owner's baseline run)
-- [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports
+- [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports (built on build/v0.4; waiting for the owner's check from the exe)
 - [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop
 - [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand
@@ -374,6 +374,28 @@ saved key never appears in any file.
 
 **Done when.** From source and from the exe, a session's App and Models logs appear in Settings → Logs
 and export to every format.
+
+**Rulings (2026-12-03, while building; the owner can overturn any of them).**
+- Both streams default to **Normal**.
+- The Models stream is written at the LiteLLM model (`LoggedLiteLLMModel`) until Stage 2. v0.3's agent calls
+  models without streaming, so agent requests have total time and tokens/s but no time to first token and no
+  streamed deltas yet; the stress test's own requests have both. The Stage 2 backends write the same record
+  with time to first token, and the deltas at Everything.
+- The stress test writes every request to the Models log (`purpose: stress test`) with the fields its report
+  uses, from the same record. It does not read the files back: a log level of Off must not empty a report.
+- Retention runs at start, when the limits change and on **Clear old logs**; never during a run, and never on
+  the current run (one run at Everything can pass the MB limit on its own).
+- `logs_folder` changes only through **Save location**, which moves the logs; the settings API refuses it. A
+  failed move puts everything back. `engine.log`, `selftest.log` and the exe's raw console (`app.log`, now
+  restarted past 5 MB as `app.log.old`) stay in `%LOCALAPPDATA%\SmolAgent\logs` and don't move.
+- **Export** asks where to save (Save As, starting in `<logs>\exports`); in a browser (`--no-window`) it
+  saves straight there. Open and Show in folder work only on files exported in this run.
+- The viewer shows the last 2,000 events of a filter; exports have all of them.
+- UI actions are the label of what was clicked, never what was typed.
+- Redaction, before anything is written: by value (every saved key as the app reads it, the interface token)
+  and by shape (`sk-…`, `AIza…`, `ghp_…`, `github_pat_…`, `hf_…`, `xox…`, `Bearer …`, `key=`/`token=` in
+  URLs, fields named like `api_key`, `authorization`, `token`, `password`). Server requests are logged
+  without their query string.
 
 ## Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)  [ ]
 
@@ -763,3 +785,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | (this commit) | Owner: the manuals are the truth; the council's main job is questions they don't answer (e.g. an aftermarket turbo), using web, maths, physics, engineering and data analysis. Added R6; R4 widened (re-run calculations, labelled assumptions, manual outranks all); D5 web on by default; D7 calculation and data tools; D8 source tiers; C8 council Off/Auto/Always; B1 split into manual and off-manual sets (blind side-by-side); Stage 6 adds web research, engineering formulas and sandboxed analysis; Stage 8 engineering method; Stage 11 verifies calculations and web quotes. Owner: it must still guide the job: D9 diagrams (spec → Mermaid), off-manual step cards with a source per step, job help (parts, tools, torque table, checks) and a job-sheet export in Stage 4. Owner (turbo screenshot): the manual is the skeleton and research fills the gaps: D10 (manual + differences: skeleton, fitment first, researched differences, tagged diff, merged torque table, engineering check, comparison table; screenshots as a starting point), `follow_refs` manual tool, step ids in the store. |
 | 2026-12-01 | plan | ee83918 | Owner approved the knowledge-store design (P1 manuals, P2 diagnostic pack as a live link, P3 video with exact clip start and 3 s lead-in, P4 Revline export) and the build order 0 → 1 → 7 (P1–P2) → 2–6 → 7b (P3–P4) → 8–13. K1 and K2 ruled. Branch `build/v0.4` created off d3f1223. |
 | 2026-12-01 | 0 | 5bc0289 | Stage 0 built: PERF section (`StressTest`, `PerfMeter`, raw engine + direct OpenAI/Anthropic/Gemini streaming calls, app-answer path), Settings → Performance (live meter, stress test, past runs, live charts), `--stress` CLI (+ `--install` for CI), report HTML + JSON; CI step handed to the owner. 30 new tests; suite green. Waiting for the owner's baseline run. |
+| 2026-12-03 | 1 | (this commit) | Stage 1 built: LOGGING section (`Telemetry`, redaction, Python logging and crash hooks, readers, exports in md/pdf/docx/xlsx/csv/html/txt/jsonl), App events from startup, settings, engine, models, placement, indexing, chats, stress tests, server requests and UI clicks; Models records from every LiteLLM request, tool calls and results, part-finding, the council's claims, ballots and verdicts, and the stress test. Settings → Logs (levels, save location with move, retention, viewer with live tail, export). `python-docx`, `openpyxl` added (D6). 41 new tests; suite green. |

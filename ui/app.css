@@ -381,3 +381,25 @@ body.pointing .chrow .cxw{display:none}
 #pChart,#pRunChart{width:100%;display:block;margin-top:8px}
 .plog{max-height:220px;overflow:auto;background:var(--panel2);border-radius:8px;padding:8px 10px;font:12px/1.45 var(--mono,ui-monospace,monospace);white-space:pre-wrap;margin:8px 0 0}
 details.box>summary{cursor:pointer;list-style:revert}
+/* Settings → Logs (roadmap v0.4 Stage 1) */
+.lgseg button{border:0;border-radius:0;min-height:34px;padding:6px 10px;font-size:13px;background:transparent;color:var(--mute)}
+.lgseg button+button{border-left:1px solid var(--line)}
+.lgseg button.on{background:var(--sel);color:var(--acc-ink);font-weight:600}
+.lgpath{font:12px/1.4 var(--mono,ui-monospace,monospace);background:var(--panel2);border-radius:6px;padding:6px 8px;max-width:440px;word-break:break-all}
+.lgbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.lgbar select{font-size:14px;min-height:36px;padding:6px 8px}
+.lglist{margin-top:10px;max-height:min(520px,60vh);overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:13px}
+.lgr{display:grid;grid-template-columns:92px 62px 66px 92px minmax(0,1fr);gap:8px;align-items:baseline;padding:5px 10px;border-top:1px solid color-mix(in srgb,var(--line) 55%,transparent);cursor:pointer}
+.lgr:first-child{border-top:0}
+.lgr:hover,.lgr:focus-visible{background:var(--panel2);outline:0}
+.lgr .tag{justify-self:start;font-size:11px;padding:1px 6px}
+.lgt{font:12px var(--mono,ui-monospace,monospace);color:var(--mute);font-variant-numeric:tabular-nums}
+.lgc{color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lgm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lgr[aria-expanded=true] .lgm{white-space:normal}
+.lgmore{color:var(--mute);font-style:normal}
+.lv-error{background:color-mix(in srgb,var(--bad-bg) 55%,transparent)}
+.lv-warning{background:color-mix(in srgb,var(--warn-bg) 45%,transparent)}
+.lgs-models{background:var(--sel);color:var(--acc-ink)}
+.lgd{margin:0;padding:8px 12px 10px 110px;background:var(--panel2);font:12px/1.45 var(--mono,ui-monospace,monospace);white-space:pre-wrap;word-break:break-word;max-height:420px;overflow:auto;border-top:1px solid var(--line)}
+@media (max-width:640px){.lgr{grid-template-columns:78px 62px minmax(0,1fr)}.lgr>span:nth-child(2),.lgr .lgc{display:none}.lgd{padding-left:12px}}

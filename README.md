@@ -100,6 +100,26 @@ python app.py --stress --tests soak --minutes 30
 python app.py --stress --models qwen3:8b,openai/gpt-5-mini --cloud openai   # cloud models are opt-in
 ```
 
+## Logs
+
+Settings → **Logs** keeps two logs for every run of the app, each at its own level (Off · Errors · Normal ·
+Detailed · Everything):
+
+- **App**: startup, settings changes, engine start/stop/install, model downloads, loads and where they were
+  placed, indexing, questions and answers, stress tests, what you click, and every error with its traceback.
+  Detailed adds every request to the app's server (never the query string), placement decisions, each file
+  indexed and the question text.
+- **Models**: every request to a model: model, role, purpose, options, tokens in and out, time, speed, tool
+  calls and their results, a reply preview, and the council's claims, ballots and verdicts. Detailed adds the
+  messages sent (images as a short note), the whole reply and the thinking; Everything adds the raw response.
+
+Each run gets a folder, `%LOCALAPPDATA%\SmolAgent\logs\<yyyy-mm-dd_hh-mm-ss>\` with `app.jsonl` and
+`models.jsonl` (one JSON object per line). The save location can be changed (the logs move with it); old runs
+are deleted past the last 30 or 500 MB (both settable), never the current one. The viewer filters by log, level
+and text, follows the current run live, and exports what it shows as Markdown, PDF, Word, Excel, CSV, HTML,
+text or JSON Lines. API keys, saved keys and the interface token are redacted before anything is written:
+they never reach a log or an export.
+
 ## Run from source
 
 Python 3.12.
