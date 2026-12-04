@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
 import inspect
 import io
@@ -98,6 +99,8 @@ class Settings:
     library_folder: str = ""  # the knowledge store (carlib.db + media); "" = data_dir()/library. Changed by Move.
     video_folder: str = ""  # video originals (may be on the NAS); "" = the library's media folder
     clip_lead_in_s: float = 3.0  # a video clip opens this many seconds before the moment it shows (owner: >= 3)
+    pack_source_kind: str = ""  # the diagnostic pack's live link: "" (none) | folder | address | github
+    pack_source: str = ""  # the decode repo's out\packs folder, an index.json URL, or owner/repo (release "latest")
 
 
 # v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
@@ -1187,6 +1190,7 @@ class Hit:
     owner: str = ""
     cue_ms: int | None = None
     attribution: str = ""
+    citation: str = ""  # how to cite it: (File.pdf, p.N), (Diagnostic data: VAG fault codes), ...
 
 
 @dataclass
@@ -1291,14 +1295,29 @@ def fitment_matches(rows: list[dict], vehicle: dict | None) -> bool:
     year = vehicle.get("year")
     for r in rows:
         if any(r.get(k) and want.get(k) and str(r[k]).strip().upper() != want[k]
-               for k in ("make", "model", "model_code", "engine", "gearbox", "market")):
+               for k in ("model", "model_code", "engine", "gearbox", "market")):
             continue
+        have = str(r.get("make") or "").strip().upper()
+        if have and want.get("make") and have != want["make"] and not (
+                "VAG" in (have, want["make"]) and pack_make(have) == pack_make(want["make"])):
+            continue  # "VAG" (the diagnostic data's group tag) matches VW, Audi, SEAT, Skoda ...
         if year:
             y = int(year)
             if (r.get("year_from") and y < int(r["year_from"])) or (r.get("year_to") and y > int(r["year_to"])):
                 continue
         return True
     return False
+
+
+def evidence_citation(ref: str) -> str:
+    """How to cite a non-page evidence id: (Diagnostic data: VAG fault codes), (Diagnostic data: VAG adaptation)."""
+    kind, _, rest = (ref or "").partition(":")
+    if kind == "dtc":
+        mk = rest.split(":")[0]
+        return "(Diagnostic data: generic OBD-II fault codes)" if mk == "OBD" else f"(Diagnostic data: {mk} fault codes)"
+    if kind == "diag":
+        return f"(Diagnostic data: {rest.split(':')[0].replace('_', ' ')})"
+    return f"({ref})"
 
 
 def _fts_query(text: str) -> str:
@@ -1816,15 +1835,23 @@ class Library:
                 part = ids[i:i + 500]
                 for r in self._sdb.execute(
                         "SELECT c.id, c.source_id, c.page, c.kind, c.text, c.segment_id, s.key, s.title, s.tier, "
-                        "o.name FROM chunks c JOIN sources s ON s.id=c.source_id LEFT JOIN owners o ON o.id=s.owner_id "
-                        f"WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
+                        "o.name, c.ref FROM chunks c JOIN sources s ON s.id=c.source_id LEFT JOIN owners o ON "
+                        f"o.id=s.owner_id WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
                     rows[r[0]] = r
             fits: dict[int, list[dict]] = {}
+            own: dict[int, list[dict]] = {}  # a chunk's own fitments win over its source's (fault-code detail)
             if vehicle:
                 for sid in {r[1] for r in rows.values()}:
                     fits[sid] = [dict(zip(FITMENT_FIELDS, f)) for f in self._sdb.execute(
                         f"SELECT {', '.join(FITMENT_FIELDS)} FROM fitments WHERE target='source' AND target_id=?",
                         (sid,))]
+                ref_ids = [cid for cid, r in rows.items() if r[10]]
+                for i in range(0, len(ref_ids), 500):
+                    part = ref_ids[i:i + 500]
+                    for f in self._sdb.execute(
+                            f"SELECT target_id, {', '.join(FITMENT_FIELDS)} FROM fitments WHERE target='chunk' AND "
+                            f"target_id IN ({','.join('?' * len(part))})", part):
+                        own.setdefault(f[0], []).append(dict(zip(FITMENT_FIELDS, f[1:])))
         best: dict[tuple, tuple[tuple, float]] = {}
         for cid, sc in sorted(fused.items(), key=lambda kv: -kv[1]):
             r = rows.get(cid)
@@ -1834,16 +1861,27 @@ class Library:
                 continue
             if tiers and r[8] not in tiers:
                 continue
-            if vehicle and not fitment_matches(fits.get(r[1], []), vehicle):
-                continue
-            best.setdefault((r[1], r[2], r[5]), (r, sc))
+            if vehicle:
+                if vehicle.get("make") and r[10] and r[10].startswith("dtc:"):
+                    mk = r[10].split(":")[1]
+                    if mk not in ("OBD", pack_make(vehicle["make"])):
+                        continue
+                if not fitment_matches(own.get(cid) or fits.get(r[1], []), vehicle):
+                    continue
+            where = (r[1], r[2], r[5]) if (r[2] is not None or r[5] is not None) else (r[1], r[10] or cid)
+            best.setdefault(where, (r, sc))
         hits = []
         for rank, (r, sc) in enumerate(list(best.values())[:k], 1):
-            _cid, sid, page, kind, text, seg, key, title, tier, owner = r
+            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref = r
+            if page is not None:
+                ev, cite = f"pg:{sid}:{page}", f"({key}, p.{page})"
+            elif ref:
+                ev, cite = ref, evidence_citation(ref)
+            else:
+                ev, cite = f"seg:{seg}@0", f"({title or key})"
             hits.append(Hit(rank, key, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc,
-                            evidence_id=f"pg:{sid}:{page}" if page is not None else f"seg:{seg}@0",
-                            source_title=title or key, tier=tier, owner=owner or "",
-                            attribution=f"{owner}" if owner else ""))
+                            evidence_id=ev, source_title=title or key, tier=tier, owner=owner or "",
+                            attribution=f"{owner}" if owner else "", citation=cite))
         return hits
 
     # -- lookups ----------------------------------------------------------
@@ -1919,6 +1957,41 @@ class Library:
                 text = f"{head}: {r[4]}" + (f"\n{r[5]}" if r[5] else "") + ("" if r[6] else "\n(unchecked)")
                 return {"id": evidence_id, "text": text, "images": [], "citation": cite, "file": file,
                         "page": r[1], "tier": tier}
+            if kind == "dtc":
+                mk, _, code = rest.partition(":")
+                if not code:
+                    raise KeyError(evidence_id)
+                got = self.lookup_dtc(code, None if mk == "OBD" else {"make": mk})
+                if not (got["texts"] or got["generic"] or got["details"]):
+                    raise KeyError(evidence_id)
+                lines = [f"{code} ({t['make']}): {t['text']}" for t in got["texts"]]
+                lines += [f"{code} (generic OBD-II): {t}" for t in got["generic"]]
+                for d in got["details"]:
+                    lines.append(_detail_text({**d, "code": code}) + (f"\nSource: {d['source']}" if d.get("source") else ""))
+                return {"id": evidence_id, "text": "\n".join(lines), "images": [], "citation": evidence_citation(evidence_id),
+                        "file": "", "page": None, "tier": "technical_reference"}
+            if kind == "diag":
+                table, _, rid = rest.partition(":")
+                if table == "models":
+                    r = self._db.execute("SELECT make, code, name, year_from, brand FROM diag_models WHERE code=?",
+                                         (rid,)).fetchone()
+                    text = r and f"VIN model code {r[1]}: {r[4] or ''} {r[2]} (from {r[3] or '?'})".replace("  ", " ")
+                elif table in ("adaptation", "actuator", "basic_setting"):
+                    r = self._db.execute(f"SELECT make, ref, name, uses FROM {table} WHERE id=?", (int(rid),)).fetchone()
+                    text = r and f"{table.replace('_', ' ')} {r[1]}: {r[2]} (used by {r[3] or 0} control units)"
+                elif table == "coding":
+                    r = self._db.execute("SELECT make, param, bit FROM coding WHERE id=?", (int(rid),)).fetchone()
+                    text = r and f"coding {r[1]}: {r[2]}"
+                elif table == "coding_values":
+                    r = self._db.execute("SELECT make, param, bit, byte, value FROM coding_values WHERE id=?",
+                                         (int(rid),)).fetchone()
+                    text = r and f"coding {r[1]} ({r[2]}), byte {r[3]}: {r[4]}"
+                else:
+                    r = text = None
+                if not r:
+                    raise KeyError(evidence_id)
+                return {"id": evidence_id, "text": f"[{r[0]}] {text}", "images": [], "citation": evidence_citation(evidence_id),
+                        "file": "", "page": None, "tier": "technical_reference"}
             if kind == "step":
                 r = self._db.execute("SELECT p.source_id, s.page, s.text, p.title, s.idx FROM steps s JOIN procedures p "
                                      "ON p.id=s.procedure_id WHERE s.id=?", (int(rest),)).fetchone()
@@ -1928,6 +2001,49 @@ class Library:
                 return {"id": evidence_id, "text": f"{r[3]}, step {r[4]}: {r[2]}", "images": [], "citation": cite,
                         "file": file, "page": r[1], "tier": tier}
         raise KeyError(evidence_id)
+
+    def lookup_dtc(self, code: str, vehicle: dict | None = None) -> dict:
+        """A fault code from the diagnostic data: the make's texts (all makes when the car's make isn't known), the
+        generic OBD-II text, and the detail (what sets it, enable conditions, MIL) that fits the car's engine and
+        model code; detail for other engines is left out. {"code", "texts", "generic", "details", "evidence_id"}."""
+        code = re.sub(r"[\s-]", "", (code or "").upper())
+        mk = pack_make((vehicle or {}).get("make"))
+        with self._lock:
+            texts = [{"make": m, "text": t} for m, t in self._db.execute(
+                "SELECT DISTINCT make, text FROM dtc WHERE code=? ORDER BY make", (code,)) if not mk or m == mk]
+            generic = [t for (t,) in self._db.execute("SELECT DISTINCT text FROM obd_dtc WHERE code=?", (code,))]
+            rows = self._db.execute(
+                "SELECT id, make, system, model_year, engine, grp, text, monitor, criteria, threshold, enable, time, mil, "
+                "procedure, ref FROM dtc_detail WHERE code=? ORDER BY id", (code,)).fetchall()
+            fits = {r[0]: [dict(zip(FITMENT_FIELDS, f)) for f in self._db.execute(
+                f"SELECT {', '.join(FITMENT_FIELDS)} FROM fitments WHERE target='dtc_detail' AND target_id=?", (r[0],))]
+                for r in rows}
+        cols = ("id", "make", "system", "model_year", "engine", "group", "text", "monitor", "criteria", "threshold",
+                "enable", "time", "mil", "procedure", "source")
+        details = [{k: v for k, v in zip(cols, r) if v not in (None, "")} for r in rows
+                   if fitment_matches(fits[r[0]], vehicle)]
+        return {"code": code, "texts": texts, "generic": generic, "details": details,
+                "evidence_id": f"dtc:{mk or (texts[0]['make'] if texts else 'OBD')}:{code}"}
+
+    def lookup_diag(self, kind: str, query: str, make: str | None = None, k: int = 10) -> list[dict]:
+        """Adaptation channels, output tests, basic settings, coding parameters and values, or model codes whose
+        names match the words of `query` (keyword index, ranked). Each: kind, make, ref, text, evidence_id."""
+        if kind not in DIAG_KINDS:
+            raise ValueError(f"kind must be one of: {', '.join(DIAG_KINDS)}")
+        fq = _fts_query(query)
+        if not fq:
+            return []
+        mk = pack_make(make)
+        with self._lock:
+            try:
+                rows = self._db.execute(
+                    "SELECT kind, make, ref, text FROM diag_fts WHERE diag_fts MATCH ? AND kind=? "
+                    + ("AND make=? " if mk else "") + "ORDER BY rank LIMIT ?",
+                    (fq, kind, mk, k) if mk else (fq, kind, k)).fetchall()
+            except sqlite3.Error:
+                return []
+        return [{"kind": r[0], "make": r[1], "ref": r[2], "text": r[3],
+                 "evidence_id": f"diag:{r[0]}:{r[2].split(':', 1)[1]}"} for r in rows]
 
     def get_spec(self, query: str, vehicle: dict | None = None, k: int = 10) -> list[dict]:
         """Spec rows (values as printed) whose part, item, notes or section match the query's words, checked rows
@@ -2146,7 +2262,7 @@ CREATE TABLE IF NOT EXISTS steps(
 CREATE TABLE IF NOT EXISTS chunks(
     id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
     kind TEXT NOT NULL, page INTEGER, segment_id INTEGER, section_id INTEGER, chunk_idx INTEGER NOT NULL DEFAULT 0,
-    text TEXT NOT NULL, emb BLOB);
+    text TEXT NOT NULL, emb BLOB, ref TEXT);  -- ref: the evidence id of a chunk that isn't a page (dtc:VAG:P0300)
 CREATE INDEX IF NOT EXISTS chunks_source ON chunks(source_id, page);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     text, content='chunks', content_rowid='id', tokenize="unicode61 remove_diacritics 2");
@@ -2316,6 +2432,8 @@ def open_store(path: Path) -> sqlite3.Connection:
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_STORE_SCHEMA)
+        if "ref" not in {r[1] for r in conn.execute("PRAGMA table_info(chunks)")}:  # a store made before P2
+            conn.execute("ALTER TABLE chunks ADD COLUMN ref TEXT")
         got = dict(conn.execute("SELECT key, value FROM meta").fetchall())
         version = int(got.get("schema_version") or STORE_SCHEMA_VERSION)
         if version > STORE_SCHEMA_VERSION:
@@ -2599,6 +2717,351 @@ def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tu
             "steps": extract_steps(page.text.splitlines())}
 
 
+# ---- diagnostic data: the Revline pack (knowledge store P2) ----
+PACK_FORMAT = "revline-pack"
+PACK_TAGGED = {"dtc", "models", "adaptation", "actuator", "coding", "coding_values", "basic_setting", "formulas",
+               "strings", "service_menu", "vehicle_ecus", "eculib"}  # rows carry a trailing make tag in the ALL pack
+PACK_EMBED_MAKES = ("VAG",)  # fault codes of these makes (and the generic OBD-II texts) are search chunks too
+DIAG_KINDS = ("adaptation", "actuator", "basic_setting", "coding", "coding_values", "models")
+MAKE_GROUPS = {"VAG": ("VW", "VOLKSWAGEN", "AUDI", "SEAT", "SKODA", "ŠKODA", "CUPRA", "PORSCHE", "BENTLEY",
+                       "LAMBORGHINI", "VAG"),
+               "TOYOTA": ("TOYOTA", "LEXUS"), "HONDA": ("HONDA", "ACURA")}
+
+
+class PackError(Exception):
+    """A diagnostic pack that can't be used (unreachable, truncated, wrong checksum, wrong format)."""
+
+
+def pack_make(make: str | None) -> str | None:
+    """The pack's make tag for a car make ("VW" -> "VAG"), or None."""
+    m = (make or "").strip().upper()
+    for tag, names in MAKE_GROUPS.items():
+        if m in names:
+            return tag
+    return m or None
+
+
+def read_pack(raw: bytes, index_meta: dict | None = None) -> dict:
+    """The pack as a dict, after checking its sha256 against index.json's (when given) and its format."""
+    sha = hashlib.sha256(raw).hexdigest()
+    want = (index_meta or {}).get("sha256")
+    if want and want.lower() != sha:
+        raise PackError(f"The pack's checksum doesn't match index.json (got {sha[:12]}…, expected {want[:12]}…); "
+                        "it may be truncated. The previous diagnostic data was kept.")
+    try:
+        data = json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+    except (OSError, EOFError, ValueError) as e:
+        raise PackError(f"The pack can't be read ({_one_line(e)}); the previous diagnostic data was kept.") from e
+    meta = data.get("meta") if isinstance(data, dict) else None
+    if not isinstance(meta, dict) or meta.get("format") != PACK_FORMAT or int(meta.get("schema") or 0) != 1:
+        raise PackError("That file isn't a Revline pack (format revline-pack, schema 1).")
+    data["_sha256"] = sha
+    return data
+
+
+def _detail_text(d: dict) -> str:
+    parts = [f"{d.get('code')} ({' '.join(x for x in (d.get('engine'), str(d.get('model_year') or '')) if x)}): "
+             f"{d.get('text') or ''}".strip()]
+    for k, label in (("group", "Group"), ("monitor", "Monitor"), ("criteria", "Sets when"), ("threshold", "Threshold"),
+                     ("enable", "Enable conditions"), ("time", "Time"), ("mil", "MIL"), ("procedure", "Procedure")):
+        if d.get(k):
+            parts.append(f"{label}: {d[k]}")
+    return "\n".join(parts)
+
+
+def import_pack(lib: "Library", raw: bytes, index_meta: dict | None = None, origin: str = "") -> dict:
+    """Import (or re-import) a Revline pack into the store in one transaction: typed tables for what the agent
+    queries, every row of every key in pack_rows (so an export rebuilds the pack exactly), the names in diag_fts,
+    fault-code chunks (VAG and generic) with embeddings, and engine / model-code fitments for the fault-code
+    detail. A newer pack replaces the source's rows; a bad pack changes nothing. Returns a summary."""
+    data = read_pack(raw, index_meta)
+    meta = data["meta"]
+    sha = data.pop("_sha256")
+    pack_make_tag = None if str(meta.get("make", "")).upper() == "ALL" else str(meta.get("make") or "").upper()
+    keys = [k for k in data if k != "meta"]
+
+    def make_of(key: str, row) -> str | None:
+        if key in PACK_TAGGED and isinstance(row, list) and pack_make_tag is None:
+            return row[-1]
+        return pack_make_tag or ("VAG" if key not in ("obd_dtc",) else None)
+
+    def body(key: str, row) -> list:
+        return row[:-1] if key in PACK_TAGGED and isinstance(row, list) and pack_make_tag is None else row
+
+    # the texts to embed, made before the write transaction (embedding is the slow part)
+    chunk_rows: list[tuple[str, str, str | None, dict | None]] = []  # (text, ref, kind, detail for fitments)
+    for row in data.get("dtc", []):
+        mk = make_of("dtc", row)
+        if mk in PACK_EMBED_MAKES:
+            code, text = body("dtc", row)[:2]
+            chunk_rows.append((f"{code} ({mk}): {text}", f"dtc:{mk}:{code}", None))
+    generic: dict[str, list[str]] = {}
+    for code, text in (r[:2] for r in data.get("obd_dtc", [])):
+        generic.setdefault(code, []).append(text)
+    for code, texts in generic.items():
+        chunk_rows.append((f"{code} (generic OBD-II): " + " / ".join(dict.fromkeys(texts)), f"dtc:OBD:{code}", None))
+    for d in data.get("dtc_detail", []):
+        if isinstance(d, dict) and d.get("code"):
+            chunk_rows.append((_detail_text(d), f"dtc:VAG:{d['code']}", d))
+    embs = lib.embedder.embed_docs([t for t, _r, _d in chunk_rows])
+
+    conn = lib._writer()
+    now = datetime.now(timezone.utc).isoformat()
+    key = f"pack:{meta.get('id') or 'pack'}"
+    counts: dict[str, int] = {}
+    with lib._write_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            r = conn.execute("SELECT id FROM sources WHERE key=?", (key,)).fetchone()
+            meta_json = json.dumps({"meta": meta, "keys": keys, "origin": origin}, ensure_ascii=False)
+            if r is not None:
+                sid = r[0]
+                _clear_pack(conn, sid)
+                conn.execute("UPDATE sources SET title=?, origin=?, sha256=?, indexed_at=?, status='ok', meta_json=? "
+                             "WHERE id=?", (meta.get("title"), origin, sha, now, meta_json, sid))
+            else:
+                sid = conn.execute(
+                    "INSERT INTO sources(kind, key, title, tier, origin, sha256, added_at, indexed_at, meta_json) "
+                    "VALUES('diag_pack',?,?,'technical_reference',?,?,?,?,?)",
+                    (key, meta.get("title"), origin, sha, now, now, meta_json)).lastrowid
+            for k in keys:
+                rows = data[k] if isinstance(data[k], list) else []
+                counts[k] = len(rows)
+                conn.executemany("INSERT INTO pack_rows(source_id, key, make, idx, json) VALUES(?,?,?,?,?)",
+                                 [(sid, k, make_of(k, row), i, json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+                                  for i, row in enumerate(rows)])
+            _pack_typed(conn, sid, data, make_of, body)
+            # fault-code chunks: exact codes through the codes table, meaning through the vector index
+            with_vec = vec_loaded(conn) and _vec_table_exists(conn)
+            for j, (text, ref, detail) in enumerate(chunk_rows):
+                emb = embs[j].astype(np.float32).tobytes()
+                cid = conn.execute("INSERT INTO chunks(source_id, kind, text, emb, ref) VALUES(?, 'dtc', ?, ?, ?)",
+                                   (sid, text, emb, ref)).lastrowid
+                if with_vec:
+                    conn.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES(?,?)", (cid, emb))
+                conn.execute("INSERT INTO codes(code, kind, target, target_id, source_id) VALUES(?, 'dtc', 'chunk', ?, ?)",
+                             (ref.rsplit(":", 1)[-1], cid, sid))
+                for f in _detail_fitments(detail):
+                    _insert_fitment(conn, "chunk", cid, f)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return {"source": key, "version": meta.get("version"), "sha256": sha, "counts": counts,
+            "chunks": len(chunk_rows), "title": meta.get("title")}
+
+
+def _detail_fitments(d: dict | None) -> list[Fitment]:
+    if not d:
+        return []
+    models = [m for m in (d.get("models") or []) if isinstance(m, str)] or [None]
+    if not d.get("engine") and models == [None]:
+        return []
+    return [Fitment(make="VAG", engine=d.get("engine") or None, model_code=m) for m in models]
+
+
+def _insert_fitment(conn, target: str, target_id: int, f: Fitment) -> None:
+    conn.execute("INSERT INTO fitments(target, target_id, make, model, model_code, year_from, year_to, engine, gearbox, "
+                 "market) VALUES(?,?,?,?,?,?,?,?,?,?)", (target, target_id, f.make, f.model, f.model_code, f.year_from,
+                                                         f.year_to, f.engine, f.gearbox, f.market))
+
+
+def _clear_pack(conn, sid: int) -> None:
+    if vec_loaded(conn) and _vec_table_exists(conn):
+        conn.execute("DELETE FROM chunks_vec WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?)", (sid,))
+    conn.execute("DELETE FROM fitments WHERE target='chunk' AND target_id IN (SELECT id FROM chunks WHERE source_id=?)",
+                 (sid,))
+    conn.execute("DELETE FROM fitments WHERE target='dtc_detail' AND target_id IN "
+                 "(SELECT id FROM dtc_detail WHERE source_id=?)", (sid,))
+    conn.execute("DELETE FROM diag_fts WHERE rowid IN (SELECT rowid FROM diag_fts WHERE ref LIKE ?)", (f"{sid}:%",))
+    for t in ("chunks", "codes", "pack_rows", "dtc", "obd_dtc", "dtc_detail", "diag_models", "adaptation", "actuator",
+              "basic_setting", "coding", "coding_values", "formulas", "strings", "service_procs"):
+        conn.execute(f"DELETE FROM {t} WHERE source_id=?", (sid,))
+
+
+def _pack_typed(conn, sid: int, data: dict, make_of, body) -> None:
+    rows = lambda k: [(make_of(k, r), body(k, r)) for r in data.get(k, []) if isinstance(r, list)]  # noqa: E731
+    conn.executemany("INSERT INTO dtc(source_id, make, code, text) VALUES(?,?,?,?)",
+                     [(sid, mk, b[0], b[1]) for mk, b in rows("dtc") if len(b) >= 2])
+    conn.executemany("INSERT INTO obd_dtc(source_id, code, text) VALUES(?,?,?)",
+                     [(sid, r[0], r[1]) for r in data.get("obd_dtc", []) if isinstance(r, list) and len(r) >= 2])
+    conn.executemany("INSERT INTO diag_models(source_id, make, code, name, year_from, brand) VALUES(?,?,?,?,?,?)",
+                     [(sid, mk, b[0], b[1], b[2] if len(b) > 2 else None, b[3] if len(b) > 3 else None)
+                      for mk, b in rows("models") if len(b) >= 2])
+    fts: list[tuple] = []
+    for k in ("adaptation", "actuator", "basic_setting"):
+        for mk, b in rows(k):
+            if len(b) < 2:
+                continue
+            rid = conn.execute(f"INSERT INTO {k}(source_id, make, ref, name, uses) VALUES(?,?,?,?,?)",
+                               (sid, mk, str(b[0]), str(b[1]), b[2] if len(b) > 2 else None)).lastrowid
+            fts.append((k, mk, f"{sid}:{rid}", f"{b[0]} {b[1]}" if k == "basic_setting" else str(b[1])))
+    for mk, b in rows("coding"):
+        if len(b) >= 2:
+            rid = conn.execute("INSERT INTO coding(source_id, make, param, bit) VALUES(?,?,?,?)",
+                               (sid, mk, str(b[0]), str(b[1]))).lastrowid
+            fts.append(("coding", mk, f"{sid}:{rid}", f"{b[0]} {b[1]}"))
+    for mk, b in rows("coding_values"):
+        if len(b) >= 4:
+            rid = conn.execute("INSERT INTO coding_values(source_id, make, param, bit, byte, value) VALUES(?,?,?,?,?,?)",
+                               (sid, mk, str(b[0]), str(b[1]), b[2], str(b[3]))).lastrowid
+            fts.append(("coding_values", mk, f"{sid}:{rid}", f"{b[0]} {b[1]} {b[3]}"))
+    for mk, b in rows("models"):
+        if len(b) >= 2:
+            fts.append(("models", mk, f"{sid}:{b[0]}", f"{b[0]} {b[1]} {b[3] if len(b) > 3 and b[3] else ''}".strip()))
+    conn.executemany("INSERT INTO diag_fts(kind, make, ref, text) VALUES(?,?,?,?)", fts)
+    for k in ("formulas", "strings"):
+        conn.executemany(f"INSERT INTO {k}(source_id, make, tag, text) VALUES(?,?,?,?)",
+                         [(sid, mk, b[0], b[1]) for mk, b in rows(k) if len(b) >= 2])
+    for d in data.get("dtc_detail", []):
+        if not isinstance(d, dict) or not d.get("code"):
+            continue
+        did = conn.execute(
+            "INSERT INTO dtc_detail(source_id, make, code, system, model_year, engine, grp, text, monitor, criteria, "
+            "threshold, enable, time, mil, procedure, ref) VALUES(?, 'VAG', ?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, d["code"], d.get("system"), str(d.get("model_year") or ""), d.get("engine"), d.get("group"),
+             d.get("text"), d.get("monitor"), d.get("criteria"), d.get("threshold"), d.get("enable"), d.get("time"),
+             d.get("mil"), d.get("procedure"), d.get("source"))).lastrowid
+        for f in _detail_fitments(d):
+            _insert_fitment(conn, "dtc_detail", did, f)
+    for s in data.get("service", []):
+        if isinstance(s, dict):
+            conn.execute("INSERT INTO service_procs(source_id, make, slot, title, module_json, steps_json, requires_json, "
+                         "warning, models_json, verified, ref) VALUES(?, 'VAG', ?,?,?,?,?,?,?,?,?)",
+                         (sid, s.get("slot"), s.get("title"), json.dumps(s.get("module")), json.dumps(s.get("steps")),
+                          json.dumps(s.get("requires")), s.get("warning"), json.dumps(s.get("models")),
+                          int(bool(s.get("verified"))), s.get("source")))
+
+
+def export_pack(lib: "Library", source: str = "pack:all") -> tuple[bytes, dict]:
+    """Rebuild a pack (gzip JSON) from the store, exactly as imported (P4 extends this for Revline)."""
+    with lib._lock:
+        r = lib._db.execute("SELECT id, meta_json FROM sources WHERE key=?", (source,)).fetchone()
+        if r is None:
+            raise KeyError(source)
+        info = json.loads(r[1])
+        out = {"meta": info["meta"]}
+        for k in info["keys"]:
+            out[k] = [json.loads(j) for (j,) in lib._db.execute(
+                "SELECT json FROM pack_rows WHERE source_id=? AND key=? ORDER BY idx", (r[0], k))]
+    raw = gzip.compress(json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 9)
+    return raw, {**info["meta"], "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+# ---- the linked pack source (folder, address or GitHub release) ----
+GITHUB_API = "https://api.github.com"
+PACK_TOKEN_USER = "github-pack"
+
+
+def pack_token() -> str | None:
+    """The read-only GitHub token for a private pack repo (Windows Credential Manager), or None."""
+    try:
+        tok = keyring.get_password("SmolAgent", PACK_TOKEN_USER) or None
+    except Exception:  # noqa: BLE001
+        return None
+    TELEMETRY.add_secret(tok)
+    return tok
+
+
+def set_pack_token(tok: str) -> None:
+    if tok:
+        TELEMETRY.add_secret(tok)
+        keyring.set_password("SmolAgent", PACK_TOKEN_USER, tok)
+    else:
+        with contextlib.suppress(Exception):
+            keyring.delete_password("SmolAgent", PACK_TOKEN_USER)
+
+
+@dataclass
+class PackCheck:
+    version: str
+    sha256: str
+    changed: bool
+    url: str = ""
+    meta: dict = field(default_factory=dict)
+
+
+class PackSource:
+    """Where the diagnostic pack comes from: a folder (the decode repo's out/packs), an address (any index.json
+    URL, e.g. what serve-packs.bat prints) or a GitHub release (owner/repo, tag latest). Only index.json is read
+    to check for a new version; the pack is downloaded only when its sha256 changed."""
+
+    def __init__(self, kind: str, where: str, token: str | None = None, get: Callable | None = None,
+                 api: str = GITHUB_API) -> None:
+        if kind not in ("folder", "address", "github"):
+            raise PackError("Choose where the diagnostic pack comes from: a folder, an address or a GitHub release.")
+        if not (where or "").strip():
+            raise PackError("Enter the pack's folder, address or GitHub repository.")
+        self.kind, self.where, self.token, self.api = kind, where.strip(), token, api.rstrip("/")
+        self.get = get or requests.get
+        self._assets: dict[str, str] = {}
+
+    def _http(self, url: str, binary: bool = False, asset: bool = False):
+        headers = {"User-Agent": WEB_UA}
+        if self.kind == "github":
+            headers["Accept"] = "application/octet-stream" if asset else "application/vnd.github+json"
+            if self.token:
+                headers["Authorization"] = f"Bearer {self.token}"
+        try:
+            r = self.get(url, headers=headers, timeout=60)
+        except requests.RequestException as e:
+            raise PackError(f"Couldn't reach {url.split('?')[0]}: {_one_line(e)}") from e
+        if r.status_code in (401, 403, 404) and self.kind == "github":
+            raise PackError(f"GitHub said {r.status_code} for {self.where}: check the repository name and the token "
+                            "(a fine-grained token with read access to Contents).")
+        if r.status_code >= 400:
+            raise PackError(f"{url.split('?')[0]} answered {r.status_code}.")
+        return r.content if binary else r.json()
+
+    def _index_and_base(self) -> tuple[dict | None, str]:
+        if self.kind == "folder":
+            p = Path(self.where)
+            if p.is_file():
+                return None, str(p)
+            idx = p / "index.json"
+            if not idx.is_file():
+                raise PackError(f"No index.json in {p}. Pick the decode repo's out\\packs folder.")
+            return json.loads(idx.read_text("utf-8")), str(p)
+        if self.kind == "address":
+            if self.where.endswith(".pack"):
+                return None, self.where
+            return self._http(self.where), self.where.rsplit("/", 1)[0]
+        rel = self._http(f"{self.api}/repos/{self.where}/releases/tags/latest")
+        self._assets = {a["name"]: a["url"] for a in rel.get("assets", []) if a.get("name") and a.get("url")}
+        if "index.json" in self._assets:
+            return json.loads(self._http(self._assets["index.json"], binary=True, asset=True)), ""
+        return None, ""
+
+    def check(self, have_sha: str | None) -> PackCheck:
+        idx, base = self._index_and_base()
+        packs = [p for p in (idx or {}).get("packs", []) if p.get("format") == PACK_FORMAT]
+        meta = next((p for p in packs if p.get("id") == "all"), packs[0] if packs else {})
+        url = meta.get("url") or "revline-all.pack"
+        if self.kind == "folder":
+            full = base if base.endswith(".pack") else str(Path(base) / url)
+        elif self.kind == "address":
+            full = base if base.endswith(".pack") else f"{base}/{url}"
+        else:
+            if url not in self._assets:
+                raise PackError(f"The latest release of {self.where} has no {url}.")
+            full = self._assets[url]
+        sha = meta.get("sha256") or ""
+        if not sha and self.kind == "folder":
+            sha = _sha256(Path(full))
+        changed = not sha or sha != (have_sha or "")
+        return PackCheck(str(meta.get("version") or ""), sha, changed, full, meta)
+
+    def fetch(self, check: PackCheck) -> bytes:
+        if self.kind == "folder":
+            raw = Path(check.url).read_bytes()
+        else:
+            raw = self._http(check.url, binary=True, asset=self.kind == "github")
+        if check.meta.get("size") and len(raw) != int(check.meta["size"]):
+            raise PackError(f"The pack download was cut short ({len(raw):,} of {int(check.meta['size']):,} bytes); "
+                            "the previous diagnostic data was kept.")
+        return raw
+
+
 # ===== AGENT =====
 import keyring  # noqa: E402
 import requests  # noqa: E402
@@ -2615,7 +3078,8 @@ SYSTEM_PROMPT = """You are a repair-manual assistant. Answer only from the user'
 6. If the manuals don't cover it, say so and list what you searched for.
 7. If you add anything from general knowledge, label it "(general knowledge)".
 8. For torques, sizes and capacities use get_spec (values exactly as printed, figure legends included), then
-   open the page it cites. open reads any evidence id the tools give you (pg:, fig:, tbl:, spec:, step:)."""
+   open the page it cites. open reads any evidence id the tools give you (pg:, fig:, tbl:, spec:, step:, dtc:).
+9. For a fault code use lookup_dtc (decoded diagnostic data); the manuals still come first for procedures."""
 
 
 READ_PAGE_MAX_CHARS = 6000
@@ -2640,8 +3104,8 @@ class SearchManualsTool(Tool):
         hits = self.library.search(query, k=k or 8)
         if not hits:
             return f'No matches for "{query}".'
-        return "\n".join(f"[{h.rank}] ({h.file}, p.{h.page}) [{h.kind}] [{h.tier} · {h.evidence_id}] {h.snippet}"
-                         for h in hits)
+        return "\n".join(f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}] "
+                         f"{h.snippet}" for h in hits)
 
 
 def _resolve_file(pc: dict[str, int], name: str) -> str | None:
@@ -2746,6 +3210,59 @@ class GetTableTool(Tool):
         if not str(evidence_id).startswith("tbl:"):
             return "get_table takes a table id (tbl:..). Use open for other evidence."
         return OpenEvidenceTool(self.library).forward(evidence_id)
+
+
+class LookupDtcTool(Tool):
+    name = "lookup_dtc"
+    description = ("Look up a fault code (DTC) in the decoded diagnostic data: the make's text, the generic OBD-II "
+                   "text and, for VW, the detail that sets it (criteria, enable conditions, MIL) for the car's engine "
+                   "code. Cite it as (Diagnostic data: VAG fault codes).")
+    inputs = {"code": {"type": "string", "description": "The fault code, e.g. P0300 or P0171."},
+              "engine": {"type": "string", "description": "The car's engine code, e.g. CBFA (optional).",
+                         "nullable": True},
+              "make": {"type": "string", "description": "The car's make, e.g. VW (optional).", "nullable": True}}
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, code: str, engine: str | None = None, make: str | None = None) -> str:
+        vehicle = {k: v for k, v in (("engine", engine), ("make", make)) if v}
+        got = self.library.lookup_dtc(code, vehicle or None)
+        if not (got["texts"] or got["generic"] or got["details"]):
+            return f'No fault code "{got["code"]}" in the diagnostic data.'
+        out = [f"[technical_reference] {evidence_citation(got['evidence_id'])} {got['evidence_id']}"]
+        out += [f"{got['code']} ({t['make']}): {t['text']}" for t in got["texts"][:6]]
+        out += [f"{got['code']} (generic OBD-II): {t}" for t in got["generic"][:3]]
+        for d in got["details"][:4]:
+            out.append(_detail_text({**d, "code": got["code"]}) + (f"\nSource: {d['source']}" if d.get("source") else ""))
+        return "\n".join(out)[:READ_PAGE_MAX_CHARS]
+
+
+class LookupDiagTool(Tool):
+    name = "lookup_diag"
+    description = ("Find names in the decoded diagnostic data by words: adaptation channels, actuator (output) "
+                   "tests, basic settings, coding parameters, coding values, or VIN model codes. Names only: never "
+                   "a procedure for writing to the car.")
+    inputs = {"kind": {"type": "string", "description": "adaptation | actuator | basic_setting | coding | "
+                                                         "coding_values | models"},
+              "query": {"type": "string", "description": "Words to look for, e.g. 'throttle valve adaptation'."}}
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, kind: str, query: str) -> str:
+        try:
+            rows = self.library.lookup_diag(kind, query)
+        except ValueError as e:
+            return str(e)
+        if not rows:
+            return f'No {kind} names match "{query}".'
+        return "\n".join(f"[technical_reference] {evidence_citation(r['evidence_id'])} [{r['make']}] {r['text']} "
+                         f"{r['evidence_id']}" for r in rows)
 
 
 class ListManualsTool(Tool):
@@ -3123,7 +3640,8 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
 def build_agent(library: "Library", model: Model, structured: bool = False) -> ToolCallingAgent:
     tools = [SearchManualsTool(library), ReadPageTool(library), ListManualsTool(library)]
     if hasattr(library, "open_evidence"):  # the knowledge store's tools
-        tools += [OpenEvidenceTool(library), GetSpecTool(library), GetTableTool(library)]
+        tools += [OpenEvidenceTool(library), GetSpecTool(library), GetTableTool(library), LookupDtcTool(library),
+                  LookupDiagTool(library)]
     prompt = SYSTEM_PROMPT + (STRUCTURED_PROMPT if structured else "")
     return ToolCallingAgent(tools=tools, model=model, max_steps=8 if structured else 6, instructions=prompt,
                              verbosity_level=LogLevel.OFF)  # a desktop app: no console output
@@ -4460,7 +4978,7 @@ def find_figure(library: "Library", file: str, part: str, near: int | None = Non
         return None
     n = library.page_counts()[file]
     pages: list[int] = [p for p in range(near, max(0, near - 8), -1) if 1 <= p <= n] if near else []
-    for h in library.search(part, k=16):  # overview pages just before the step first, then search hits
+    for h in library.search(part, k=16, **({"kinds": ["text", "diagram"]} if isinstance(library, Library) else {})):
         if h.file == file and h.page not in pages:
             pages.append(h.page)
     code_re = re.compile(r"\b(?=[A-Z0-9-]*\d)(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{1,5}(?:-[A-Z0-9]{1,4})?\b")
@@ -5377,6 +5895,61 @@ class Core:
                 "db_mb": round(size / 1e6, 1), "vector_index": lib.vec, "notice": self.library_notice,
                 **{("tables" if k == "tables_" else k): v for k, v in counts.items()}}
 
+    # ---- the diagnostic pack (store P2): checked at start-up and on Check now ----
+    def pack_status(self) -> dict:
+        """The linked pack: what's imported (version, counts) and the last check's state."""
+        st = dict(getattr(self, "_pack_state", {}) or {})
+        lib = self.library
+        with lib._lock:
+            r = lib._db.execute("SELECT key, title, sha256, indexed_at, meta_json FROM sources WHERE kind='diag_pack' "
+                                "ORDER BY indexed_at DESC LIMIT 1").fetchone()
+        if r:
+            meta = json.loads(r[4] or "{}").get("meta", {})
+            st["imported"] = {"source": r[0], "title": r[1], "version": meta.get("version"), "sha256": r[2],
+                              "when": r[3], "counts": meta.get("counts", {})}
+        s = self.settings
+        st.update(kind=s.pack_source_kind, where=s.pack_source, token_saved=bool(pack_token()))
+        return st
+
+    def check_pack(self, get: Callable | None = None) -> dict:
+        """Check the linked source; download and import only when the pack changed. Never raises: the outcome is in
+        the returned (and remembered) state. A bad or unreachable pack leaves the imported data as it was."""
+        s = self.settings
+        lock = self.__dict__.setdefault("_pack_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return {**self.pack_status(), "state": "busy"}
+        t0 = time.perf_counter()
+        try:
+            self._pack_state = {"state": "checking", "checked_at": datetime.now(timezone.utc).isoformat()}
+            src = PackSource(s.pack_source_kind, s.pack_source, pack_token() if s.pack_source_kind == "github" else None,
+                             get=get)
+            have = (self.pack_status().get("imported") or {}).get("sha256")
+            chk = src.check(have)
+            if not chk.changed:
+                self._pack_state = {"state": "current", "version": chk.version,
+                                    "checked_at": self._pack_state["checked_at"]}
+            else:
+                self._pack_state = {**self._pack_state, "state": "importing", "version": chk.version}
+                raw = src.fetch(chk)
+                got = import_pack(self.library, raw, chk.meta, origin=chk.url if s.pack_source_kind != "github"
+                                  else f"github:{s.pack_source}")
+                self._pack_state = {"state": "imported", "version": got["version"], "chunks": got["chunks"],
+                                    "checked_at": self._pack_state["checked_at"],
+                                    "seconds": round(time.perf_counter() - t0, 1)}
+                TELEMETRY.app("library", f"Imported diagnostic pack {got['version']} in "
+                              f"{time.perf_counter() - t0:.0f} s", version=got["version"], counts=got["counts"])
+        except (PackError, OSError, ValueError, sqlite3.Error) as e:
+            self._pack_state = {"state": "error", "error": str(e) if isinstance(e, PackError) else _one_line(e),
+                                "checked_at": datetime.now(timezone.utc).isoformat()}
+            TELEMETRY.app("library", f"Diagnostic pack check failed: {self._pack_state['error']}", lvl="warning")
+        finally:
+            lock.release()
+        return self.pack_status()
+
+    def start_pack_check(self) -> None:
+        if self.settings.pack_source_kind and self.settings.pack_source:
+            threading.Thread(target=self.check_pack, name="pack-check", daemon=True).start()
+
     def backup_library(self, folder: str) -> dict:
         if not str(folder or "").strip():
             raise ValueError("Choose a folder for the backup.")
@@ -6113,7 +6686,7 @@ class Core:
         if len(_tokens(q)) < 2:
             return []
         out = []
-        for h in self.library.search(q, k=12):
+        for h in self.library.search(q, k=12, kinds=["text", "diagram"]):
             if len(out) >= n:
                 break
             if any(o[0] == h.file and o[1] == h.page for o in out):
@@ -6276,6 +6849,10 @@ class Core:
             return f'looked up specs for "{args.get("query", "")}"'
         if call.name == "get_table":
             return f'read table {args.get("evidence_id", "")}'
+        if call.name == "lookup_dtc":
+            return f'looked up fault code {args.get("code", "")}'
+        if call.name == "lookup_diag":
+            return f'looked up {args.get("kind", "")} names for "{args.get("query", "")}"'
         return None
 
     def _pages_for(self, answer: str) -> list[tuple[str, int, Path]]:
@@ -7991,6 +8568,7 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
 _CHOICES = {"provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
             "check_mode": ("off", "review", "consensus"), "thorough_provider": ("local",) + CLOUD_IDS,
             "quick_provider": ("local",) + CLOUD_IDS, "preset": ("",) + PRESET_IDS,
+            "pack_source_kind": ("", "folder", "address", "github"),
             "log_level_app": LOG_LEVELS, "log_level_models": LOG_LEVELS}
 
 
@@ -8476,7 +9054,8 @@ class Server:
                         return self._json({"folder": server.core.get_settings().pdf_folder,
                                            "manuals": server.core.library.manuals(),
                                            "stats": server.core.library_stats(),
-                                           "store": server.core.library_info()})
+                                           "store": server.core.library_info(),
+                                           "pack": server.core.pack_status()})
                     if url.path == "/api/models":
                         return self._json(models_dict(server.core))
                     if url.path == "/api/gpu":
@@ -8719,6 +9298,25 @@ class Server:
                 if url.path == "/api/library/index":
                     err = server.start_index(str(body.get("folder") or server.core.get_settings().pdf_folder or ""))
                     return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
+                if url.path == "/api/pack/check":  # save the source (if sent), then check it in the background
+                    patch = {k: body[k] for k in ("pack_source_kind", "pack_source") if k in body}
+                    if patch:
+                        try:
+                            server.core.update_settings(lambda st: apply_settings_patch(st, patch))
+                        except ValueError as e:
+                            return self._json({"error": str(e)}, 400)
+                    st = server.core.get_settings()
+                    if not (st.pack_source_kind and st.pack_source.strip()):
+                        return self._json({"error": "Choose where the diagnostic pack comes from first."}, 400)
+                    server.core._pack_state = {"state": "checking"}
+                    server.core.start_pack_check()
+                    return self._json(server.core.pack_status())
+                if url.path == "/api/pack/token":
+                    tok = body.get("token")
+                    if not isinstance(tok, str):
+                        return self._json({"error": "token must be text"}, 400)
+                    set_pack_token(tok.strip())
+                    return self._json({"saved": bool(tok.strip())})
                 if url.path in ("/api/library/backup", "/api/library/move"):
                     try:
                         fn = server.core.backup_library if url.path.endswith("backup") else server.core.move_library
@@ -9381,6 +9979,7 @@ def _background_startup(core: Core, index: Callable[[str], object]) -> None:
     if s.pdf_folder and Path(s.pdf_folder).is_dir():
         index(s.pdf_folder)
     threading.Thread(target=warm_job, name="warm-up", daemon=True).start()  # after the index task started
+    core.start_pack_check()  # the diagnostic pack's live link: imports only when the pack changed
 
 
 def _show(url: str, no_window: bool, width: int = 1200, height: int = 850) -> None:
