@@ -1573,11 +1573,13 @@ def sync_vectors(conn: sqlite3.Connection, batch: int = 4096) -> int:
     if not vec_loaded(conn):
         return 0
     conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(embedding float[{EMBED_DIM}])")
-    n_vec = conn.execute("SELECT COUNT(*) FROM chunks_vec").fetchone()[0]
-    n_emb = conn.execute("SELECT COUNT(*) FROM chunks WHERE emb IS NOT NULL").fetchone()[0]
-    if n_vec == n_emb and conn.execute(
-            "SELECT COALESCE(MAX(id),0) FROM chunks WHERE emb IS NOT NULL").fetchone()[0] == conn.execute(
-            "SELECT COALESCE(MAX(rowid),0) FROM chunks_vec").fetchone()[0]:
+    try:  # vec0's rowid shadow table: counting it doesn't scan the vectors (a full scan takes seconds at 1M rows)
+        n_vec, max_vec = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM chunks_vec_rowids").fetchone()
+    except sqlite3.Error:
+        n_vec, max_vec = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM chunks_vec").fetchone()
+    # every chunk carries its embedding (chunks.emb is never NULL for manual text), so the cheap counts compare
+    n_emb, max_emb = conn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM chunks").fetchone()
+    if n_vec == n_emb and max_vec == max_emb:
         return 0
     conn.execute("BEGIN")
     try:
@@ -7736,9 +7738,113 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cloud", default="", help="--stress cloud providers allowed to run, comma list")
     p.add_argument("--install", action="store_true",
                    help="--stress: install the built-in engine and download missing local models first (CI)")
+    p.add_argument("--store-bench", type=int, default=0, metavar="N",
+                   help="build a synthetic knowledge store of N chunks in a temp folder, time searches, write a "
+                        "JSON report (roadmap v0.4 Stage 7, scale check)")
     p.add_argument("--prewarm", action="store_true",
                    help="load every heavy module and the embedding model once, then exit (run by the installer)")
     return p.parse_args(argv)
+
+
+STORE_BENCH_WORDS = ("caliper", "rotor", "bolt", "torque", "sensor", "relay", "fuse", "coolant", "pump", "valve", "hose",
+                     "bracket", "gasket", "seal", "pipe", "clamp", "nut", "washer", "cover", "housing", "remove",
+                     "install", "tighten", "replace", "check", "connector", "harness", "module", "intake", "turbo",
+                     "charge", "air", "pressure", "oil", "filter", "timing", "chain", "tensioner", "engine", "brake")
+
+
+def _rss_mb() -> float:
+    try:
+        import psutil
+
+        return psutil.Process().memory_info().rss / 1e6
+    except Exception:
+        try:
+            import resource
+
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e3  # peak, KB on Linux
+        except Exception:
+            return 0.0
+
+
+def store_bench(n: int, queries: int = 20, seed: int = 7) -> dict:
+    """The knowledge store at scale (spec 6.7): a synthetic store of `n` chunks (random unit vectors, manual-like
+    words, part codes) in a temp folder, then the first search after opening, p50/p95 over `queries` searches,
+    the numpy fallback's time, memory growth and file size. Query embedding is not timed (a fixed vector)."""
+    rng = np.random.default_rng(seed)
+
+    class _Emb:
+        def embed_docs(self, texts):
+            return _unit(rng.standard_normal((len(texts), EMBED_DIM)).astype(np.float32))
+
+        def embed_query(self, text):
+            return _unit(np.random.default_rng(abs(hash(text)) % 2 ** 32).standard_normal(EMBED_DIM).astype(np.float32))
+
+    out: dict = {"chunks": n, "dim": EMBED_DIM, "when": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    with tempfile.TemporaryDirectory() as tmp:
+        lib = Library(Path(tmp) / "home", _Emb())
+        out["vector_index"] = lib.vec
+        conn = lib._writer()
+        words = np.array(STORE_BENCH_WORDS)
+        t0 = time.perf_counter()
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO sources(id, kind, key, title, pages) VALUES(1, 'manual', 'bench.pdf', 'bench', ?)",
+                     (max(1, n // 6),))
+        batch = 5000
+        for start in range(0, n, batch):
+            m = min(batch, n - start)
+            vecs = _unit(rng.standard_normal((m, EMBED_DIM)).astype(np.float32))
+            picks = rng.integers(0, len(words), (m, 90))
+            rows = []
+            for i in range(m):
+                cid = start + i + 1
+                text = " ".join(words[picks[i]]) + f" -G{cid % 997}- item {cid}"
+                rows.append((cid, cid // 6 + 1, text, vecs[i].tobytes()))
+            conn.executemany("INSERT INTO chunks(id, source_id, kind, page, text, emb) VALUES(?, 1, 'text', ?, ?, ?)",
+                             rows)
+            if lib.vec:
+                conn.executemany("INSERT INTO chunks_vec(rowid, embedding) VALUES(?, ?)", [(r[0], r[3]) for r in rows])
+            conn.executemany("INSERT INTO codes(code, kind, target, target_id, source_id) VALUES(?, 'part_code', "
+                             "'chunk', ?, 1)", [(f"G{r[0] % 997}", r[0]) for r in rows if r[0] % 50 == 0])
+            if start and start % 200_000 == 0:
+                conn.execute("COMMIT")
+                conn.execute("BEGIN")
+        conn.execute("COMMIT")
+        out["build_s"] = round(time.perf_counter() - t0, 1)
+        lib.close()
+        out["db_mb"] = round(sum(p.stat().st_size for p in (Path(tmp) / "home" / "library").glob(STORE_FILE + "*"))
+                             / 1e6, 1)
+        rss0 = _rss_mb()
+        t0 = time.perf_counter()
+        lib = Library(Path(tmp) / "home", _Emb())
+        out["open_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        qs = [" ".join(rng.choice(words, 4)) for _ in range(queries)]
+        t0 = time.perf_counter()
+        lib.search(qs[0])
+        out["first_search_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        times = []
+        for q in qs[1:]:
+            t0 = time.perf_counter()
+            lib.search(q)
+            times.append((time.perf_counter() - t0) * 1000)
+        times.sort()
+        out["p50_ms"] = round(times[len(times) // 2], 1) if times else None
+        out["p95_ms"] = round(times[min(len(times) - 1, int(len(times) * 0.95))], 1) if times else None
+        t0 = time.perf_counter()
+        lib.search("G341 caliper")
+        out["code_search_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        out["rss_mb"] = round(_rss_mb(), 1)
+        out["rss_growth_mb"] = round(out["rss_mb"] - rss0, 1)
+        if lib.vec:  # what a build without the extension would pay
+            lib.vec = False
+            t0 = time.perf_counter()
+            lib.search(qs[0])
+            out["numpy_fallback_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        lib.close()
+    report = data_dir() / "perf" / f"store-bench-{n}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(json.dumps(out, indent=2), "utf-8")
+    out["report"] = str(report)
+    return out
 
 
 def _startup_log(msg: str) -> None:
@@ -7949,6 +8055,10 @@ def _selftest_body() -> None:
             meta = page_meta(lib, "sample.pdf", 2, ocr=None)
             assert len(meta["figures"]) == 1, f"page render: expected 1 figure on p.2, got {len(meta['figures'])}"
             _log_result(log, "selftest step page-render OK")
+            # the knowledge store: the vector extension is bundled and loads, and pages render from the store
+            assert lib.vec, "store: the sqlite-vec extension didn't load (is vec0 bundled with the exe?)"
+            assert lib.page_record("sample.pdf", 2) is not None, "store: page 2 has no stored render"
+            _log_result(log, f"selftest step store OK (sqlite-vec {lib._db.execute('SELECT vec_version()').fetchone()[0]})")
         finally:
             lib.close()  # before the temp dir is deleted (Windows can't delete open files)
     _cloud_imports_check()
@@ -8242,6 +8352,9 @@ def main(argv: list[str] | None = None) -> int:
         return _prewarm()
     if args.stress:
         return _stress_cli(args)
+    if args.store_bench:
+        print(json.dumps(store_bench(args.store_bench), indent=2), flush=True)
+        return 0
 
     _startup_log("modules loaded")
     core = Core()

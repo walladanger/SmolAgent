@@ -385,6 +385,22 @@ is a later change in that repo.
   switch `chunks_vec` to int8 and report the recall change on the bench.
 - Bench answers no worse than the v0.3 baseline (v0.4 Stage 1).
 
+**Measured (2026-12-04, `--store-bench N`, a 2-vCPU cloud VM, float vectors, query embedding not timed):**
+
+| Chunks | DB size | Open | First search | p50 | p95 | Memory growth | numpy fallback |
+|---|---|---|---|---|---|---|---|
+| 20,000 (test) | n/a | n/a | < 300 ms | n/a | n/a | n/a | n/a |
+| 100,000 | 588 MB | 126 ms | 166 ms | 199 ms | 257 ms | 0.3 MB | 483 ms |
+| 200,000 | 1.2 GB | 16 ms | 343 ms | 380 ms | 467 ms | ~0 | n/a |
+| 1,000,000 | 5.9 GB | 4.3 s* | 2.4 s | 2.0 s | 2.4 s | 0.1 MB | 5.7 s |
+
+\* before the vector-sync check stopped counting the vec0 table (now 16 ms at 200k). Search time is the
+sqlite-vec scan, linear in chunks; memory doesn't grow. 1 M chunks is at the 2 s target on this VM; the
+owner's library is ~40,000 chunks today (8 manuals ≈ 6,400). Ruling: float vectors stay; if the owner's
+own `--store-bench 1000000` misses 2 s, `chunks_vec` moves to int8 (or binary with a float re-score) and
+the recall change is reported. Each chunk's embedding is stored twice (`chunks.emb` for the fallback and
+re-sync, `chunks_vec`): ~1.5 KB a chunk.
+
 ### 6.8 Dependencies
 
 Add `sqlite-vec` (0.1.9 has a `win_amd64` wheel; PyInstaller must bundle its DLL), `yt-dlp`, `faster-whisper`.
