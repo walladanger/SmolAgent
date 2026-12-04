@@ -3702,6 +3702,573 @@ def find_citations(answer: str, page_counts: dict[str, int]) -> list[tuple[str, 
     return out
 
 
+# ===== BACKENDS =====
+# Roadmap v0.4 Stage 2: the Backend contract. Every model call goes straight to the engine or provider API (no
+# LiteLLM): streamed text, thinking, tool calls, images, JSON-schema output, timings and tokens.
+#
+# Messages are provider-neutral dicts:
+#   {"role": "system" | "user" | "assistant" | "tool", "content": str,
+#    "images": [bytes],                                  user / tool: JPEG or PNG bytes
+#    "tool_calls": [{"id", "name", "arguments": dict}],  assistant
+#    "tool_call_id": str, "name": str,                   tool results
+#    "replay": {provider: raw}}                          assistant: blocks a provider needs back verbatim
+# Tools are {"name", "description", "parameters": JSON schema}.
+
+BACKEND_RETRIES = 3  # rate limits and transient errors, before any token streamed
+BACKEND_TIMEOUT_S = 600  # local generation can be slow; cloud requests use CLOUD_TIMEOUT_S
+ANTHROPIC_MAX_TOKENS = 16000
+ANTHROPIC_THINK_BUDGET = 8000
+CLOUD_URLS = {"openai": "https://api.openai.com", "anthropic": "https://api.anthropic.com",
+              "gemini": "https://generativelanguage.googleapis.com"}
+
+
+@dataclass
+class Delta:
+    """One piece of a streamed reply: kind content | thinking | tool_calls | done."""
+    kind: str
+    text: str = ""
+    tool_calls: list[dict] = field(default_factory=list)
+    usage: dict = field(default_factory=dict)  # done: tokens_in, tokens_out
+    timings: dict = field(default_factory=dict)  # done: ttft_s, total_s, load_s, gen_tps, prompt_tps
+    replay: dict = field(default_factory=dict)  # done: provider blocks to send back with this assistant turn
+
+
+class BackendError(Exception):
+    """A model request that failed, with a message fit to show (status_code kept for auth checks)."""
+
+    def __init__(self, msg: str, status_code: int | None = None) -> None:
+        super().__init__(msg)
+        self.status_code = status_code
+
+
+def _b64(data: bytes) -> str:
+    import base64
+
+    return base64.b64encode(data).decode()
+
+
+def _mime(data: bytes) -> str:
+    return "image/png" if data[:4] == b"\x89PNG" else "image/webp" if data[8:12] == b"WEBP" else "image/jpeg"
+
+
+def _sse(r) -> Iterator[dict]:
+    for raw in r.iter_lines(decode_unicode=True):
+        if not raw or not raw.startswith("data:"):
+            continue
+        data = raw[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            yield json.loads(data)
+        except ValueError:
+            continue
+
+
+def _err_text(r) -> str:
+    try:
+        j = r.json()
+        err = j.get("error") if isinstance(j, dict) else None
+        return (err.get("message") if isinstance(err, dict) else err) or f"HTTP {r.status_code}"
+    except ValueError:
+        return f"HTTP {r.status_code}"
+
+
+class Backend:
+    """chat(model, messages, tools, think, fmt, options, stop) -> Iterator[Delta]. Subclasses implement _stream;
+    the base retries rate limits and transient errors with backoff before the first delta."""
+    provider = "local"
+
+    def __init__(self, post: Callable | None = None, sleep: Callable[[float], None] = time.sleep) -> None:
+        self._post = post
+        self._sleep = sleep
+
+    @property
+    def post(self) -> Callable:
+        return self._post or requests.post
+
+    def _request(self, url: str, body: dict, headers: dict | None = None, timeout: float = BACKEND_TIMEOUT_S):
+        """POST with retries (429, 5xx, connection errors) and backoff 1, 2, 4 s; raises BackendError."""
+        last: Exception | None = None
+        for attempt in range(BACKEND_RETRIES + 1):
+            try:
+                r = self.post(url, json=body, headers=headers or {}, stream=True, timeout=timeout)
+            except requests.RequestException as e:
+                last = BackendError(f"Couldn't reach {url.split('?')[0]}: {_one_line(e)}")
+            else:
+                if r.status_code < 400:
+                    return r
+                msg = _err_text(r)
+                r.close()
+                last = BackendError(msg, r.status_code)
+                if r.status_code not in (408, 409, 429, 500, 502, 503, 504, 529):
+                    raise last
+            if attempt < BACKEND_RETRIES:
+                self._sleep(2 ** attempt)
+        raise last  # type: ignore[misc]
+
+    def chat(self, model: str, messages: list[dict], tools: list[dict] | None = None, think: bool | None = None,
+             fmt: dict | None = None, options: dict | None = None,
+             stop: threading.Event | None = None) -> Iterator[Delta]:
+        return self._stream(model, messages, tools or [], think, fmt, options or {}, stop)
+
+    def _stream(self, model, messages, tools, think, fmt, options, stop) -> Iterator[Delta]:  # pragma: no cover
+        raise NotImplementedError
+
+
+class OllamaBackend(Backend):
+    """Ollama's native /api/chat (the built-in engine or the user's Ollama): think switch, tools, images,
+    JSON-schema `format`, num_ctx and keep_alive on every request, the engine's own timings."""
+    provider = "local"
+
+    def __init__(self, base: str, num_ctx: int = 32768, keep_alive: int = -1, **kw) -> None:
+        super().__init__(**kw)
+        self.base, self.num_ctx, self.keep_alive = base.rstrip("/"), num_ctx, keep_alive
+
+    @staticmethod
+    def _messages(messages: list[dict]) -> list[dict]:
+        out = []
+        for m in messages:
+            o: dict = {"role": m["role"], "content": m.get("content") or ""}
+            if m.get("images"):
+                o["images"] = [_b64(i) for i in m["images"]]
+            if m.get("tool_calls"):
+                o["tool_calls"] = [{"function": {"name": c["name"], "arguments": c.get("arguments") or {}}}
+                                   for c in m["tool_calls"]]
+            if m["role"] == "tool" and m.get("name"):
+                o["tool_name"] = m["name"]
+            out.append(o)
+        return out
+
+    def _stream(self, model, messages, tools, think, fmt, options, stop):
+        body: dict = {"model": model, "messages": self._messages(messages), "stream": True,
+                      "keep_alive": self.keep_alive, "options": {"num_ctx": self.num_ctx, **options}}
+        if tools:
+            body["tools"] = [{"type": "function", "function": t} for t in tools]
+        if think is not None:
+            body["think"] = bool(think)
+        if fmt:
+            body["format"] = fmt
+        t0 = time.perf_counter()
+        try:
+            r = self._request(self.base + "/api/chat", body)
+        except BackendError as e:
+            if "think" in body and "think" in str(e).lower():  # this model can't think: ask without the switch
+                body.pop("think")
+                r = self._request(self.base + "/api/chat", body)
+            else:
+                raise
+        ttft = None
+        calls: list[dict] = []
+        with contextlib.closing(r):
+            for line in r.iter_lines():
+                if stop is not None and stop.is_set():
+                    return
+                if not line:
+                    continue
+                d = json.loads(line)
+                if d.get("error"):
+                    raise BackendError(str(d["error"]))
+                m = d.get("message") or {}
+                if ttft is None and (m.get("content") or m.get("thinking") or m.get("tool_calls")):
+                    ttft = time.perf_counter() - t0
+                if m.get("thinking"):
+                    yield Delta("thinking", m["thinking"])
+                if m.get("content"):
+                    yield Delta("content", m["content"])
+                for c in m.get("tool_calls") or []:
+                    fn = c.get("function") or {}
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {"_raw": args}
+                    calls.append({"id": c.get("id") or f"call_{len(calls) + 1}", "name": fn.get("name", ""),
+                                  "arguments": args or {}})
+                if d.get("done"):
+                    if calls:
+                        yield Delta("tool_calls", tool_calls=calls)
+                    pe, ge = _perf_ns(d.get("prompt_eval_duration")), _perf_ns(d.get("eval_duration"))
+                    tin, tout = d.get("prompt_eval_count"), d.get("eval_count")
+                    yield Delta("done", usage={"tokens_in": tin, "tokens_out": tout},
+                                timings={"ttft_s": ttft, "total_s": time.perf_counter() - t0,
+                                         "load_s": _perf_ns(d.get("load_duration")),
+                                         "prompt_tps": tin / pe if tin and pe else None,
+                                         "gen_tps": tout / ge if tout and ge else None})
+                    return
+        if calls:
+            yield Delta("tool_calls", tool_calls=calls)
+        yield Delta("done", timings={"ttft_s": ttft, "total_s": time.perf_counter() - t0})
+
+
+def _openai_reasoning_model(model: str) -> bool:
+    return bool(re.match(r"^(o\d|gpt-5)", model or ""))
+
+
+class OpenAIBackend(Backend):
+    """OpenAI chat completions, streamed: tools, images, JSON schema, reasoning effort for reasoning models."""
+    provider = "openai"
+
+    def __init__(self, key: str, base: str | None = None, **kw) -> None:
+        super().__init__(**kw)
+        self.key, self.base = key, (base or CLOUD_URLS["openai"]).rstrip("/")
+
+    @staticmethod
+    def _messages(messages: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        pending_images: list[bytes] = []
+        for m in messages:
+            if m["role"] != "tool" and pending_images:  # tool images go in a user message after the tool results
+                out.append({"role": "user", "content": [{"type": "text", "text": "Images from the tool results:"}]
+                            + [{"type": "image_url", "image_url": {"url": f"data:{_mime(i)};base64,{_b64(i)}"}}
+                               for i in pending_images]})
+                pending_images = []
+            if m["role"] == "tool":
+                out.append({"role": "tool", "tool_call_id": m.get("tool_call_id", ""), "content": m.get("content") or ""})
+                pending_images += m.get("images") or []
+            elif m["role"] == "assistant":
+                o: dict = {"role": "assistant", "content": m.get("content") or None}
+                if m.get("tool_calls"):
+                    o["tool_calls"] = [{"id": c["id"], "type": "function",
+                                        "function": {"name": c["name"], "arguments": json.dumps(c.get("arguments") or {})}}
+                                       for c in m["tool_calls"]]
+                out.append(o)
+            elif m.get("images"):
+                out.append({"role": m["role"], "content": [{"type": "text", "text": m.get("content") or ""}]
+                            + [{"type": "image_url", "image_url": {"url": f"data:{_mime(i)};base64,{_b64(i)}"}}
+                               for i in m["images"]]})
+            else:
+                out.append({"role": m["role"], "content": m.get("content") or ""})
+        if pending_images:
+            out.append({"role": "user", "content": [{"type": "text", "text": "Images from the tool results:"}]
+                        + [{"type": "image_url", "image_url": {"url": f"data:{_mime(i)};base64,{_b64(i)}"}}
+                           for i in pending_images]})
+        return out
+
+    def _stream(self, model, messages, tools, think, fmt, options, stop):
+        body: dict = {"model": model, "stream": True, "stream_options": {"include_usage": True},
+                      "messages": self._messages(messages)}
+        if tools:
+            body["tools"] = [{"type": "function", "function": t} for t in tools]
+        if fmt:
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "schema": fmt}}
+        if think is not None and _openai_reasoning_model(model):
+            body["reasoning_effort"] = "high" if think else "low"
+        if "temperature" in options and not _openai_reasoning_model(model):
+            body["temperature"] = options["temperature"]
+        t0, ttft, usage = time.perf_counter(), None, {}
+        acc: dict[int, dict] = {}
+        r = self._request(self.base + "/v1/chat/completions", body, {"Authorization": f"Bearer {self.key}"},
+                          CLOUD_TIMEOUT_S)
+        with contextlib.closing(r):
+            for ev in _sse(r):
+                if stop is not None and stop.is_set():
+                    return
+                for ch in ev.get("choices") or []:
+                    dl = ch.get("delta") or {}
+                    if ttft is None and (dl.get("content") or dl.get("reasoning_content") or dl.get("tool_calls")):
+                        ttft = time.perf_counter() - t0
+                    if dl.get("reasoning_content"):
+                        yield Delta("thinking", dl["reasoning_content"])
+                    if dl.get("content"):
+                        yield Delta("content", dl["content"])
+                    for tc in dl.get("tool_calls") or []:
+                        a = acc.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
+                        a["id"] = tc.get("id") or a["id"]
+                        fn = tc.get("function") or {}
+                        a["name"] = fn.get("name") or a["name"]
+                        a["args"] += fn.get("arguments") or ""
+                if ev.get("usage"):
+                    usage = {"tokens_in": ev["usage"].get("prompt_tokens"),
+                             "tokens_out": ev["usage"].get("completion_tokens")}
+        if acc:
+            calls = []
+            for i in sorted(acc):
+                a = acc[i]
+                try:
+                    args = json.loads(a["args"] or "{}")
+                except ValueError:
+                    args = {"_raw": a["args"]}
+                calls.append({"id": a["id"] or f"call_{i + 1}", "name": a["name"], "arguments": args})
+            yield Delta("tool_calls", tool_calls=calls)
+        yield Delta("done", usage=usage, timings={"ttft_s": ttft, "total_s": time.perf_counter() - t0})
+
+
+class AnthropicBackend(Backend):
+    """Anthropic messages, streamed: tools, images (also inside tool results), extended thinking (its signed
+    blocks are sent back with the tool results, as the API requires)."""
+    provider = "anthropic"
+
+    def __init__(self, key: str, base: str | None = None, **kw) -> None:
+        super().__init__(**kw)
+        self.key, self.base = key, (base or CLOUD_URLS["anthropic"]).rstrip("/")
+
+    @staticmethod
+    def _image(i: bytes) -> dict:
+        return {"type": "image", "source": {"type": "base64", "media_type": _mime(i), "data": _b64(i)}}
+
+    def _messages(self, messages: list[dict]) -> tuple[str, list[dict]]:
+        system = "\n\n".join(m.get("content") or "" for m in messages if m["role"] == "system")
+        out: list[dict] = []
+        for m in messages:
+            if m["role"] == "system":
+                continue
+            if m["role"] == "tool":
+                block = {"type": "tool_result", "tool_use_id": m.get("tool_call_id", ""),
+                         "content": [{"type": "text", "text": m.get("content") or "(empty)"}]
+                         + [self._image(i) for i in m.get("images") or []]}
+                if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list) and all(
+                        b.get("type") == "tool_result" for b in out[-1]["content"]):
+                    out[-1]["content"].append(block)
+                else:
+                    out.append({"role": "user", "content": [block]})
+            elif m["role"] == "assistant":
+                blocks = list((m.get("replay") or {}).get("anthropic") or [])
+                if not blocks:
+                    if m.get("content"):
+                        blocks.append({"type": "text", "text": m["content"]})
+                    blocks += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c.get("arguments") or {}}
+                               for c in m.get("tool_calls") or []]
+                out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": "(no text)"}]})
+            else:
+                content = [{"type": "text", "text": m.get("content") or ""}] + [self._image(i) for i in m.get("images") or []]
+                out.append({"role": "user", "content": content})
+        return system, out
+
+    def _stream(self, model, messages, tools, think, fmt, options, stop):
+        system, msgs = self._messages(messages)
+        body: dict = {"model": model, "stream": True, "max_tokens": ANTHROPIC_MAX_TOKENS, "messages": msgs}
+        if system:
+            body["system"] = system
+        if tools:
+            body["tools"] = [{"name": t["name"], "description": t.get("description", ""),
+                              "input_schema": t.get("parameters") or {"type": "object", "properties": {}}}
+                             for t in tools]
+        if think:
+            body["thinking"] = {"type": "enabled", "budget_tokens": ANTHROPIC_THINK_BUDGET}
+        elif "temperature" in options:
+            body["temperature"] = options["temperature"]
+        if fmt:  # no schema switch on this API: the instruction travels with the request
+            body["system"] = (body.get("system", "") + "\n\nReply with one JSON object that matches this schema, "
+                              "nothing else:\n" + json.dumps(fmt)).strip()
+        t0, ttft, usage = time.perf_counter(), None, {}
+        blocks: dict[int, dict] = {}
+        r = self._request(self.base + "/v1/messages", body, {"x-api-key": self.key, "anthropic-version": "2023-06-01"},
+                          CLOUD_TIMEOUT_S)
+        with contextlib.closing(r):
+            for ev in _sse(r):
+                if stop is not None and stop.is_set():
+                    return
+                t = ev.get("type")
+                if t == "message_start":
+                    usage["tokens_in"] = ((ev.get("message") or {}).get("usage") or {}).get("input_tokens")
+                elif t == "content_block_start":
+                    cb = dict(ev.get("content_block") or {})
+                    if cb.get("type") == "tool_use":
+                        cb["_json"] = ""
+                    blocks[ev.get("index", len(blocks))] = cb
+                elif t == "content_block_delta":
+                    b = blocks.setdefault(ev.get("index", 0), {"type": "text", "text": ""})
+                    dl = ev.get("delta") or {}
+                    if ttft is None:
+                        ttft = time.perf_counter() - t0
+                    if dl.get("type") == "text_delta":
+                        b["text"] = b.get("text", "") + dl.get("text", "")
+                        yield Delta("content", dl.get("text", ""))
+                    elif dl.get("type") == "thinking_delta":
+                        b["thinking"] = b.get("thinking", "") + dl.get("thinking", "")
+                        yield Delta("thinking", dl.get("thinking", ""))
+                    elif dl.get("type") == "signature_delta":
+                        b["signature"] = b.get("signature", "") + dl.get("signature", "")
+                    elif dl.get("type") == "input_json_delta":
+                        b["_json"] = b.get("_json", "") + dl.get("partial_json", "")
+                elif t == "message_delta":
+                    usage["tokens_out"] = (ev.get("usage") or {}).get("output_tokens")
+                elif t == "error":
+                    raise BackendError((ev.get("error") or {}).get("message", "stream error"))
+        replay, calls = [], []
+        for i in sorted(blocks):
+            b = blocks[i]
+            if b.get("type") == "tool_use":
+                try:
+                    b["input"] = json.loads(b.pop("_json") or "{}")
+                except ValueError:
+                    b["input"] = {}
+                calls.append({"id": b.get("id", f"call_{i}"), "name": b.get("name", ""), "arguments": b["input"]})
+            replay.append({k: v for k, v in b.items() if not k.startswith("_")})
+        if calls:
+            yield Delta("tool_calls", tool_calls=calls)
+        yield Delta("done", usage=usage, timings={"ttft_s": ttft, "total_s": time.perf_counter() - t0},
+                    replay={"anthropic": replay})
+
+
+class GeminiBackend(Backend):
+    """Gemini streamGenerateContent: function calling (thought signatures sent back), images, thoughts, JSON."""
+    provider = "gemini"
+
+    def __init__(self, key: str, base: str | None = None, **kw) -> None:
+        super().__init__(**kw)
+        self.key, self.base = key, (base or CLOUD_URLS["gemini"]).rstrip("/")
+
+    @staticmethod
+    def _messages(messages: list[dict]) -> tuple[str, list[dict]]:
+        system = "\n\n".join(m.get("content") or "" for m in messages if m["role"] == "system")
+        out: list[dict] = []
+        for m in messages:
+            if m["role"] == "system":
+                continue
+            if m["role"] == "assistant":
+                parts = list((m.get("replay") or {}).get("gemini") or [])
+                if not parts:
+                    if m.get("content"):
+                        parts.append({"text": m["content"]})
+                    parts += [{"functionCall": {"name": c["name"], "args": c.get("arguments") or {}}}
+                              for c in m.get("tool_calls") or []]
+                out.append({"role": "model", "parts": parts or [{"text": ""}]})
+            elif m["role"] == "tool":
+                part = {"functionResponse": {"name": m.get("name", ""), "response": {"result": m.get("content") or ""}}}
+                extra = [{"inlineData": {"mimeType": _mime(i), "data": _b64(i)}} for i in m.get("images") or []]
+                if out and out[-1]["role"] == "user" and all("functionResponse" in p or "inlineData" in p
+                                                              for p in out[-1]["parts"]):
+                    out[-1]["parts"] += [part] + extra
+                else:
+                    out.append({"role": "user", "parts": [part] + extra})
+            else:
+                out.append({"role": "user", "parts": [{"text": m.get("content") or ""}]
+                            + [{"inlineData": {"mimeType": _mime(i), "data": _b64(i)}} for i in m.get("images") or []]})
+        return system, out
+
+    def _stream(self, model, messages, tools, think, fmt, options, stop):
+        system, contents = self._messages(messages)
+        cfg: dict = {}
+        if "temperature" in options:
+            cfg["temperature"] = options["temperature"]
+        if think is not None:
+            cfg["thinkingConfig"] = {"includeThoughts": bool(think)}
+        if fmt:
+            cfg["responseMimeType"] = "application/json"
+            cfg["responseSchema"] = fmt
+        body: dict = {"contents": contents, "generationConfig": cfg}
+        if system:
+            body["systemInstruction"] = {"parts": [{"text": system}]}
+        if tools:
+            body["tools"] = [{"functionDeclarations": [{"name": t["name"], "description": t.get("description", ""),
+                                                        "parameters": t.get("parameters")} for t in tools]}]
+        t0, ttft, usage = time.perf_counter(), None, {}
+        parts_out: list[dict] = []
+        calls: list[dict] = []
+        r = self._request(f"{self.base}/v1beta/models/{model}:streamGenerateContent?alt=sse", body,
+                          {"x-goog-api-key": self.key}, CLOUD_TIMEOUT_S)
+        with contextlib.closing(r):
+            for ev in _sse(r):
+                if stop is not None and stop.is_set():
+                    return
+                for c in ev.get("candidates") or []:
+                    for p in (c.get("content") or {}).get("parts") or []:
+                        if ttft is None:
+                            ttft = time.perf_counter() - t0
+                        parts_out.append(p)
+                        if p.get("functionCall"):
+                            fc = p["functionCall"]
+                            calls.append({"id": f"call_{len(calls) + 1}", "name": fc.get("name", ""),
+                                          "arguments": fc.get("args") or {}})
+                        elif p.get("thought") and p.get("text"):
+                            yield Delta("thinking", p["text"])
+                        elif p.get("text"):
+                            yield Delta("content", p["text"])
+                u = ev.get("usageMetadata") or {}
+                if u:
+                    usage = {"tokens_in": u.get("promptTokenCount"),
+                             "tokens_out": (u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0)}
+        if calls:
+            yield Delta("tool_calls", tool_calls=calls)
+        yield Delta("done", usage=usage, timings={"ttft_s": ttft, "total_s": time.perf_counter() - t0},
+                    replay={"gemini": [p for p in parts_out if not (p.get("thought") and not p.get("thoughtSignature"))]})
+
+
+@dataclass
+class ChatModel:
+    """A model to talk to: a Backend plus the model name, its role, the think switch and whether it sees images.
+    Every request is written to the Models log (Stage 1 fields, plus time to first token)."""
+    backend: Backend
+    model: str
+    role: str = ""
+    think: bool | None = None
+    vision: bool = False
+    options: dict = field(default_factory=dict)
+
+    @property
+    def provider(self) -> str:
+        return self.backend.provider
+
+    @property
+    def model_id(self) -> str:
+        return self.model
+
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, fmt: dict | None = None,
+             stop: threading.Event | None = None, think: bool | None = None, purpose: str = "") -> Iterator[Delta]:
+        think = self.think if think is None else think
+        rec: dict = {"model": self.model, "provider": self.provider, "role": self.role or None,
+                     "options": {"think": think, **self.options}, "tools": [t["name"] for t in tools or []],
+                     "structured": bool(fmt), "purpose": purpose or None}
+        log_on = TELEMETRY.on("models", "error")
+        detail = log_on and TELEMETRY.on("models", "detail")
+        if detail:
+            rec["messages"] = [{"role": m["role"], "content": m.get("content") or "",
+                                **({"images": f"{len(m['images'])} image(s)"} if m.get("images") else {}),
+                                **({"tool_calls": m["tool_calls"]} if m.get("tool_calls") else {})} for m in messages]
+        text, thinking, calls = [], [], []
+        t0 = time.perf_counter()
+        try:
+            for d in self.backend.chat(self.model, messages, tools, think, fmt, self.options, stop):
+                if d.kind == "content":
+                    text.append(d.text)
+                elif d.kind == "thinking":
+                    thinking.append(d.text)
+                elif d.kind == "tool_calls":
+                    calls = d.tool_calls
+                elif d.kind == "done":
+                    rec.update(seconds=round(time.perf_counter() - t0, 3), **{k: v for k, v in d.usage.items()},
+                               **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in d.timings.items()})
+                yield d
+        except Exception as e:
+            if log_on:
+                TELEMETRY.error("request", f"{self.model} failed: {_one_line(e)}", e, stream="models",
+                                seconds=round(time.perf_counter() - t0, 3), **rec)
+            raise
+        if log_on:
+            reply = "".join(text)
+            rec["tool_calls"] = [{"name": c["name"], "arguments": c["arguments"] if detail else
+                                  _cut(json.dumps(c["arguments"], ensure_ascii=False, default=str), 500)} for c in calls]
+            if detail:
+                rec.update(reply=reply, thinking="".join(thinking) or None)
+            else:
+                rec["reply_preview"] = _cut(reply, LOG_PREVIEW)
+            tout = rec.get("tokens_out")
+            names = ", ".join(c["name"] for c in calls)
+            TELEMETRY.model("request", f"{self.model}: {tout if tout is not None else '?'} tokens in "
+                            f"{time.perf_counter() - t0:.1f} s" + (f", called {names}" if names else ""), **rec)
+
+    def complete(self, prompt: str, system: str = "", fmt: dict | None = None, think: bool | None = False,
+                 purpose: str = "") -> str:
+        """One plain request (no tools): the reply's text."""
+        msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+        return "".join(d.text for d in self.chat(msgs, None, fmt, think=think, purpose=purpose) if d.kind == "content")
+
+
+def make_backend(provider: str, base: str | None = None, key: str | None = None, num_ctx: int = 32768,
+                 **kw) -> Backend:
+    """The Backend for a provider id: local (the engine or the user's Ollama), openai, anthropic, gemini."""
+    if provider in ("local", "engine", "ollama"):
+        if not base:
+            raise BackendError("No local engine address.")
+        return OllamaBackend(base, num_ctx=num_ctx, **kw)
+    if not key:
+        raise CloudError(f"No {CLOUD_PROVIDERS[provider].label} API key set. Add an API key in Settings.")
+    cls = {"openai": OpenAIBackend, "anthropic": AnthropicBackend, "gemini": GeminiBackend}[provider]
+    return cls(key, base, **kw)
+
+
 # ===== ENGINE =====
 import shutil  # noqa: E402
 import socket  # noqa: E402
