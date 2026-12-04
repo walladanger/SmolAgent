@@ -65,7 +65,7 @@ def test_agent_config(lib_with_sample):
     assert ag.system == SYSTEM_PROMPT and ag.check is not None and isinstance(ag, app.OwnLoop)
     assert {"search", "read_page", "list_sources", "open"} <= set(ag.tools)
     assert {"search_manuals", "list_manuals"} <= set(ag.alias)  # v0.3 names still work
-    assert build_agent(lib_with_sample, structured=True).system == SYSTEM_PROMPT + app.STRUCTURED_PROMPT
+    assert build_agent(lib_with_sample, structured=True).system == SYSTEM_PROMPT + app.ANSWER_STYLE_PROMPT  # D2: Markdown
 
 
 def test_completion_check_wants_opened_pages(lib_with_sample):

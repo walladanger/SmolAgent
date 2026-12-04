@@ -100,3 +100,9 @@ their own licenses, mostly MIT, BSD and Apache-2.0):
   JetBrains Mono                  SIL Open Font License 1.1, Copyright 2020 The JetBrains Mono Project Authors
                                   (https://github.com/JetBrains/JetBrainsMono)
   Packaged by Fontsource (https://fontsource.org). The full license text is in ui/fonts/OFL.txt.
+
+
+5. Bundled JavaScript (ui/)
+---------------------------
+  Mermaid 11.17.2 (ui/mermaid.min.js)   MIT, Copyright (c) 2014 - 2022 Knut Sveidqvist
+                                        (https://github.com/mermaid-js/mermaid). Draws the job diagrams.

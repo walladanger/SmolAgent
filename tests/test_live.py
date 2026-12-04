@@ -374,5 +374,5 @@ def test_server_keep_going(live_server):
     assert msgs[-2] == {"who": "me", "text": "Keep going", "keep_going": True} and msgs[-1]["who"] == "bot"
     agent = [m for m in backend.seen if any(x.get("content") == app.KEEP_GOING_PROMPT for x in m)]
     assert agent  # the agent loop got the Keep going message…
-    fmt = backend.seen[-1][-1]["content"]
-    assert fmt.startswith("Turn this answer") and "Question: caliper" in fmt  # …the step-card pass the question
+    msgs = requests.get(base + "/api/chat", params={"id": chat}, headers=h, timeout=10).json()["messages"]
+    assert msgs[-1]["data"]["kind"] == "text" and msgs[-1]["data"]["markdown"] == ANSWER  # one sentence: no cards

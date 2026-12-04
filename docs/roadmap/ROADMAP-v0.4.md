@@ -11,7 +11,7 @@
 - [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports (built on build/v0.4; waiting for the owner's check from the exe)
 - [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands) (both loops built; bake-off scorecard waits for the owner's PC: check set from his manuals)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop (built; waiting for the owner's check with a real model)
-- [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand
+- [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand (built; waiting for the owner's check with a real model; check-set numbers come with the Stage 2 check set)
 - [ ] Stage 5: Vision: models see manual pages, figures and photos
 - [ ] Stage 6: More tools: web research, engineering maths, data analysis, vehicle notes
 - [ ] Stage 7: Knowledge store v1: a database behind the tools (P1 manuals, P2 diagnostic pack) (built on build/v0.4; waiting for the owner's run on his manuals and pack)
@@ -23,7 +23,7 @@
 - [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
 - [ ] Stage 7b: Knowledge store P3 video (exact clip start) and P4 Revline pack export (after Stage 6)
 
-Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 4** (Stages 0, 1, 3 and 7 built, Stage 2 bake-off waiting for the owner's PC; owner checks pending).
+Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 5** (Stages 0, 1, 3, 4 and 7 built, Stage 2 bake-off waiting for the owner's PC; owner checks pending).
 **Build order** (owner, 2026-12-01): Stage 0 → Stage 1 → **Stage 7 (P1, P2)** → Stages 2–6 → **Stage 7b (P3, P4)** →
 Stages 8–13. Knowledge store design: `docs/superpowers/specs/2026-12-01-knowledge-store-design.md`; plan:
 `docs/superpowers/plans/2026-12-01-knowledge-store-p1-p2.md`.
@@ -576,6 +576,24 @@ smolagents and LiteLLM are gone; no check-set case and no stress-test number wor
 still get cards; a manual job comes with a flow diagram, parts and tools lists and a torque table, and
 exports as a job sheet.
 
+**Built (V4.16).** Rulings taken while building (owner can overturn):
+- D2 default taken: the model answers in Markdown (`ANSWER_STYLE_PROMPT`); a second, short format pass
+  (Ollama `format` = `ANSWER_SCHEMA`) turns it into step cards. Setting **Chat → Step cards**: Auto (two or
+  more numbered steps), Always, or Ask (a "Make step cards" button). A failed format pass leaves the text
+  answer; v0.3 JSON answers still parse.
+- Each step carries its tier (manual / manual, changed / vendor / web / general); manual steps keep
+  `parse_answer`'s page check. D10 tags wait for Stage 6 (web research) to have something to tag.
+- The flow diagram is built by code from the cards (top-down for a how-to, left-right from the symptom for a
+  diagnosis), so it is always valid; clicking a box opens its card. The model may add a layout or wiring
+  spec (≤ 40 nodes); an invalid spec is dropped and the numbered list stands. Mermaid 11.17.2 is vendored
+  (MIT).
+- Job help: before/after checklists, tools, parts, torque table, time and difficulty (labelled estimates).
+- Job sheet: PDF (text, tables, then a page per diagram), Word or Markdown. Diagrams go in as PNGs drawn by
+  the browser, because MuPDF's SVG support drops Mermaid's styles and overlaps its text.
+- History: past 70 % of context the oldest turns are summarised in the background; the last 3 turns stay
+  word for word.
+- Item 7 (regex router) moves to Stage 10, where the model panels replace it.
+
 ## Stage 5: Vision: models see manual pages, figures and photos  [ ]
 
 1. `view_page`, `view_figure` (crop + legend), `zoom` return images to vision-capable models only.
@@ -894,3 +912,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 3 | (this commit) | Monitor glow third pass: reach capped after 40 % of the strength, then a solid same-colour band thickens the ring (≤ 2.5 px out, 1 px in). |
 | 2026-12-04 | 3 | (this commit) | Owner: leave the donut glow out for now. Glow and solid-band code removed (V4.12/V4.13 had it); colour gradient, labels, percentages and smooth updates stay. |
 | 2026-12-04 | 3 | (this commit) | Donut colour: green holds longer, red comes later (hue = 120 × (1 − (p/100)^1.9)). |
+| 2026-12-04 | 4 | (this commit) | Stage 4 built: Markdown answers by default (D2), format pass to step cards (Auto/Always/Ask), step tiers (D8), job help (before/after, tools, parts, torque table, time, difficulty), code-built flow diagram linked to the cards plus optional layout/wiring spec (D9, Mermaid 11.17.2 vendored), Show as text / Make step cards, job sheet export (PDF with tables and diagram pages, Word, Markdown), background history summary past 70 %. Regex router removal moved to Stage 10. 557 tests pass. |

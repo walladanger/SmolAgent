@@ -109,6 +109,7 @@ class Settings:
     chat_max_tools: int = 0  # max tool calls per answer: 0 = the model's default (25 local, 50 cloud), 101 = no limit
     chat_max_minutes: int = 0  # max time per answer in minutes; 0 = no limit
     chat_auto_open: bool = True  # open the first page an answer cites in the diagram viewer
+    chat_cards: str = "auto"  # step cards: auto (jobs and diagnoses) | always | ask (Make step cards button)
     chat_thinking_view: str = "compact"  # the live Thinking panel: compact | expanded | hidden
     chat_activity_view: str = "compact"  # the live tool activity: compact | expanded | hidden
     chat_footer: bool = True  # the numbers under each answer
@@ -3462,6 +3463,18 @@ def _cloud_model(provider: str, model: str, key: str, role_name: str = "", base:
 
 
 # ---- structured answers (HTML UI, roadmap Stage 3) ----
+ANSWER_STYLE_PROMPT = """
+HOW TO ANSWER (Markdown; roadmap v0.4 Stage 4, D2):
+- Lead with the answer. Keep it as short as the question allows.
+- A job: numbered steps in work order, each citing the page you read, e.g. "1. Undo the two guide bolts
+  (Brake_System.pdf, p.40)". Then, when the pages give them: **Tools**, **Parts** (one-time parts marked), a
+  **Torque** table (| Fastener | Torque | Source |), **Before you start** and **After the job** checks.
+- A diagnosis: the likely causes, most likely first, each with the checks to do and its page.
+- A value: the value with its unit and the page, first.
+- You may explain, ask one clarifying question when the question is ambiguous (which engine, which side, which
+  model year), or disagree with the user when a page says otherwise: say why and cite it.
+- Anything not from a page you opened is labelled (general knowledge), (estimate) or (assumption)."""
+
 STRUCTURED_PROMPT = """
 OUTPUT FORMAT (required): when you have read the pages, reply with ONE JSON object and nothing else (no prose,
 no tool call):
@@ -3548,6 +3561,8 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
                 "detail": [[str(h).strip(), str(t).strip()] for h, t in
                            (d for d in (s.get("detail") or []) if isinstance(d, (list, tuple)) and len(d) == 2)
                            if str(h).strip() and str(t).strip()][:8]}
+        tier = str(s.get("tier") or "").strip()
+        step["tier"] = "manual" if page else (tier if tier in SOURCE_TIERS and tier != "manual" else "general")
         if s.get("level"):
             step["level"] = str(s["level"]).strip()
         if s.get("checks"):
@@ -3577,6 +3592,28 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
                           "note": str(f.get("note") or "").strip(),
                           "step": step if step is not None and 1 <= step <= n else None,
                           "page": _page_ref(f.get("page"), counts)})
+    parts = []
+    for x in kit.get("parts") if isinstance(kit.get("parts"), list) else []:
+        if isinstance(x, dict) and str(x.get("name") or "").strip():
+            try:
+                q = max(1, min(int(x.get("qty") or 1), 999))
+            except (TypeError, ValueError):
+                q = 1
+            parts.append({"name": str(x["name"]).strip(), "qty": q, "note": str(x.get("note") or "").strip(),
+                          "page": _page_ref(x.get("page"), counts)})
+    torques = []
+    for x in kit.get("torques") if isinstance(kit.get("torques"), list) else []:
+        if isinstance(x, dict) and str(x.get("fastener") or "").strip() and str(x.get("value") or "").strip():
+            try:
+                st_n = int(x.get("step")) if x.get("step") is not None else None
+            except (TypeError, ValueError):
+                st_n = None
+            torques.append({"fastener": str(x["fastener"]).strip(), "value": str(x["value"]).strip(),
+                            "note": str(x.get("note") or "").strip(),
+                            "step": st_n if st_n is not None and 1 <= st_n <= n else None,
+                            "page": _page_ref(x.get("page"), counts)})
+    job = {k: str(kit.get(k) or "").strip() for k in ("time", "difficulty")}
+    job.update({k: _texts(kit.get(k), 12) for k in ("before", "after")})
     kind = obj.get("kind") if obj.get("kind") in ANSWER_KINDS else ("howto" if n > 1 else "look")
     sources, seen = [], set()
     for ref in [s["page"] for s in steps if s["page"]] + [{"file": f, "page": p} for f, p in sorted(read)]:
@@ -3584,9 +3621,20 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
         if key not in seen:
             seen.add(key)
             sources.append(ref)
-    return {"kind": kind, "title": str(obj.get("title") or "Answer").strip(), "intro": str(obj.get("intro") or "").strip(),
-            "value": str(obj.get("value") or "").strip(), "steps": steps,
-            "kit": {"tools": tools, "fasteners": fasteners}, "sources": sources, "structured": True}
+    out = {"kind": kind, "title": str(obj.get("title") or "Answer").strip(), "intro": str(obj.get("intro") or "").strip(),
+           "value": str(obj.get("value") or "").strip(), "steps": steps,
+           "kit": {"tools": tools, "fasteners": fasteners, "parts": parts, "torques": torques, **job},
+           "sources": sources, "structured": True}
+    flow = flow_mermaid(out)
+    if flow:
+        out["diagram"] = {"kind": "flow", "title": "The job step by step" if kind == "howto" else "Causes to check",
+                          "mermaid": flow}
+    extra = diagram_mermaid(obj.get("diagram"))
+    if extra:
+        out["diagram2"] = {"kind": obj["diagram"]["kind"], "mermaid": extra,
+                           "title": str(obj["diagram"].get("title") or ("Layout" if obj["diagram"]["kind"] == "layout"
+                                                                        else "Wiring")).strip()[:80]}
+    return out
 
 
 def build_agent(library: "Library", model: "ChatModel | None" = None, structured: bool = False,
@@ -3594,7 +3642,7 @@ def build_agent(library: "Library", model: "ChatModel | None" = None, structured
     """The agent for an answer: the loop picked in Settings (AGENT_LOOPS; the own loop by default, D1') with the
     store tools, the system prompt (plus the step-card format for the HTML UI) and the completion check (R4: cite
     only pages you opened). Every loop takes the same tools and check and emits the same events."""
-    prompt = SYSTEM_PROMPT + (STRUCTURED_PROMPT if structured else "")
+    prompt = SYSTEM_PROMPT + (ANSWER_STYLE_PROMPT if structured else "")
     make = AGENT_LOOPS.get(harness, AGENT_LOOPS["own"])[1]
     return make(store_tools(library), system=prompt, check=answer_check(library, structured))
 
@@ -3628,6 +3676,11 @@ def answer_check(library: "Library", structured: bool) -> Callable[[str, "LoopCo
     return check
 
 
+SOURCE_TIERS = ("manual", "owner", "calc", "vendor", "reference", "forum", "assumption", "general")  # D8, highest first
+SOURCE_TIER_NAMES = {"manual": "Manual", "owner": "Your data", "calc": "Calculation", "vendor": "Maker / vendor",
+                     "reference": "Technical reference", "forum": "Forum / anecdote", "assumption": "Assumption",
+                     "general": "General practice"}
+_PAGE_SCHEMA = {"type": "object", "properties": {"file": {"type": "string"}, "page": {"type": "integer"}}}
 ANSWER_SCHEMA = {
     "type": "object", "required": ["kind", "title", "intro", "steps"],
     "properties": {
@@ -3635,16 +3688,119 @@ ANSWER_SCHEMA = {
         "title": {"type": "string"}, "intro": {"type": "string"}, "value": {"type": "string"},
         "steps": {"type": "array", "items": {
             "type": "object", "required": ["title", "text"],
-            "properties": {"title": {"type": "string"}, "text": {"type": "string"},
-                           "page": {"type": "object", "properties": {"file": {"type": "string"},
-                                                                     "page": {"type": "integer"}}},
+            "properties": {"title": {"type": "string"}, "text": {"type": "string"}, "page": _PAGE_SCHEMA,
+                           "tier": {"type": "string", "enum": list(SOURCE_TIERS)},
                            "part": {"type": "string"}, "chips": {"type": "array", "items": {"type": "string"}},
-                           "level": {"type": "string"}, "checks": {"type": "array", "items": {"type": "string"}}}}}}}
+                           "level": {"type": "string"}, "checks": {"type": "array", "items": {"type": "string"}}}}},
+        "kit": {"type": "object", "properties": {
+            "tools": {"type": "array", "items": {"type": "object", "properties": {
+                "name": {"type": "string"}, "steps": {"type": "array", "items": {"type": "integer"}}}}},
+            "parts": {"type": "array", "items": {"type": "object", "properties": {
+                "name": {"type": "string"}, "qty": {"type": "integer"}, "note": {"type": "string"},
+                "page": _PAGE_SCHEMA}}},
+            "torques": {"type": "array", "items": {"type": "object", "properties": {
+                "fastener": {"type": "string"}, "value": {"type": "string"}, "note": {"type": "string"},
+                "step": {"type": "integer"}, "page": _PAGE_SCHEMA}}},
+            "time": {"type": "string"}, "difficulty": {"type": "string"},
+            "before": {"type": "array", "items": {"type": "string"}},
+            "after": {"type": "array", "items": {"type": "string"}}}},
+        "diagram": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": ["layout", "wiring"]}, "title": {"type": "string"},
+            "nodes": {"type": "array", "items": {"type": "object", "properties": {
+                "id": {"type": "string"}, "label": {"type": "string"}}}},
+            "edges": {"type": "array", "items": {"type": "object", "properties": {
+                "from": {"type": "string"}, "to": {"type": "string"}, "label": {"type": "string"}}}}}}}}
 FORMAT_PROMPT = """Turn this answer into the step-card JSON object. Keep every value, page and step exactly as the
-answer has it; add nothing. Pages are {{"file": "<exact file name>", "page": <number>}}.
+answer has it; add nothing. Pages are {{"file": "<exact file name>", "page": <number>}}. A step with a page is
+tier "manual"; a step from general knowledge is "general"; an estimate or assumption is "assumption".
+Put tools, parts, torques, time, difficulty and the before/after checks in "kit" only when the answer gives them
+(time and difficulty are estimates). Add "diagram" only when the answer describes how parts connect (layout:
+hoses, pipes, lines; wiring: circuits); nodes are parts, edges are connections.
 Question: {question}
 Answer:
 {answer}"""
+CARDS_MODES = ("auto", "always", "ask")  # Settings → Chat → Step cards
+MAX_DIAGRAM_NODES = 40
+
+
+def want_cards(answer: str, mode: str) -> bool:
+    """Whether an answer gets step cards now (D2): always, never (the owner asks with Make step cards), or Auto:
+    answers that read as a job or a diagnosis (two or more numbered steps)."""
+    if mode == "always":
+        return True
+    if mode == "ask":
+        return False
+    return len(re.findall(r"(?m)^\s{0,3}\d+[.)]\s+\S", answer or "")) >= 2
+
+
+def text_answer(answer: str, counts: dict[str, int], read: set) -> dict:
+    """A free-chat answer kept as Markdown (D2): its citations become the sources; pages cited but not opened are
+    listed so the UI can flag them."""
+    cites = find_citations(answer, counts) if counts else []
+    head = re.search(r"(?m)^\s{0,3}#{1,4}\s+(.+)$", answer or "")
+    return {"kind": "text", "title": head.group(1).strip()[:120] if head else "Answer", "intro": "", "value": "",
+            "steps": [], "kit": {"tools": [], "fasteners": []},
+            "sources": [{"file": f, "page": p} for f, p in cites],
+            "unverified": [{"file": f, "page": p} for f, p in cites if (f, p) not in read],
+            "markdown": answer or "", "structured": True}
+
+
+def _mm(text: str, n: int = 60) -> str:
+    """Text inside a Mermaid node label."""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    t = t if len(t) <= n else t[:n - 1] + "…"
+    return t.replace('"', "#quot;").replace("<", "#lt;").replace(">", "#gt;")
+
+
+def flow_mermaid(data: dict) -> str:
+    """The job as a flow (D9), built by code from the steps, so it is always valid: a how-to as a chain in work order,
+    a diagnosis as the symptom branching to its causes. Steps without a manual page are drawn dashed."""
+    steps = data.get("steps") or []
+    if len(steps) < 2 or data.get("kind") not in ("howto", "diag"):
+        return ""
+    out = ["flowchart TD" if data["kind"] == "howto" else "flowchart LR"]
+    if data["kind"] == "diag":
+        out.append(f'  q(["{_mm(data.get("title") or "Symptom", 50)}"])')
+    for i, st in enumerate(steps, 1):
+        label = f"{i}. {st.get('title') or ''}"
+        if data["kind"] == "diag" and st.get("level"):
+            label = f"{st['level']}: {st.get('title') or ''}"
+        out.append(f'  s{i}["{_mm(label)}"]')
+        out.append(f'  click s{i} call smolStep({i - 1})')
+        if data["kind"] == "howto" and i > 1:
+            out.append(f"  s{i - 1} --> s{i}")
+        if data["kind"] == "diag":
+            out.append(f"  q --> s{i}")
+        out.append(f"  class s{i} {'man' if st.get('page') else 'gen'}")
+    out += ["  classDef man fill:#fff4ec,stroke:#e8590c,color:#1d1f23",
+            "  classDef gen fill:#f4f5f7,stroke:#8a9099,stroke-dasharray:4 3,color:#1d1f23"]
+    return "\n".join(out)
+
+
+def diagram_mermaid(spec) -> str:
+    """A layout or wiring diagram the model described (D9) as Mermaid; "" when the spec doesn't hold up (unknown
+    ids, too big, nothing connected): the steps and tables still show."""
+    if not isinstance(spec, dict) or spec.get("kind") not in ("layout", "wiring"):
+        return ""
+    nodes = [n for n in spec.get("nodes") or [] if isinstance(n, dict) and str(n.get("id") or "").strip()]
+    ids: dict[str, str] = {}
+    for n in nodes[:MAX_DIAGRAM_NODES]:
+        raw = str(n["id"]).strip()
+        if raw not in ids:
+            ids[raw] = f"n{len(ids) + 1}"
+    edges = [e for e in spec.get("edges") or [] if isinstance(e, dict)
+             and str(e.get("from")) in ids and str(e.get("to")) in ids]
+    if len(ids) < 2 or not edges or len(nodes) > MAX_DIAGRAM_NODES:
+        return ""
+    out = ["flowchart LR"]
+    for n in nodes:
+        out.append(f'  {ids[str(n["id"]).strip()]}["{_mm(n.get("label") or n["id"], 40)}"]')
+    for e in edges[:80]:
+        lab = _mm(e.get("label") or "", 30)
+        out.append(f'  {ids[str(e["from"])]} ---{"|" + lab + "|" if lab else ""} {ids[str(e["to"])]}'
+                   if spec["kind"] == "wiring" else
+                   f'  {ids[str(e["from"])]} -->{"|" + lab + "|" if lab else ""} {ids[str(e["to"])]}')
+    return "\n".join(out)
 
 
 _PAGE_REF = r"(?:pages?|pp?)\.?\s*(\d+)(?:\s*[-–—]\s*\d+)?"  # p.12 / p 12 / pp. 12-13 / page 12 (first page)
@@ -7389,8 +7545,16 @@ class ChatSession:
         self.summary = ""  # earlier turns, summarised when the context filled up
         self.stop = threading.Event()  # Stop (Stage 3): ends the current answer's loop
         self.header = ""  # who answered last (Keep going continues with the same model)
+        self.summarising = False  # older turns are being summarised in the background
 
 
+SUMMARY_AT = 0.7  # summarise the oldest turns past this share of the context (Stage 4.6)
+SUMMARY_KEEP_TURNS = 3  # the last questions always stay word for word
+HISTORY_SUMMARY_PROMPT = """Summarise this earlier part of a car-repair conversation for the assistant to keep
+working with. Keep every value with its unit and page (File.pdf, p.N), the car and engine, what was decided and what
+is still open. Plain short lines, no preamble.
+
+{turns}"""
 KEEP_GOING_PROMPT = ("Keep going: you have a fresh tool budget. Carry on from where you stopped, check what was "
                      "left to check, then give the complete answer.")
 KEEP_GOING_LABEL = "Keep going"
@@ -8433,14 +8597,78 @@ class Core:
                 yield Event("answer", data["intro"] or data["title"], [], header, data, live)
                 return
             if structured:
-                data = parse_answer(self._structured(model, asked, answer), counts, read)
+                data = self._answer_data(model, asked, answer, counts, read)
                 data["budget_hit"] = info["budget_hit"]
-                session.history.append((asked[-300:], f"{data['title']}: {data['intro'][:200]}"))
+                session.history.append((asked[-300:], f"{data['title']}: {(data['intro'] or data.get('markdown', ''))[:200]}"))
+                self._maybe_summarise(session, model)
                 yield Event("answer", data["intro"] or data["title"], [], header, data, live)
                 return
             yield Event("answer", answer, self._pages_for(answer), header, None, live)
         except Exception as e:
             yield Event("error", self._answer_error(role_name, e))
+
+    def _answer_data(self, model: "ChatModel", question: str, answer: str, counts: dict[str, int],
+                     read: set) -> dict:
+        """An answer for the UI (D2): Markdown always kept; step cards, job help and the flow diagram added by a
+        format pass when Settings → Chat → Step cards wants them (Auto: jobs and diagnoses). A model that already
+        wrote the step-card JSON (the v0.3 format) is taken as it is."""
+        blob = _json_blob(answer)
+        if blob is not None and (blob.get("steps") or blob.get("kind")):
+            return parse_answer(answer, counts, read)
+        if want_cards(answer, self.settings.chat_cards):
+            data = self.cards_for(model, question, answer, counts, read)
+            if data is not None:
+                return data
+        return text_answer(answer, counts, read)
+
+    def cards_for(self, model: "ChatModel | None", question: str, markdown: str, counts: dict[str, int] | None = None,
+                  read: set | None = None) -> dict | None:
+        """Step cards, job help and diagrams for a Markdown answer (the format pass); None when the model couldn't
+        make them. `read`: pages opened for the answer; later (Make step cards) every cited page counts as read,
+        because the answer's own check already required that."""
+        counts = counts if counts is not None else self.library.page_counts()
+        if model is None:
+            model, _ = self._prepare("quick")
+        got = self._structured(model, question, markdown)
+        if _json_blob(got) is None:
+            return None
+        if read is None:
+            read = set(find_citations(markdown, counts))
+        data = parse_answer(got, counts, read)
+        data["markdown"] = markdown
+        return data
+
+    def _maybe_summarise(self, session: ChatSession, model: "ChatModel") -> None:
+        """Past 70 % of the context, the oldest turns become one short summary, in the background (Stage 4.6):
+        the last SUMMARY_KEEP_TURNS questions stay word for word."""
+        limit = self.settings.num_ctx * SUMMARY_AT
+        if session.ctx_used < limit or session.summarising:
+            return
+        users = [i for i, m in enumerate(session.messages) if m.get("role") == "user"]
+        if len(users) <= SUMMARY_KEEP_TURNS:
+            return
+        cut = users[-SUMMARY_KEEP_TURNS]
+        old, n_before = session.messages[:cut], len(session.messages)
+        session.summarising = True
+
+        def work() -> None:
+            try:
+                turns = "\n".join(f"{m['role']}: {_cut(str(m.get('content') or ''), 1500)}" for m in old
+                                  if m.get("role") in ("user", "assistant") and m.get("content"))
+                with TELEMETRY.context(purpose="summary"):
+                    text = model.complete(HISTORY_SUMMARY_PROMPT.format(turns=turns), think=False,
+                                          purpose="summary").strip()
+                if text and len(session.messages) >= n_before and session.messages[:cut] == old:
+                    session.messages = ([{"role": "user", "content": "[Summary of the earlier conversation]\n" + text},
+                                         {"role": "assistant", "content": "Understood."}] + session.messages[cut:])
+                    TELEMETRY.app("chat", f"Summarised {len(old)} older messages to keep the context under "
+                                          f"{int(SUMMARY_AT * 100)} %")
+            except Exception as e:  # noqa: BLE001 - the full history still works, it is just longer
+                TELEMETRY.app("chat", f"Couldn't summarise older turns: {_one_line(e)}", lvl="warning")
+            finally:
+                session.summarising = False
+        threading.Thread(target=contextvars.copy_context().run, args=(work,), name="summarise",
+                         daemon=True).start()
 
     def _where(self, model: "ChatModel") -> str:
         """Where the model ran, for the answer footer: the cloud provider, or the engine plus GPU / CPU share from
@@ -10197,12 +10425,13 @@ class PerfControl:
 # The HTML UI (ui/index.html, app.css, app.js) talks to Core through this small local HTTP API.
 # Bound to 127.0.0.1 only; every /api/ call must carry the per-run token (header or ?t=).
 
+import base64  # noqa: E402
 import mimetypes  # noqa: E402
 import secrets  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 from urllib.parse import parse_qs, urlparse  # noqa: E402
 
-UI_FILES = {"index.html", "app.css", "app.js", "icons.svg", "fonts.css"}
+UI_FILES = {"index.html", "app.css", "app.js", "icons.svg", "fonts.css", "mermaid.min.js"}
 UI_FONT = re.compile(r"^fonts/[a-z0-9-]+\.woff2$")  # bundled fonts under ui/fonts/ (Stage 14)
 TOKEN_HEADER = "X-SmolAgent-Token"
 
@@ -10342,7 +10571,7 @@ _CHOICES = {"provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
             "quick_provider": ("local",) + CLOUD_IDS, "preset": ("",) + PRESET_IDS,
             "pack_source_kind": ("", "folder", "address", "github"),
             "log_level_app": LOG_LEVELS, "log_level_models": LOG_LEVELS,
-            "chat_mode_default": ("auto", "quick", "thorough"),
+            "chat_mode_default": ("auto", "quick", "thorough"), "chat_cards": CARDS_MODES,
             "chat_thinking_view": ("compact", "expanded", "hidden"), "chat_activity_view": ("compact", "expanded", "hidden"),
             "chat_text_size": ("small", "normal", "large"), "chat_density": ("roomy", "compact")}
 
@@ -10371,7 +10600,8 @@ class ChatRun:
 
 CHAT_ID_RE = re.compile(r"[0-9a-f]{12}")
 CHAT_EXPORT_FORMATS = ("md", "pdf", "docx", "html", "txt")
-CHAT_ACTIONS = ("rename", "pin", "delete", "branch", "export", "window")
+CHAT_ACTIONS = ("rename", "pin", "delete", "branch", "export", "window", "cards", "jobsheet")
+JOBSHEET_FORMATS = ("pdf", "md", "docx")
 CHAT_EXPORT_NAMES = {"md": "Markdown", "pdf": "PDF", "docx": "Word", "html": "HTML", "txt": "Text"}
 
 
@@ -10437,30 +10667,49 @@ def chat_markdown(title: str, messages: list[dict], when: float | None = None) -
 
 
 def _md_html(md_text: str) -> str:
-    """The small Markdown chat_markdown writes, as HTML (headings, bold, italics, numbered and bullet lists)."""
+    """The small Markdown chat_markdown and jobsheet_markdown write, as HTML: headings, bold, italics, numbered and
+    bullet lists (checkboxes too), indented sub-items and tables."""
     html, lst = [], None
-    for line in md_text.splitlines():
+    lines = md_text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
         t = _lh(line)
         t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
         t = re.sub(r"(?<![\w*])_(.+?)_(?!\w)", r"<i>\1</i>", t)
-        m_ol, m_ul = re.match(r"^\d+\. (.*)", t), re.match(r"^\s+- (.*)", t)
+        t = t.replace("[ ] ", "&#9744; ")
+        if line.startswith("|") and i + 1 < len(lines) and re.fullmatch(r"\|[-:| ]+\|", lines[i + 1].strip()):
+            if lst:
+                html.append(f"</{lst}>")
+                lst = None
+            cells = lambda x: [c.strip() for c in _lh(x).strip().strip("|").split("|")]
+            rows = [cells(line)]
+            i += 2
+            while i < len(lines) and lines[i].startswith("|"):
+                rows.append(cells(lines[i]))
+                i += 1
+            html.append("<table><tr>" + "".join(f"<th>{c}</th>" for c in rows[0]) + "</tr>"
+                        + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows[1:]) + "</table>")
+            continue
+        m_ol, m_sub, m_ul = re.match(r"^\d+\. (.*)", t), re.match(r"^\s+- (.*)", t), re.match(r"^- (.*)", t)
         want = "ol" if m_ol else "ul" if m_ul else None
-        if lst and want != lst and not (lst == "ol" and m_ul):
+        if lst and want != lst and not m_sub:
             html.append(f"</{lst}>")
             lst = None
-        if m_ol:
-            if lst != "ol":
-                html.append("<ol>")
-                lst = "ol"
-            html.append(f"<li>{m_ol.group(1)}</li>")
-        elif m_ul:
-            html.append(f"<div class='chip'>– {m_ul.group(1)}</div>")
+        if m_ol or m_ul:
+            if lst != want:
+                html.append(f"<{want}>")
+                lst = want
+            html.append(f"<li>{(m_ol or m_ul).group(1)}</li>")
+        elif m_sub:
+            html.append(f"<div class='chip'>– {m_sub.group(1)}</div>")
         elif t.startswith("## "):
             html.append(f"<h2>{t[3:]}</h2>")
         elif t.startswith("# "):
             html.append(f"<h1>{t[2:]}</h1>")
         elif t.strip():
             html.append(f"<p>{t}</p>")
+        i += 1
     if lst:
         html.append(f"</{lst}>")
     return "".join(html)
@@ -10516,6 +10765,145 @@ def export_chat(title: str, messages: list[dict], fmt: str) -> bytes:
         d.save(buf)
         return buf.getvalue()
     raise ValueError(f"format must be one of: {', '.join(CHAT_EXPORT_FORMATS)}")
+
+
+def jobsheet_markdown(data: dict, question: str = "") -> str:
+    """A job sheet for the garage (Stage 4.5): steps with their source and tier, job help and the flow."""
+    tier = lambda st: SOURCE_TIER_NAMES.get(st.get("tier") or ("manual" if st.get("page") else "general"), "")
+    k = data.get("kit") or {}
+    out = [f"# {data.get('title') or 'Job sheet'}", ""]
+    if question:
+        out += [f"_Question: {question}_", ""]
+    if data.get("intro"):
+        out += [data["intro"], ""]
+    if k.get("time") or k.get("difficulty"):
+        out += [" · ".join(x for x in (f"Time: {k['time']} (estimate)" if k.get("time") else "",
+                                        f"Difficulty: {k['difficulty']} (estimate)" if k.get("difficulty") else "") if x), ""]
+    if k.get("before"):
+        out += ["## Before you start", *[f"- [ ] {x}" for x in k["before"]], ""]
+    out.append("## Steps" if data.get("kind") != "diag" else "## Likely causes")
+    for i, st in enumerate(data.get("steps") or [], 1):
+        lvl = f"{st['level']}: " if st.get("level") else ""
+        out.append(f"{i}. [ ] **{lvl}{st.get('title') or ''}** {st.get('text') or ''} "
+                   f"— {tier(st)}{_cite(st.get('page'))}".rstrip())
+        for c in st.get("checks") or []:
+            out.append(f"   - {c}")
+        for chip in st.get("chips") or []:
+            out.append(f"   - {chip}")
+    out.append("")
+    if k.get("tools"):
+        out += ["## Tools", *[f"- {t['name']}" + (f" (step{'s' if len(t['steps']) > 1 else ''} {', '.join(map(str, t['steps']))})"
+                                 if t.get("steps") else "")
+                              for t in k["tools"]], ""]
+    if k.get("parts"):
+        out += ["## Parts", *[f"- {x['qty']} × {x['name']}" + (f" — {x['note']}" if x.get("note") else "")
+                              + _cite(x.get("page")) for x in k["parts"]], ""]
+    if k.get("torques") or k.get("fasteners"):
+        out += ["## Torque", "| Fastener | Torque | Step | Source |", "|---|---|---|---|"]
+        for t in k.get("torques") or []:
+            src = f"{t['page']['file']} p.{t['page']['page']}" if t.get("page") else "—"
+            out.append(f"| {t['fastener']} | {t['value']}{' — ' + t['note'] if t.get('note') else ''} | "
+                       f"{t.get('step') or ''} | {src} |")
+        for f in k.get("fasteners") or []:
+            if f.get("note"):
+                src = f"{f['page']['file']} p.{f['page']['page']}" if f.get("page") else "—"
+                out.append(f"| {f['qty']} × {f['type']} | {f['note']} | {f.get('step') or ''} | {src} |")
+        out.append("")
+    if k.get("after"):
+        out += ["## After the job", *[f"- [ ] {x}" for x in k["after"]], ""]
+    for d in (data.get("diagram"), data.get("diagram2")):
+        if d and d.get("mermaid"):
+            out += [f"## {d.get('title') or 'Diagram'}", "```mermaid", d["mermaid"], "```", ""]
+    if data.get("sources"):
+        out += ["Sources: " + ", ".join(f"{x['file']} p.{x['page']}" for x in data["sources"]), ""]
+    return "\n".join(out).rstrip() + "\n"
+
+
+def export_jobsheet(data: dict, fmt: str, question: str = "", svgs: list[str] | None = None,
+                    pngs: list[bytes] | None = None) -> bytes:
+    """The job sheet as Markdown, PDF or Word. PDF and Word show the diagrams as pictures: PNGs the app drew
+    (exactly as on screen), else SVGs drawn here; without either, the flow is the numbered step list on the sheet."""
+    md_text = jobsheet_markdown(data, question)
+    if fmt == "md":
+        return md_text.encode("utf-8")
+    text_only = re.sub(r"(?ms)^## [^\n]*\n```mermaid\n.*?```\n", "", md_text)
+    pics: list[bytes] = [x for x in (pngs or []) if x[:8] == b"\x89PNG\r\n\x1a\n"][:3]
+    import pymupdf as fitz
+
+    for svg in (svgs or [])[:3 - len(pics)]:
+        try:
+            doc = fitz.open(stream=svg.encode("utf-8"), filetype="svg")
+            pics.append(doc[0].get_pixmap(dpi=150).tobytes("png"))
+        except Exception:  # noqa: BLE001 - a diagram that won't draw is left out; the steps are on the sheet
+            continue
+    if fmt == "pdf":
+        body = _md_html(text_only)
+        css = ("body{font-family:sans-serif;font-size:10pt;line-height:1.4}h1{font-size:16pt}h2{font-size:12pt;"
+               "margin:8pt 0 3pt}p{margin:0 0 4pt 0}ol,ul{margin:0 0 6pt 0}li{margin:0 0 2pt 0}"
+               ".chip{color:#5b616b;margin-left:18pt}table{border-collapse:collapse;margin:2pt 0 6pt 0}"
+               "th,td{border:0.5pt solid #c9ccd1;padding:2pt 6pt;text-align:left}th{background:#f4f5f7}")
+        story = fitz.Story(html=body, user_css=css)
+        buf = io.BytesIO()
+        writer = fitz.DocumentWriter(buf)
+        page = fitz.paper_rect("a4")
+        more = True
+        while more:
+            dev = writer.begin_page(page)
+            more, _ = story.place(page + (48, 48, -48, -48))
+            story.draw(dev)
+            writer.end_page()
+        writer.close()
+        if not pics:
+            return buf.getvalue()
+        out = fitz.open(stream=buf.getvalue(), filetype="pdf")
+        for png in pics:
+            pg = out.new_page(width=page.width, height=page.height)
+            pg.insert_text((48, 60), "Diagram", fontsize=13)
+            pg.insert_image(fitz.Rect(48, 76, page.width - 48, page.height - 48), stream=png, keep_proportion=True)
+        return out.tobytes()
+    if fmt == "docx":
+        import docx
+        from docx.shared import Inches
+
+        d = docx.Document()
+        table: list[list[str]] = []
+
+        def flush() -> None:
+            if table:
+                t = d.add_table(rows=0, cols=len(table[0]))
+                t.style = "Table Grid"
+                for row in table:
+                    cells = t.add_row().cells
+                    for i, v in enumerate(row[:len(cells)]):
+                        cells[i].text = v
+                table.clear()
+        for line in text_only.splitlines():
+            plain = re.sub(r"\*\*|(?<![\w])_|_(?!\w)", "", line).replace("[ ] ", "☐ ")
+            if line.startswith("|"):
+                if not re.fullmatch(r"\|[-| ]+\|", line.strip()):
+                    table.append([c.strip() for c in plain.strip().strip("|").split("|")])
+                continue
+            flush()
+            if line.startswith("# "):
+                d.add_heading(plain[2:], level=1)
+            elif line.startswith("## "):
+                d.add_heading(plain[3:], level=2)
+            elif re.match(r"^\d+\. ", line):
+                d.add_paragraph(re.sub(r"^\d+\. ", "", plain), style="List Number")
+            elif re.match(r"^\s+- ", line):
+                d.add_paragraph(plain.strip()[2:], style="List Bullet 2")
+            elif line.startswith("- "):
+                d.add_paragraph(plain[2:], style="List Bullet")
+            elif line.strip():
+                d.add_paragraph(plain)
+        flush()
+        for png in pics:
+            d.add_heading("Diagram", level=2)
+            d.add_picture(io.BytesIO(png), width=Inches(6.2))
+        buf = io.BytesIO()
+        d.save(buf)
+        return buf.getvalue()
+    raise ValueError(f"format must be one of: {', '.join(JOBSHEET_FORMATS)}")
 
 
 class Chats:
@@ -11122,27 +11510,73 @@ class Server:
                 TELEMETRY.error("chat", f"Chat export to {CHAT_EXPORT_NAMES[fmt]} failed: {_one_line(e)}", e)
                 return {"error": f"Couldn't export: {_one_line(e)}"}, 500
             name = (re.sub(r"[^\w\- ]+", "", title).strip()[:60] or "chat").replace(" ", "_") + f".{fmt}"
-            out_dir = self.chats.dir / "exports"
-            target: Path | None = None
-            if self.save_file is not None and not body.get("no_dialog"):
-                out_dir.mkdir(parents=True, exist_ok=True)
-                picked = self.save_file(str(out_dir), name)
-                if not picked:
-                    return {"cancelled": True}, 200
-                target = Path(picked)
-                if target.suffix.lower() != f".{fmt}":
-                    target = target.with_name(target.name + f".{fmt}")
-            if target is None:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                target = out_dir / name
+            return self._save_export(name, fmt, data, body, f"Exported a chat to {CHAT_EXPORT_NAMES[fmt]}")
+        idx = body.get("index")
+        msg = run.messages[idx] if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(run.messages) else None
+        if msg is None or msg.get("who") != "bot":
+            return {"error": "no such answer"}, 404
+        question = next((str(m.get("text") or "") for m in reversed(run.messages[:idx]) if m.get("who") == "me"), "")
+        if action == "cards":  # Make step cards (D2: on demand)
+            md_text = (msg.get("data") or {}).get("markdown") or ""
+            if not md_text.strip():
+                return {"error": "this answer has no text to turn into step cards"}, 400
+            if run.busy:
+                return {"error": "the chat is answering; try again when it's done"}, 409
             try:
-                target.write_bytes(data)
-            except OSError as e:
-                return {"error": f"Couldn't save {target}: {_one_line(e)}"}, 500
-            self.exported.add(str(target))
-            TELEMETRY.app("chat", f"Exported a chat to {CHAT_EXPORT_NAMES[fmt]}", path=str(target))
-            return {"path": str(target), "name": target.name, "bytes": len(data)}, 200
+                with TELEMETRY.context(chat=cid, purpose="step cards", **({"private": True} if run.private else {})):
+                    data = self.core.cards_for(run.session.model, question, md_text)
+            except Exception as e:
+                return {"error": f"Couldn't make step cards: {_one_line(e)}"}, 500
+            if data is None:
+                return {"error": "The model couldn't turn this answer into step cards."}, 422
+            msg["data"] = data
+            self.chats.save(run)
+            TELEMETRY.app("chat", f"Step cards made on request: {len(data.get('steps') or [])} steps")
+            return {"data": data}, 200
+        if action == "jobsheet":
+            fmt = str(body.get("format") or "")
+            if fmt not in JOBSHEET_FORMATS:
+                return {"error": f"format must be one of: {', '.join(JOBSHEET_FORMATS)}"}, 400
+            data_ = msg.get("data") or {}
+            if not data_.get("steps"):
+                return {"error": "make step cards first"}, 400
+            svgs = [x for x in body.get("svgs") or [] if isinstance(x, str) and len(x) < 2_000_000][:3]
+            pngs = []
+            for x in body.get("pngs") or []:
+                if isinstance(x, str) and x.startswith("data:image/png;base64,") and len(x) < 12_000_000:
+                    with contextlib.suppress(ValueError):
+                        pngs.append(base64.b64decode(x.split(",", 1)[1], validate=True))
+            try:
+                blob = export_jobsheet(data_, fmt, question, svgs, pngs[:3])
+            except Exception as e:
+                TELEMETRY.error("chat", f"Job sheet export failed: {_one_line(e)}", e)
+                return {"error": f"Couldn't export: {_one_line(e)}"}, 500
+            name = (re.sub(r"[^\w\- ]+", "", data_.get("title") or "job").strip()[:60] or "job").replace(" ", "_")
+            return self._save_export(f"{name}_job-sheet.{fmt}", fmt, blob, body, "Exported a job sheet")
         return {"error": "unknown action"}, 404
+
+    def _save_export(self, name: str, fmt: str, data: bytes, body: dict, what: str) -> tuple[dict, int]:
+        """Save an export: Save As in the app (starting in <chats>/exports), straight there in a browser."""
+        out_dir = self.chats.dir / "exports"
+        target: Path | None = None
+        if self.save_file is not None and not body.get("no_dialog"):
+            out_dir.mkdir(parents=True, exist_ok=True)
+            picked = self.save_file(str(out_dir), name)
+            if not picked:
+                return {"cancelled": True}, 200
+            target = Path(picked)
+            if target.suffix.lower() != f".{fmt}":
+                target = target.with_name(target.name + f".{fmt}")
+        if target is None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target = out_dir / name
+        try:
+            target.write_bytes(data)
+        except OSError as e:
+            return {"error": f"Couldn't save {target}: {_one_line(e)}"}, 500
+        self.exported.add(str(target))
+        TELEMETRY.app("chat", what, path=str(target))
+        return {"path": str(target), "name": target.name, "bytes": len(data)}, 200
 
     def logs_open(self, body: dict) -> tuple[dict, int]:
         what = body.get("what")

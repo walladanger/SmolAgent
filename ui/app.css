@@ -606,3 +606,28 @@ body.privchat .chat::after{content:"Private chat · not saved · nothing it says
 body.ts-small .msgs{font-size:14px}body.ts-large .msgs{font-size:17.5px}
 body.ts-small .livetxt{font-size:14px}body.ts-large .livetxt{font-size:17px}
 body.dens-compact .msgs{gap:8px}body.dens-compact .msgs .work,body.dens-compact .msgs article{padding:10px 12px}
+
+/* ---- Stage 4: free chat, step cards on demand, job help, diagrams, job sheets ---- */
+.mdt{border-collapse:collapse;margin:8px 0;font-size:14px;width:auto;max-width:100%}
+.mdt th,.mdt td{border:1px solid var(--line);padding:4px 10px;text-align:left;vertical-align:top}
+.mdt th{background:var(--panel2);font-weight:600}
+.ans.text .md{font-size:15px;line-height:1.55}
+.unver{font-size:13px;color:var(--warn);display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0 0}
+.aopts{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin:10px 0 2px}
+.aopt{min-height:28px;padding:2px 10px;font-size:13px;display:inline-flex;gap:6px;align-items:center}
+.ajs{display:inline-flex;gap:4px;align-items:center;font-size:12.5px;color:var(--mute);margin-left:auto}
+.ajs .aopt{padding:2px 8px}
+.mute{color:var(--mute)}
+.job .jobg{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-top:8px}
+.job h4{margin:0 0 6px}
+.jchk{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;font-size:14px}
+.jchk label{display:flex;gap:8px;align-items:flex-start;cursor:pointer}
+.jchk input{margin-top:3px}
+.jdiag{margin:10px 0;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.jdiag summary{cursor:pointer;padding:8px 12px;display:flex;gap:10px;align-items:baseline}
+.jdiag summary span{font-size:12.5px;color:var(--mute)}
+.mmd{padding:4px 12px 12px;overflow:auto;max-height:70vh}
+.mmd svg{max-width:100%;height:auto;display:block;margin:0 auto}
+.mmd .node{cursor:pointer}
+.mmd .node:hover rect,.mmd .node:hover polygon{filter:brightness(.96)}
+.thumb.none{display:grid;place-items:center;font-size:12px;color:var(--mute);border:1px dashed var(--line);border-radius:8px;cursor:default;text-align:center;padding:6px}
