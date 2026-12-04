@@ -4269,6 +4269,367 @@ def make_backend(provider: str, base: str | None = None, key: str | None = None,
     return cls(key, base, **kw)
 
 
+# ===== LOOP =====
+# Roadmap v0.4 Stage 2: the app's own agent loop behind the AgentLoop contract. Core, the tools and the council
+# never import a harness library; an adapter (this loop, or Strands as the bake-off challenger) turns
+# (messages, model, tools, budget) into LoopEvents.
+
+LOOP_PARALLEL_TOOLS = 4
+LOOP_TOOL_TIMEOUT_S = 90
+LOOP_KEEP_TOOL_RESULTS = 5  # older tool results are pruned to a preview (the Models log keeps the originals)
+LOOP_PRUNED_PREVIEW = 240
+LOOP_SPILL_CHARS = 8000  # a longer tool result goes to storage; the model gets a preview and a locator
+LOOP_REPEAT_NUDGE = 3
+LOOP_MAX_CHECK_ROUNDS = 2  # completion-check reminders before an answer is shown with its failures marked
+LOOP_HARD_TURNS = 200  # a safety stop if a model loops without spending budget
+
+
+@dataclass
+class ToolResult:
+    text: str
+    images: list[bytes] = field(default_factory=list)
+    refs: list[dict] = field(default_factory=list)  # what was opened: {"file", "page"} for manual pages
+
+
+@dataclass
+class AgentTool:
+    """A tool the loop offers: name, description, JSON-schema parameters and run(args, ctx) -> ToolResult.
+    Aliases are old names that still work (search_manuals -> search) but aren't offered to the model."""
+    name: str
+    description: str
+    parameters: dict
+    run: Callable[[dict, "LoopContext"], ToolResult]
+    aliases: tuple[str, ...] = ()
+    needs_vision: bool = False
+    needs_web: bool = False
+    timeout_s: float = LOOP_TOOL_TIMEOUT_S
+
+    def spec(self) -> dict:
+        return {"name": self.name, "description": self.description, "parameters": self.parameters}
+
+
+@dataclass
+class LoopEvent:
+    """thinking | delta | tool_start | tool_end | notice | budget | usage | stats | answer | error"""
+    kind: str
+    text: str = ""
+    data: dict = field(default_factory=dict)
+
+
+@dataclass
+class Budget:
+    """D3: max tool calls per answer (None = unlimited), max time per answer, repeat-call nudge threshold."""
+    max_tool_calls: int | None = 25
+    max_seconds: float | None = None
+    repeat_nudge: int = LOOP_REPEAT_NUDGE
+
+
+@dataclass
+class LoopContext:
+    stop: threading.Event
+    spills: dict[str, str] = field(default_factory=dict)
+    read: set = field(default_factory=set)  # (file, page) opened during this answer
+    calls: list[dict] = field(default_factory=list)  # every tool call: name, arguments, seconds, ok
+
+
+def _inputs_schema(inputs: dict) -> dict:
+    """A JSON schema from v0.3-style tool inputs ({"query": {"type": "string", "nullable": True}})."""
+    props, req = {}, []
+    for k, v in (inputs or {}).items():
+        props[k] = {"type": v.get("type", "string"), "description": v.get("description", "")}
+        if not v.get("nullable"):
+            req.append(k)
+    return {"type": "object", "properties": props, "required": req}
+
+
+def store_tools(library: "Library") -> list[AgentTool]:
+    """The knowledge-store tools under their Stage 2 names, with the v0.3 names as aliases."""
+    def wrap(t, name: str | None = None, aliases: tuple = (), refs: Callable[[dict], list[dict]] | None = None):
+        def run(args: dict, ctx: LoopContext) -> ToolResult:
+            clean = {k: v for k, v in args.items() if k in t.inputs}
+            text = t.forward(**clean)
+            return ToolResult(str(text), refs=refs(args) if refs else [])
+        return AgentTool(name or t.name, t.description, _inputs_schema(t.inputs), run, aliases)
+
+    counts = lambda: library.page_counts()  # noqa: E731
+
+    def page_refs(args: dict) -> list[dict]:
+        ref = _page_ref({"file": args.get("file"), "page": args.get("page")}, counts())
+        return [ref] if ref else []
+
+    def evidence_refs(args: dict) -> list[dict]:
+        ev = str(args.get("evidence_id", ""))
+        if not ev.startswith("pg:"):
+            return []
+        try:
+            got = library.open_evidence(ev)
+        except (KeyError, ValueError):
+            return []
+        return [{"file": got["file"], "page": got["page"]}] if got.get("file") in counts() else []
+
+    tools = [wrap(SearchManualsTool(library), "search", ("search_manuals",)),
+             wrap(ReadPageTool(library), "read_page", (), page_refs),
+             wrap(ListManualsTool(library), "list_sources", ("list_manuals",))]
+    if hasattr(library, "open_evidence"):
+        tools += [wrap(OpenEvidenceTool(library), "open", (), evidence_refs), wrap(GetSpecTool(library)),
+                  wrap(GetTableTool(library)), wrap(LookupDtcTool(library)), wrap(LookupDiagTool(library))]
+    return tools
+
+
+_TOOL_CALL_TEXT = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+
+
+def text_tool_calls(text: str, names: set[str]) -> list[dict]:
+    """Tool calls a model wrote as text instead of calling (<tool_call>{...}</tool_call>, or a bare JSON object
+    with name and arguments): the fallback for models whose template doesn't produce native calls."""
+    found = [m.group(1) for m in _TOOL_CALL_TEXT.finditer(text or "")]
+    if not found:
+        blob = (text or "").strip()
+        if blob.startswith("{") and blob.endswith("}"):
+            found = [blob]
+    calls = []
+    for raw in found:
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("name") in names and isinstance(obj.get("arguments", {}), dict):
+            calls.append({"id": f"text_{len(calls) + 1}", "name": obj["name"], "arguments": obj.get("arguments") or {}})
+    return calls
+
+
+class OwnLoop:
+    """The default AgentLoop adapter (D1'). One turn: request -> stream -> schedule tools -> execute (in parallel,
+    each with its own timeout) -> settle results in call order. Runs until the model stops calling tools and its
+    answer passes the completion check, inside the budget (D3: reminders at 50 % and 80 %, then tools off and a
+    write-up). Old tool results are pruned and long ones spilled; Stop is checked between every step."""
+    name = "own"
+
+    def __init__(self, tools: list[AgentTool], system: str = "", check: Callable[[str, LoopContext], list[str]] | None = None,
+                 parallel: int = LOOP_PARALLEL_TOOLS) -> None:
+        self.tools = {t.name: t for t in tools}
+        self.alias = {a: t.name for t in tools for a in t.aliases}
+        self.system, self.check, self.parallel = system, check, parallel
+
+    # -- context management --
+    @staticmethod
+    def prune(messages: list[dict], keep: int = LOOP_KEEP_TOOL_RESULTS) -> None:
+        """Shorten tool results older than the last `keep` and drop their images (in place)."""
+        tool_idx = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+        for i in tool_idx[:-keep] if keep else tool_idx:
+            m = messages[i]
+            if m.get("pruned"):
+                continue
+            text = m.get("content") or ""
+            if len(text) > LOOP_PRUNED_PREVIEW:
+                m["content"] = text[:LOOP_PRUNED_PREVIEW] + " […pruned: call the tool again for the full result]"
+            if m.get("images"):
+                m["content"] += f" [{len(m['images'])} image(s) removed]"
+                m["images"] = []
+            m["pruned"] = True
+
+    def _spill(self, ctx: LoopContext, text: str) -> str:
+        if len(text) <= LOOP_SPILL_CHARS:
+            return text
+        key = f"spill:{len(ctx.spills) + 1}"
+        ctx.spills[key] = text
+        return (text[:LOOP_SPILL_CHARS] + f"\n[…{len(text) - LOOP_SPILL_CHARS:,} more characters: "
+                f'call read_more with locator "{key}" and part 2]')
+
+    def _read_more(self) -> AgentTool:
+        def run(args: dict, ctx: LoopContext) -> ToolResult:
+            text = ctx.spills.get(str(args.get("locator", "")))
+            if text is None:
+                return ToolResult(f'No stored result "{args.get("locator")}".')
+            part = max(1, int(args.get("part") or 2))
+            piece = text[(part - 1) * LOOP_SPILL_CHARS:part * LOOP_SPILL_CHARS]
+            more = len(text) > part * LOOP_SPILL_CHARS
+            return ToolResult((piece or "(nothing more)") + (f"\n[more: part {part + 1}]" if more else ""))
+        return AgentTool("read_more", "Read the rest of a long tool result that was cut, by its locator.",
+                         {"type": "object", "properties": {"locator": {"type": "string"}, "part": {"type": "integer"}},
+                          "required": ["locator"]}, run)
+
+    # -- the loop --
+    def _execute(self, call: dict, ctx: LoopContext) -> tuple[ToolResult, float, bool]:
+        name = self.alias.get(call["name"], call["name"])
+        tool = self.tools.get(name) or (self._read_more() if name == "read_more" else None)
+        t0 = time.perf_counter()
+        if tool is None:
+            return ToolResult(f'Unknown tool "{call["name"]}". Tools: {", ".join(sorted(self.tools))}.'), 0.0, False
+        args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+        if "_raw" in args:
+            return ToolResult(f'The arguments for {name} weren\'t valid JSON: {str(args["_raw"])[:200]}'), 0.0, False
+        try:
+            res = tool.run(args, ctx)
+            ok = True
+        except TypeError as e:
+            res, ok = ToolResult(f"{name}: wrong arguments ({_one_line(e)})."), False
+        except Exception as e:  # a tool failure is a tool result, not the end of the answer
+            res, ok = ToolResult(f"{name} failed: {type(e).__name__}: {_one_line(e)}"), False
+        return res, time.perf_counter() - t0, ok
+
+    def run(self, model: "ChatModel", messages: list[dict], budget: Budget | None = None,
+            stop: threading.Event | None = None, tools_on: bool = True) -> Iterator[LoopEvent]:
+        """`messages` is the conversation so far plus the new user message; it is extended in place with this
+        turn's assistant and tool messages (the session keeps it)."""
+        budget = budget or Budget()
+        ctx = LoopContext(stop=stop or threading.Event())
+        msgs = messages
+        if self.system and not (msgs and msgs[0]["role"] == "system"):
+            msgs.insert(0, {"role": "system", "content": self.system})
+        specs = [t.spec() for t in self.tools.values() if not (t.needs_vision and not model.vision)]
+        if specs:
+            specs.append(self._read_more().spec())
+        names = {s["name"] for s in specs} | set(self.alias)
+        t0 = time.perf_counter()
+        stats = {"requests": 0, "tool_calls": 0, "tokens_in": 0, "tokens_out": 0, "ttft_s": None, "adapter": self.name}
+        warned: set[int] = set()
+        repeats: dict[str, int] = {}
+        checks = 0
+        limit_hit = False
+        answer = ""
+        for _turn in range(LOOP_HARD_TURNS):
+            if ctx.stop.is_set():
+                yield LoopEvent("answer", answer, {"stopped": True, "read": ctx.read, "calls": ctx.calls})
+                return
+            used, elapsed = stats["tool_calls"], time.perf_counter() - t0
+            frac = max((used / budget.max_tool_calls) if budget.max_tool_calls else 0,
+                       (elapsed / budget.max_seconds) if budget.max_seconds else 0)
+            over = frac >= 1
+            reminders = []
+            for mark in (50, 80):
+                if frac * 100 >= mark and mark not in warned and not over:
+                    warned.add(mark)
+                    reminders.append(f"Budget: {mark} % used ({used} tool calls"
+                                     + (f" of {budget.max_tool_calls}" if budget.max_tool_calls else "")
+                                     + f", {elapsed:.0f} s). Start wrapping up: finish what you need and answer.")
+            if over and not limit_hit:
+                limit_hit = True
+                reminders.append("Budget reached: tools are off now. Write up what you found, with its sources, and "
+                                 "say what is left to check.")
+                yield LoopEvent("budget", "limit", {"tool_calls": used, "seconds": round(elapsed, 1)})
+            if reminders:
+                msgs.append({"role": "user", "content": "[System reminder] " + " ".join(reminders)})
+            self.prune(msgs)
+            offer = specs if tools_on and not over else None
+            text, thinking, calls, done = [], [], [], None
+            try:
+                for d in model.chat(msgs, offer, stop=ctx.stop, purpose="agent"):
+                    if d.kind == "content":
+                        text.append(d.text)
+                        yield LoopEvent("delta", d.text)
+                    elif d.kind == "thinking":
+                        thinking.append(d.text)
+                        yield LoopEvent("thinking", d.text)
+                    elif d.kind == "tool_calls":
+                        calls = d.tool_calls
+                    elif d.kind == "done":
+                        done = d
+            except Exception as e:
+                yield LoopEvent("error", _one_line(e), {"exception": e})
+                return
+            stats["requests"] += 1
+            if done is not None:
+                stats["tokens_in"] += done.usage.get("tokens_in") or 0
+                stats["tokens_out"] += done.usage.get("tokens_out") or 0
+                if stats["ttft_s"] is None:
+                    stats["ttft_s"] = done.timings.get("ttft_s")
+                yield LoopEvent("usage", "", {**done.usage, **done.timings})
+            if ctx.stop.is_set():
+                yield LoopEvent("answer", "".join(text) or answer, {"stopped": True, "read": ctx.read, "calls": ctx.calls})
+                return
+            content = "".join(text)
+            if not calls and offer:
+                calls = text_tool_calls(content, names)
+                if calls:
+                    content = ""
+            msgs.append({"role": "assistant", "content": content, "tool_calls": calls,
+                         "replay": done.replay if done is not None else {}})
+            if not calls:
+                answer = content
+                problems = self.check(answer, ctx) if self.check else []
+                if problems and checks < LOOP_MAX_CHECK_ROUNDS and not over and not ctx.stop.is_set():
+                    checks += 1
+                    yield LoopEvent("notice", "completion check: " + "; ".join(problems))
+                    msgs.append({"role": "user", "content": "[System reminder] Before finishing, fix this: "
+                                 + "; ".join(problems)})
+                    continue
+                stats["seconds"] = round(time.perf_counter() - t0, 2)
+                yield LoopEvent("stats", "", stats)
+                yield LoopEvent("answer", answer, {"read": ctx.read, "calls": ctx.calls, "problems": problems,
+                                                   "budget_hit": limit_hit})
+                return
+            # schedule and run the turn's tools in parallel, then settle results in call order
+            for c in calls:
+                yield LoopEvent("tool_start", c["name"], {"id": c["id"], "arguments": c.get("arguments")})
+            results: dict[str, tuple[ToolResult, float, bool]] = {}
+            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+            pool = ThreadPoolExecutor(max_workers=max(1, min(self.parallel, len(calls))), thread_name_prefix="tool")
+            start = time.perf_counter()
+            futs = {pool.submit(self._execute, c, ctx): c for c in calls}
+            limit = {f: (self.tools.get(self.alias.get(c["name"], c["name"])) or self._read_more()).timeout_s
+                     for f, c in futs.items()}  # each tool has its own time limit
+            pending, stop_seen = set(futs), None
+            while pending:
+                now = time.perf_counter()
+                for f in [f for f in pending if now - start > limit[f]]:
+                    pending.discard(f)
+                    f.cancel()
+                    results[futs[f]["id"]] = (ToolResult("The tool took too long and was stopped."), limit[f], False)
+                if ctx.stop.is_set():  # cooperative Stop: a short grace period, then stop waiting
+                    stop_seen = stop_seen or now
+                    if now - stop_seen > 1.0:
+                        break
+                if not pending:
+                    break
+                done_now, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                for f in done_now:
+                    results[futs[f]["id"]] = f.result()
+            for f in pending:
+                f.cancel()
+                results[futs[f]["id"]] = (ToolResult("The tool was stopped."), time.perf_counter() - start, False)
+            pool.shutdown(wait=False, cancel_futures=True)
+            for c in calls:
+                res, secs, ok = results[c["id"]]
+                stats["tool_calls"] += 1
+                key = json.dumps([self.alias.get(c["name"], c["name"]), c.get("arguments")], sort_keys=True, default=str)
+                repeats[key] = repeats.get(key, 0) + 1
+                for r in res.refs:
+                    ctx.read.add((r["file"], r["page"]))
+                ctx.calls.append({"name": c["name"], "arguments": c.get("arguments"), "seconds": round(secs, 3),
+                                  "ok": ok})
+                msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
+                             "content": self._spill(ctx, res.text), "images": res.images if model.vision else []})
+                yield LoopEvent("tool_end", c["name"], {"id": c["id"], "seconds": round(secs, 3), "ok": ok,
+                                                        "preview": res.text[:200], "refs": res.refs})
+            nudges = [k for k, n in repeats.items() if n == budget.repeat_nudge]
+            if nudges:
+                msgs.append({"role": "user", "content": "[System reminder] You made the same tool call "
+                             f"{budget.repeat_nudge} times with the same arguments. Change approach or answer with "
+                             "what you have."})
+        yield LoopEvent("error", "The model kept calling tools without finishing.", {})
+
+
+def compact_history(messages: list[dict]) -> list[dict]:
+    """What a session keeps after a turn: tool results shortened and images dropped, thinking never kept (it isn't
+    in the messages), system message dropped (the loop adds the current one)."""
+    out = []
+    for m in messages:
+        if m["role"] == "system":
+            continue
+        m = dict(m)
+        if m["role"] == "tool":
+            text = m.get("content") or ""
+            m["content"] = text if len(text) <= 1500 else text[:1500] + " […]"
+            m["images"] = []
+        if m["role"] == "user" and m.get("images"):
+            m["content"] = (m.get("content") or "") + f" [{len(m['images'])} photo(s) attached earlier]"
+            m["images"] = []
+        out.append(m)
+    return out
+
+
 # ===== ENGINE =====
 import shutil  # noqa: E402
 import socket  # noqa: E402
