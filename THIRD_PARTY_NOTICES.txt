@@ -74,7 +74,7 @@ their own licenses, mostly MIT, BSD and Apache-2.0):
   rapidocr-onnxruntime       Apache-2.0
   PyMuPDF                    GNU AGPL-3.0 or Artifex commercial license
                              (source: https://github.com/pymupdf/PyMuPDF)
-  rank-bm25                  Apache-2.0
+  sqlite-vec                 MIT or Apache-2.0
   numpy                      BSD-3-Clause
   requests                   Apache-2.0
   keyring                    MIT
