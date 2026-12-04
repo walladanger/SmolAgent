@@ -5363,6 +5363,7 @@ class Core:
             except (StoreLocationError, OSError, sqlite3.Error) as e:
                 self.library_notice = (f"Couldn't open the library at {s.library_folder} ({_one_line(e)}); "
                                        "using the default folder.")
+                TELEMETRY.app("library", self.library_notice, lvl="warning")
         return Library(self.home, embedder, video_folder=video)
 
     def library_info(self) -> dict:
@@ -5379,7 +5380,10 @@ class Core:
     def backup_library(self, folder: str) -> dict:
         if not str(folder or "").strip():
             raise ValueError("Choose a folder for the backup.")
-        return self.library.backup(Path(folder).expanduser())
+        t0 = time.perf_counter()
+        r = self.library.backup(Path(folder).expanduser())
+        TELEMETRY.app("library", f"Backed up the library to {r['folder']} in {time.perf_counter() - t0:.1f} s", **r)
+        return r
 
     def move_library(self, folder: str) -> dict:
         """Move the store (database + media) to `folder`, or, when `folder` already holds a library (a backup),
@@ -5417,6 +5421,8 @@ class Core:
             old._index_lock.release()
         self.update_settings(lambda st: replace(st, library_folder=str(new)))
         self.library_notice = ""
+        TELEMETRY.app("library", f"{'Moved the library to' if moved else 'Now using the library in'} {new}",
+                      folder=str(new), moved=moved)
         if moved:  # the new copy is in use: remove the old one
             for p in old_dir.glob(STORE_FILE + "*"):
                 with contextlib.suppress(OSError):
@@ -5845,7 +5851,7 @@ class Core:
         TELEMETRY.app("index", f"Indexing done in {time.perf_counter() - t0:.1f} s: {len(r.added)} added, "
                       f"{len(r.updated)} updated, {len(r.removed)} removed, {len(r.skipped)} skipped",
                       added=r.added, updated=r.updated, removed=r.removed, skipped=r.skipped,
-                      no_text_pages=len(r.no_text_pages))
+                      no_text_pages=len(r.no_text_pages), migrated_from_v03=list(self.library.migrated))
         return r
 
     def library_stats(self) -> dict:
