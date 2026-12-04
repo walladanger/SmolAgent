@@ -90,6 +90,9 @@ class Settings:
     perf_temp_limit: int = 85  # Settings → Performance: any GPU at this °C stops a stress test
     perf_cloud_cap: int = 200_000  # cloud tokens (in + out) one stress test may use
     perf_soak_minutes: int = 5
+    library_folder: str = ""  # the knowledge store (carlib.db + media); "" = data_dir()/library. Changed by Move.
+    video_folder: str = ""  # video originals (may be on the NAS); "" = the library's media folder
+    clip_lead_in_s: float = 3.0  # a video clip opens this many seconds before the moment it shows (owner: >= 3)
 
 
 # v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
@@ -705,6 +708,43 @@ class Library:
             self._sdb.close()
             if self._wdb is not None:
                 self._wdb.close()
+
+    def backup(self, dest: Path) -> dict:
+        """Copy the library to `dest`: the database through SQLite's online backup (a consistent snapshot while the
+        app runs) and every media file `dest` doesn't have yet (by hash, so later backups only copy what's new).
+        Restore = Library → Move pointed at the backup folder."""
+        dest = Path(dest)
+        if dest.resolve() == self.store_dir.resolve():
+            raise ValueError("Pick a different folder from the library itself.")
+        dest.mkdir(parents=True, exist_ok=True)
+        target = dest / STORE_FILE
+        tmp = dest / f"{STORE_FILE}.{os.getpid()}.tmp"
+        out = sqlite3.connect(tmp)
+        try:
+            with self._lock:
+                self._db.backup(out)
+            out.execute("PRAGMA journal_mode=DELETE")  # a single self-contained file
+        finally:
+            out.close()
+        for ext in ("-wal", "-shm"):
+            with contextlib.suppress(OSError):
+                (dest / (STORE_FILE + ext)).unlink()
+        os.replace(tmp, target)
+        with self._lock:
+            rows = self._db.execute("SELECT sha256, root, ext FROM media").fetchall()
+        copied = 0
+        for sha, root, ext in rows:
+            src = self.media._target(root, sha, ext)
+            dst = dest / "media" / sha[:2] / f"{sha}.{ext}"
+            if dst.exists() or not src.exists():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            part = dst.with_name(dst.name + ".part")
+            shutil.copyfile(src, part)
+            os.replace(part, dst)
+            copied += 1
+        return {"folder": str(dest), "db_mb": round(target.stat().st_size / 1e6, 1), "media_copied": copied,
+                "media_total": len(rows)}
 
     def source_id(self, file: str) -> int:
         with self._lock:
@@ -4427,7 +4467,8 @@ class Core:
                  models_by_role: dict[str, Model] | None = None):
         self.home = Path(home) if home is not None else data_dir()
         self.settings = load_settings()
-        self.library = Library(self.home, Embedder())  # Embedder loads its model on first use
+        self.library_notice = ""  # why the library folder in Settings couldn't be used (shown on the Library screen)
+        self.library = self._open_library(Embedder())  # Embedder loads its model on first use
         self.engine = engine or Engine(self.home, self.settings)
         self._detect = detect  # test seam; only called from start_engine
         self._gpus: list[GpuInfo] = []
@@ -4453,6 +4494,78 @@ class Core:
         self._job_lock = threading.Lock()
         self._engine_job: str | None = None  # "installing" | "updating" | "starting" while one runs
         self._install_text: str | None = None  # banner text while an engine download/install runs
+
+    # ---- the knowledge store ----
+    def _open_library(self, embedder: Embedder) -> Library:
+        s = self.settings
+        video = Path(s.video_folder) if s.video_folder else None
+        if s.library_folder:
+            try:
+                return Library(self.home, embedder, folder=Path(s.library_folder), video_folder=video)
+            except (StoreLocationError, OSError, sqlite3.Error) as e:
+                self.library_notice = (f"Couldn't open the library at {s.library_folder} ({_one_line(e)}); "
+                                       "using the default folder.")
+        return Library(self.home, embedder, video_folder=video)
+
+    def library_info(self) -> dict:
+        """The store's folder, database size and what it holds (Library screen)."""
+        lib = self.library
+        with lib._lock:
+            q = lambda sql: lib._db.execute(sql).fetchone()[0]  # noqa: E731
+            counts = {t: q(f"SELECT COUNT(*) FROM {t}") for t in ("figures", "specs", "steps", "tables_", "media")}
+        size = sum(p.stat().st_size for p in lib.store_dir.glob(STORE_FILE + "*") if p.is_file())
+        return {"folder": str(lib.store_dir), "default": not self.settings.library_folder,
+                "db_mb": round(size / 1e6, 1), "vector_index": lib.vec, "notice": self.library_notice,
+                **{("tables" if k == "tables_" else k): v for k, v in counts.items()}}
+
+    def backup_library(self, folder: str) -> dict:
+        if not str(folder or "").strip():
+            raise ValueError("Choose a folder for the backup.")
+        return self.library.backup(Path(folder).expanduser())
+
+    def move_library(self, folder: str) -> dict:
+        """Move the store (database + media) to `folder`, or, when `folder` already holds a library (a backup),
+        switch to it. The old copy is deleted only after the new one opened with the same contents."""
+        if not str(folder or "").strip():
+            raise ValueError("Choose a folder for the library.")
+        new = Path(folder).expanduser()
+        check_store_location(new)
+        old = self.library
+        if new.resolve() == old.store_dir.resolve():
+            return {"folder": str(new), "moved": False, "switched": False}
+        if not old._index_lock.acquire(timeout=0.5):
+            raise ValueError("Indexing is running. Move the library when it has finished.")
+        moved = False
+        video = Path(self.settings.video_folder) if self.settings.video_folder else None
+        try:
+            if (new / STORE_FILE).exists():
+                lib = Library(self.home, old.embedder, folder=new, video_folder=video)
+            else:
+                before = old.stats()
+                old.backup(new)
+                lib = Library(self.home, old.embedder, folder=new, video_folder=video)
+                after = lib.stats()
+                if {k: after[k] for k in ("files", "pages", "chunks")} != {k: before[k] for k in ("files", "pages", "chunks")}:
+                    lib.close()
+                    shutil.rmtree(new / "media", ignore_errors=True)
+                    for p in new.glob(STORE_FILE + "*"):
+                        p.unlink(missing_ok=True)
+                    raise ValueError("The copy didn't match the library; nothing was moved.")
+                moved = True
+            self.library = lib
+            old_dir, old_media = old.store_dir, old.media.roots["local"]
+            old.close()
+        finally:
+            old._index_lock.release()
+        self.update_settings(lambda st: replace(st, library_folder=str(new)))
+        self.library_notice = ""
+        if moved:  # the new copy is in use: remove the old one
+            for p in old_dir.glob(STORE_FILE + "*"):
+                with contextlib.suppress(OSError):
+                    p.unlink()
+            if old_media.resolve() != (new / "media").resolve():
+                shutil.rmtree(old_media, ignore_errors=True)
+        return {"folder": str(new), "moved": moved, "switched": not moved}
 
     # ---- settings ----
     def get_settings(self) -> Settings:
@@ -6890,9 +7003,15 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
     allowed = _settable()
     changes = {}
     for k, v in patch.items():
+        if k == "library_folder":
+            raise ValueError("library_folder changes with Library → Move, which moves the database")
         if k not in allowed:
             raise ValueError(f"unknown setting: {k}")
         want = allowed[k]
+        if want is float and (isinstance(v, bool) or not isinstance(v, (int, float))):
+            raise ValueError(f"{k} must be a number")
+        if want is float:
+            v = float(v)
         if want is bool and not isinstance(v, bool):
             raise ValueError(f"{k} must be true or false")
         if want is int and (isinstance(v, bool) or not isinstance(v, int)):
@@ -6911,6 +7030,8 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
             raise ValueError("perf_cloud_cap must be between 0 and 10,000,000 tokens")
         if k == "perf_soak_minutes" and not 1 <= v <= 240:
             raise ValueError("perf_soak_minutes must be between 1 and 240")
+        if k == "clip_lead_in_s" and not 3 <= v <= 15:
+            raise ValueError("clip_lead_in_s must be between 3 and 15 seconds")
         changes[k] = v
     if any(k in PRESET_FIELDS for k in changes) and "preset" not in changes:
         changes["preset"] = ""  # editing the custom setup leaves the preset (roadmap Decision 8)
@@ -7252,7 +7373,8 @@ class Server:
                     if url.path == "/api/library":
                         return self._json({"folder": server.core.get_settings().pdf_folder,
                                            "manuals": server.core.library.manuals(),
-                                           "stats": server.core.library_stats()})
+                                           "stats": server.core.library_stats(),
+                                           "store": server.core.library_info()})
                     if url.path == "/api/models":
                         return self._json(models_dict(server.core))
                     if url.path == "/api/gpu":
@@ -7473,6 +7595,14 @@ class Server:
                 if url.path == "/api/library/index":
                     err = server.start_index(str(body.get("folder") or server.core.get_settings().pdf_folder or ""))
                     return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
+                if url.path in ("/api/library/backup", "/api/library/move"):
+                    try:
+                        fn = server.core.backup_library if url.path.endswith("backup") else server.core.move_library
+                        return self._json(fn(str(body.get("folder") or "")))
+                    except (ValueError, StoreLocationError) as e:
+                        return self._json({"error": str(e)}, 400)
+                    except OSError as e:
+                        return self._json({"error": f"Couldn't write there: {_one_line(e)}"}, 500)
                 if url.path == "/api/pick-folder":
                     if server.pick_folder is None:
                         return self._json({"error": "no folder picker here: type the folder path"}, 501)
