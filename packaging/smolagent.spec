@@ -26,7 +26,8 @@ binaries = []
 # litellm imports most of its submodules lazily/dynamically, and tiktoken finds its encodings through the
 # tiktoken_ext namespace plugin; PyInstaller's static analysis sees neither, so collect them whole.
 # (tokenizers and jinja2 are already picked up by PyInstaller's hooks/analysis: the frozen --selftest passes.)
-for pkg in ("litellm", "tiktoken", "tiktoken_ext"):
+# sqlite_vec loads its vec0 extension (a DLL next to its __init__) with SQLite's load_extension: collect it.
+for pkg in ("litellm", "tiktoken", "tiktoken_ext", "sqlite_vec"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

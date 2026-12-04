@@ -255,3 +255,14 @@ def test_first_search_fast(tmp_path):
     took = time.perf_counter() - t0
     assert hits and took < 0.3, f"first search took {took:.3f} s"
     lib.close()
+
+
+def test_store_bench_cli_small(tmp_home, capsys):
+    import json
+
+    assert app.main(["--store-bench", "3000"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    for k in ("first_search_ms", "p50_ms", "p95_ms", "rss_mb", "db_mb", "build_s", "code_search_ms"):
+        assert isinstance(out[k], (int, float)), k
+    assert out["chunks"] == 3000 and app.Path(out["report"]).is_file()
+    assert out["first_search_ms"] < 2000
