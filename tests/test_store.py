@@ -209,3 +209,117 @@ def test_changed_pdf_is_not_migrated(tmp_path, embedder, _sample_pdf):
     assert r.added == ["sample.pdf"] and lib.migrated == []  # read afresh
     assert (home / "index.db.v03").exists()  # nothing left to take over: retired
     lib.close()
+
+
+# ---- Task 8: library folder, back up, move, network guard ----
+
+def test_network_folder_refused(tmp_path, embedder, monkeypatch):
+    with pytest.raises(app.StoreLocationError, match="network"):
+        app.Library(tmp_path / "home", embedder, folder=app.Path("//nas/share/library"))
+    monkeypatch.setenv("OneDrive", str(tmp_path / "OneDrive"))
+    synced = tmp_path / "OneDrive" / "SmolAgent"
+    with pytest.raises(app.StoreLocationError, match="OneDrive"):
+        app.Library(tmp_path / "home", embedder, folder=synced)
+    assert not synced.exists()  # nothing created
+
+
+def _indexed(tmp_path, embedder, src, folder=None):
+    import shutil
+
+    pdfs = tmp_path / "pdfs"
+    pdfs.mkdir(exist_ok=True)
+    shutil.copy(src, pdfs / "sample.pdf")
+    lib = app.Library(tmp_path / "home", embedder, folder=folder)
+    lib.index_folder(pdfs)
+    return lib
+
+
+def test_backup_copies_db_and_missing_media(tmp_path, embedder, _sample_pdf):
+    lib = _indexed(tmp_path, embedder, _sample_pdf)
+    r = lib.backup(tmp_path / "backup")
+    n_media = lib._db.execute("SELECT COUNT(*) FROM media").fetchone()[0]
+    assert r["media_copied"] == n_media == r["media_total"] and n_media >= 3  # 2 renders + a figure crop
+    again = lib.backup(tmp_path / "backup")  # only what's new is copied
+    assert again["media_copied"] == 0
+    with pytest.raises(ValueError):
+        lib.backup(lib.store_dir)
+    lib.close()
+    restored = app.Library(tmp_path / "home2", embedder, folder=tmp_path / "backup")
+    assert restored.page_counts() == {"sample.pdf": 2}
+    assert restored.search("caliper guide bolts")[0].page == 1
+    rec = restored.page_record("sample.pdf", 1)
+    assert rec["render"].exists() and str(rec["render"]).startswith(str(tmp_path / "backup"))
+    restored.close()
+
+
+def test_settings_roundtrip_library_fields(tmp_home):
+    s = app.Settings()
+    assert (s.library_folder, s.video_folder, s.clip_lead_in_s) == ("", "", 3.0)
+    s2 = app.apply_settings_patch(s, {"video_folder": "\\\\nas\\videos", "clip_lead_in_s": 4})
+    assert s2.video_folder == "\\\\nas\\videos" and s2.clip_lead_in_s == 4.0
+    for bad in ({"clip_lead_in_s": 1}, {"clip_lead_in_s": "3"}, {"clip_lead_in_s": True}):
+        with pytest.raises(ValueError):
+            app.apply_settings_patch(s, bad)
+    with pytest.raises(ValueError, match="Move"):
+        app.apply_settings_patch(s, {"library_folder": "D:\\Lib"})
+    app.save_settings(s2)
+    assert app.load_settings().clip_lead_in_s == 4.0
+
+
+def test_move_library_then_switch_to_backup(tmp_path, embedder, _sample_pdf, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("SMOLAGENT_HOME", str(home))
+    _indexed(tmp_path, embedder, _sample_pdf).close()
+    core = app.Core(home=home)
+    old_dir = core.library.store_dir
+    r = core.move_library(str(tmp_path / "moved"))
+    assert r == {"folder": str(tmp_path / "moved"), "moved": True, "switched": False}
+    assert core.library.store_dir == tmp_path / "moved" and core.get_settings().library_folder == str(tmp_path / "moved")
+    assert not (old_dir / "carlib.db").exists() and not (old_dir / "media").exists()  # the old copy is gone
+    assert core.library.search("caliper guide bolts")[0].page == 1
+    assert app.render_page_jpeg(core.library, "sample.pdf", 2).exists()
+    core.backup_library(str(tmp_path / "bk"))
+    r = core.move_library(str(tmp_path / "bk"))  # a folder holding a library: use it as it is
+    assert r["switched"] and core.library.page_counts() == {"sample.pdf": 2}
+    info = core.library_info()
+    assert info["folder"] == str(tmp_path / "bk") and info["figures"] >= 1 and info["db_mb"] > 0
+    core.library.close()
+    core2 = app.Core(home=home)  # the setting is remembered
+    assert core2.library.store_dir == tmp_path / "bk"
+    core2.library.close()
+
+
+def test_bad_library_setting_falls_back_to_default(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("SMOLAGENT_HOME", str(home))
+    app.save_settings(app.Settings(library_folder="//nas/share/lib"))
+    core = app.Core(home=home)
+    assert core.library.store_dir == home / "library" and "network" in core.library_notice
+    core.library.close()
+
+
+def test_library_api_backup_and_move(tmp_path, embedder, _sample_pdf, monkeypatch):
+    import requests
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("SMOLAGENT_HOME", str(home))
+    _indexed(tmp_path, embedder, _sample_pdf).close()
+    core = app.Core(home=home)
+    srv = app.Server(core, app.ui_dir())
+    base = srv.start().split("/?")[0]
+    h = {app.TOKEN_HEADER: srv.token}
+    try:
+        lib = requests.get(base + "/api/library", headers=h, timeout=30).json()
+        assert lib["store"]["folder"] == str(home / "library") and lib["store"]["figures"] >= 1
+        r = requests.post(base + "/api/library/backup", json={"folder": str(tmp_path / "bk")}, headers=h, timeout=60)
+        assert r.status_code == 200 and r.json()["media_copied"] >= 3
+        r = requests.post(base + "/api/library/move", json={"folder": "//nas/share/x"}, headers=h, timeout=30)
+        assert r.status_code == 400 and "network" in r.json()["error"]
+        r = requests.post(base + "/api/library/move", json={"folder": ""}, headers=h, timeout=30)
+        assert r.status_code == 400
+        r = requests.post(base + "/api/library/move", json={"folder": str(tmp_path / "new")}, headers=h, timeout=60)
+        assert r.status_code == 200 and r.json()["moved"]
+        assert requests.post(base + "/api/library/backup", json={"folder": "x"}, timeout=5).status_code == 403
+    finally:
+        srv.stop()
+        core.library.close()
