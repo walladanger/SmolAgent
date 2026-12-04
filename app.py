@@ -486,6 +486,12 @@ class Hit:
     kind: str
     snippet: str
     score: float
+    evidence_id: str = ""  # pg:<source>:<page>, seg:<id>@<cue_ms>, ... (knowledge store)
+    source_title: str = ""
+    tier: str = "manual"  # D8 source tier
+    owner: str = ""
+    cue_ms: int | None = None
+    attribution: str = ""
 
 
 @dataclass
@@ -497,7 +503,7 @@ class IndexReport:
     no_text_pages: list[tuple[str, int]]
 
 
-_SCHEMA = """
+_V03_SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
     file TEXT PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL,
     mtime REAL NOT NULL, pages INTEGER NOT NULL, indexed_at TEXT NOT NULL);
@@ -508,7 +514,7 @@ CREATE TABLE IF NOT EXISTS chunks(
     id INTEGER PRIMARY KEY, file TEXT NOT NULL, page INTEGER NOT NULL,
     chunk_idx INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, emb BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_file ON chunks(file);
-"""
+"""  # v0.3's index.db: kept to read it during migration (Task 6) and to build it in tests
 
 
 def _tokens(text: str) -> list[str]:
@@ -547,62 +553,202 @@ def _wants_pages(progress: Callable) -> bool:
     return True
 
 
+FITMENT_FIELDS = ("make", "model", "model_code", "year_from", "year_to", "engine", "gearbox", "market")
+
+
+@dataclass
+class Fitment:
+    """Which cars a source (or a row) applies to. None = any."""
+    make: str | None = None
+    model: str | None = None
+    model_code: str | None = None
+    year_from: int | None = None
+    year_to: int | None = None
+    engine: str | None = None
+    gearbox: str | None = None
+    market: str | None = None
+
+
+def fitment_rows(spec: "Fitment | dict | None") -> list[Fitment]:
+    """One Fitment per combination of the listed engine codes and model codes ("CBFA, CCTA" = two rows).
+    [] when nothing is set."""
+    if spec is None:
+        return []
+    d = asdict(spec) if isinstance(spec, Fitment) else dict(spec)
+    base = {k: d.get(k) for k in FITMENT_FIELDS if d.get(k) not in (None, "")}
+    for k in ("year_from", "year_to"):
+        if k in base:
+            base[k] = int(base[k])
+    if not base:
+        return []
+    split = lambda v: [s for s in re.split(r"[,;/\s]+", str(v)) if s] or [None]  # noqa: E731
+    engines = split(base.pop("engine")) if "engine" in base else [None]
+    codes = split(base.pop("model_code")) if "model_code" in base else [None]
+    return [Fitment(**base, engine=e, model_code=c) for e in engines for c in codes]
+
+
+def fitment_matches(rows: list[dict], vehicle: dict | None) -> bool:
+    """A row applies to `vehicle` when it has no fitments, or any fitment row matches field by field
+    (a missing field on either side = any; the year must fall in the range)."""
+    if not vehicle or not rows:
+        return True
+    want = {k: str(v).strip().upper() for k, v in vehicle.items() if v not in (None, "") and k != "year"}
+    year = vehicle.get("year")
+    for r in rows:
+        if any(r.get(k) and want.get(k) and str(r[k]).strip().upper() != want[k]
+               for k in ("make", "model", "model_code", "engine", "gearbox", "market")):
+            continue
+        if year:
+            y = int(year)
+            if (r.get("year_from") and y < int(r["year_from"])) or (r.get("year_to") and y > int(r["year_to"])):
+                continue
+        return True
+    return False
+
+
+def _fts_query(text: str) -> str:
+    """An FTS5 query that can't fail: every word quoted, joined with OR (ranked by bm25, like v0.3's BM25).
+    "" when the text has no words."""
+    words = [w for w in re.split(r"[\W_]+", (text or "").lower()) if w]
+    return " OR ".join(f'"{w}"' for w in list(dict.fromkeys(words))[:32])
+
+
+_CODE_TOKEN = re.compile(r"[A-Za-z0-9]+")
+
+
+def _query_codes(text: str) -> list[str]:
+    """Code-shaped candidates in a query, normalised like stored codes (upper case, no spaces or dashes):
+    every alphanumeric token holding a digit or 4 capitals, plus VW part numbers written with spaces."""
+    toks = _CODE_TOKEN.findall(text or "")
+    out = [t.upper() for t in toks if any(c.isdigit() for c in t) or (len(t) == 4 and t.isupper())]
+    for m in _PART_NO_RE.finditer((text or "").upper()):
+        out.append(re.sub(r"[\s.-]", "", m.group(0)))
+    return list(dict.fromkeys(out))[:32]
+
+
+@dataclass
+class ManualImport:
+    """Everything read from one PDF before its single write transaction."""
+    pages: list[Page]
+    labels: dict[int, str]
+    sections: list[tuple[int, int, str, int, int]]  # (parent index or -1, level, title, page_from, page_to)
+    chunks: list[Chunk]
+    extras: dict[int, dict]  # page -> render, figures, legend, specs, tables, steps, meta (Task 4)
+    media: list[tuple]  # media rows to record: (sha, root, ext, kind, bytes, width, height)
+
+
+def toc_sections(toc: list, n_pages: int) -> list[tuple[int, int, str, int, int]]:
+    """PDF bookmarks [[level, title, page], ...] as sections (parent index, level, title, page_from, page_to).
+    A section runs to the page before the next bookmark at its level or above, or to the last page."""
+    entries = [(int(lv), str(t).strip(), int(p)) for lv, t, p, *_ in toc if 1 <= int(p) <= n_pages and str(t).strip()]
+    out: list[tuple[int, int, str, int, int]] = []
+    stack: list[int] = []  # indexes of the open ancestors
+    for i, (lv, title, page) in enumerate(entries):
+        while stack and entries[stack[-1]][0] >= lv:
+            stack.pop()
+        end = n_pages
+        for lv2, _t, p2 in entries[i + 1:]:
+            if lv2 <= lv:
+                end = max(page, p2 - 1) if p2 > page else page
+                break
+        out.append((stack[-1] if stack else -1, lv, title, page, end))
+        stack.append(i)
+    return out
+
+
+def section_for_page(sections: list[tuple[int, int, str, int, int]], page: int) -> int:
+    """Index of the deepest section covering `page` (-1 when none)."""
+    best, key = -1, None
+    for i, (_parent, lv, _t, a, b) in enumerate(sections):
+        if a <= page <= b and (key is None or (lv, a) >= key):
+            best, key = i, (lv, a)
+    return best
+
+
 class Library:
-    def __init__(self, home: Path, embedder: Embedder) -> None:
+    """The manuals (and, as the store grows, every other source) on the knowledge store `carlib.db`.
+    Three connections: lookups, searches and one writer, so the UI's status calls never wait for a search
+    and readers see the last committed state while an import runs."""
+
+    def __init__(self, home: Path, embedder: Embedder, folder: Path | None = None,
+                 video_folder: Path | None = None) -> None:
         self.home = Path(home)
         self.home.mkdir(parents=True, exist_ok=True)
+        self.store_dir = Path(folder) if folder else self.home / "library"
+        check_store_location(self.store_dir)
         self.embedder = embedder
-        self._lock = threading.RLock()  # database access
+        self.media = MediaStore(self.store_dir / "media", Path(video_folder) if video_folder else None)
+        self._lock = threading.RLock()  # lookups (self._db)
+        self._search_lock = threading.Lock()  # searches (self._sdb)
+        self._write_lock = threading.Lock()  # the writer connection
         self._index_lock = threading.Lock()  # one index_folder() run at a time
-        self._db = sqlite3.connect(self.home / "index.db", check_same_thread=False, isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.executescript(_SCHEMA)
-        self._cache = None  # (rows, matrix, bm25) built lazily, dropped on any index change
-        self._cache_gen = 0  # bumped by every drop: a build that raced an index change is not kept
-        self._build_lock = threading.Lock()  # one cache build at a time (startup warm-up vs first search)
+        self._db = open_store(self.store_dir / STORE_FILE)
+        self._sdb, self.vec = connect_store(self.store_dir / STORE_FILE)
+        self._wdb: sqlite3.Connection | None = None
+        self.migrated = 0
+        old = self.home / "index.db"
+        if old.exists():
+            try:
+                self.migrated = migrate_index_db(old, self)
+            except Exception:  # an unreadable old index only costs a re-index
+                self.migrated = 0
 
-    def _drop_cache(self) -> None:
-        """Forget the search cache (the index changed). Callers hold self._lock."""
-        self._cache = None
-        self._cache_gen += 1
+    @property
+    def db_path(self) -> Path:
+        return self.store_dir / STORE_FILE
+
+    def _writer(self) -> sqlite3.Connection:
+        if self._wdb is None:
+            self._wdb, _ = connect_store(self.db_path)
+        return self._wdb
 
     def close(self) -> None:
-        """Close index.db (and its WAL files). Idempotent; later use raises sqlite3.ProgrammingError.
+        """Close carlib.db (and its WAL files). Idempotent; later use raises sqlite3.ProgrammingError.
         Windows can't delete a folder while these files are open."""
-        with self._lock:
-            self._drop_cache()
+        with self._lock, self._search_lock, self._write_lock:
             self._db.close()
+            self._sdb.close()
+            if self._wdb is not None:
+                self._wdb.close()
+
+    def source_id(self, file: str) -> int:
+        with self._lock:
+            r = self._db.execute("SELECT id FROM sources WHERE key=?", (file,)).fetchone()
+        if r is None:
+            raise KeyError(file)
+        return r[0]
 
     # -- indexing ---------------------------------------------------------
 
-    def index_folder(self, folder: Path, progress: Callable[..., None] | None = None) -> IndexReport:
+    def index_folder(self, folder: Path, progress: Callable[..., None] | None = None,
+                     fitment: "Fitment | dict | None" = None) -> IndexReport:
         """Index new and changed PDFs under `folder` and purge the ones that are gone.
 
         progress(file, done, total) is called after each file. A callback that also accepts
         (page, pages) is called while a file is read too: progress(file, done, total, page, pages),
         where `done` counts the files already finished and page 0 means the file was just opened.
-        Raises IngestError, leaving the index unchanged, if the folder is missing, can't be fully
-        listed, or holds no PDFs while the index has some. Listing and hashing run without the
-        library lock; only database reads and writes take it."""
+        `fitment` (make, model, model code(s), years, engine code(s), gearbox) is saved for every manual
+        this run writes; without it a re-imported manual keeps the fitment it had.
+        Raises IngestError, leaving the store unchanged, if the folder is missing, can't be fully
+        listed, or holds no PDFs while the store has some. Each manual is written in one transaction."""
         folder = Path(folder)
         if not folder.is_dir():
             raise IngestError(f"PDF folder not found: {folder}")
         with self._index_lock:  # one run at a time (startup indexing vs the Index now button)
-            return self._index(folder, progress)
+            return self._index(folder, progress, fitment)
 
-    def _index(self, folder: Path, progress: Callable[..., None] | None) -> IndexReport:
+    def _index(self, folder: Path, progress: Callable[..., None] | None, fitment) -> IndexReport:
         on_disk = _list_pdfs(folder)
         with self._lock:
-            known = {r[0]: r[1:] for r in self._db.execute("SELECT file, sha256, mtime, path FROM files")}
+            known = {r[0]: r[1:] for r in self._db.execute(
+                "SELECT key, sha256, mtime, origin FROM sources WHERE kind='manual'")}
         if known and not on_disk:
             raise IngestError(f"No PDFs found in {folder}; index left unchanged.")
         report = IndexReport([], [], [], [], [])
         gone = sorted(set(known) - set(on_disk))
-        if gone:
-            with self._lock:
-                for rel in gone:
-                    self._delete_file(rel)
-            report.removed += gone
+        for rel in gone:
+            self._delete_source(rel)
+        report.removed += gone
         todo: list[tuple[str, Path, str, float, bool]] = []
         for rel in sorted(on_disk):
             path, old = on_disk[rel], known.get(rel)
@@ -614,8 +760,7 @@ class Library:
                 continue
             if old and digest in (None, old[0]):  # same content: keep mtime and path current
                 if (old[1], old[2]) != (mtime, str(path)):  # e.g. the folder was moved or re-lettered
-                    with self._lock:
-                        self._db.execute("UPDATE files SET mtime=?, path=? WHERE file=?", (mtime, str(path), rel))
+                    self._write_sql("UPDATE sources SET mtime=?, origin=? WHERE key=?", (mtime, str(path), rel))
                 continue
             todo.append((rel, path, digest, mtime, old is not None))
         pages_cb = progress if progress is not None and _wants_pages(progress) else None
@@ -626,129 +771,290 @@ class Library:
                 def on_page(page: int, pages: int, rel=rel, done=done) -> None:
                     pages_cb(rel, done, total, page, pages)
             try:
-                pages = list(extract_pages(path, rel, on_page=on_page))
-                chunks = [c for p in pages for c in chunk_page(p)]
-                embs = self.embedder.embed_docs([c.text for c in chunks])
-                self._write_file(rel, path, digest, mtime, pages, chunks, embs)
+                imp = self._read_manual(path, rel, on_page)
+                embs = self.embedder.embed_docs([c.text for c in imp.chunks])
+                self._write_manual(rel, path, digest, mtime, imp, embs, fitment)
             except Exception as e:  # one bad file must not stop the run (KeyboardInterrupt still propagates)
                 msg = str(e) if isinstance(e, IngestError) else f"{type(e).__name__}: {e}"
                 report.skipped.append((rel, msg))
             else:
                 (report.updated if existed else report.added).append(rel)
-                report.no_text_pages += [(rel, p.page) for p in pages
+                report.no_text_pages += [(rel, p.page) for p in imp.pages
                                          if not p.text.strip() and not p.diagram_text.strip()]
             if progress:
                 progress(rel, done + 1, total)
         return report
 
-    def _delete_file(self, rel: str) -> None:
-        for t in ("chunks", "pages", "files"):
-            self._db.execute(f"DELETE FROM {t} WHERE file=?", (rel,))
-        self._drop_cache()
+    def _write_sql(self, sql: str, args: tuple = ()) -> None:
+        with self._write_lock:
+            self._writer().execute(sql, args)
 
-    def _write_file(self, rel, path, digest, mtime, pages, chunks, embs) -> None:
-        with self._lock:
-            self._db.execute("BEGIN")
+    def _read_manual(self, path: Path, rel: str, on_page: Callable | None) -> ManualImport:
+        """Read one PDF: page text + OCR (extract_pages), bookmarks, printed labels and the per-page extras.
+        Media files are written as they are made (content-addressed, so a failed import leaves only unused
+        files); their rows are recorded with the rest in the write transaction."""
+        import pymupdf as fitz
+
+        pages: list[Page] = []
+        labels: dict[int, str] = {}
+        extras: dict[int, dict] = {}
+        media_rows: list[tuple] = []
+        try:
+            doc = fitz.open(path)
+        except Exception as e:
+            raise IngestError(f"cannot open {rel}: {e}") from e
+        with doc:
+            for p in extract_pages(path, rel, on_page=on_page):
+                pages.append(p)
+                if 1 <= p.page <= doc.page_count:
+                    pdf_page = doc[p.page - 1]
+                    try:
+                        label = pdf_page.get_label()
+                    except Exception:
+                        label = ""
+                    if label:
+                        labels[p.page] = label
+                    extras[p.page] = self._page_extras(pdf_page, p, media_rows)
             try:
-                for t in ("chunks", "pages", "files"):
-                    self._db.execute(f"DELETE FROM {t} WHERE file=?", (rel,))
-                self._db.executemany(
-                    "INSERT INTO pages VALUES(?,?,?,?,?)",
-                    [(p.file, p.page, p.text, p.diagram_text, int(p.has_images)) for p in pages])
-                self._db.executemany(
-                    "INSERT INTO chunks(file,page,chunk_idx,kind,text,emb) VALUES(?,?,?,?,?,?)",
-                    [(c.file, c.page, c.chunk_idx, c.kind, c.text, embs[j].astype(np.float32).tobytes())
-                     for j, c in enumerate(chunks)])
-                self._db.execute(
-                    "INSERT INTO files VALUES(?,?,?,?,?,?)",
-                    (rel, str(path), digest, mtime, len(pages), datetime.now(timezone.utc).isoformat()))
-                self._db.execute("COMMIT")
+                toc = doc.get_toc(simple=True)
+            except Exception:
+                toc = []
+            sections = toc_sections(toc, len(pages))
+        chunks = [c for p in pages for c in chunk_page(p)]
+        return ManualImport(pages, labels, sections, chunks, extras, media_rows)
+
+    def _page_extras(self, pdf_page, page: Page, media_rows: list[tuple]) -> dict:
+        """Per-page data made at import so no PDF is opened at question time (filled in by Task 4)."""
+        return {}
+
+    def _clear_source(self, conn: sqlite3.Connection, sid: int, fitments: bool) -> None:
+        """Delete everything derived from source `sid` (the source row stays, so its id and evidence ids do)."""
+        if vec_loaded(conn) and _vec_table_exists(conn):
+            conn.execute("DELETE FROM chunks_vec WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?)", (sid,))
+        conn.execute("DELETE FROM codes WHERE source_id=?", (sid,))
+        if fitments:
+            conn.execute("DELETE FROM fitments WHERE target='source' AND target_id=?", (sid,))
+        for t in ("chunks", "legend_items", "specs", "tables_", "procedures", "figures", "sections", "pages"):
+            conn.execute(f"DELETE FROM {t} WHERE source_id=?", (sid,))
+
+    def _delete_source(self, rel: str) -> None:
+        conn = self._writer()
+        with self._write_lock:
+            r = conn.execute("SELECT id FROM sources WHERE key=?", (rel,)).fetchone()
+            if r is None:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._clear_source(conn, r[0], fitments=True)
+                conn.execute("DELETE FROM sources WHERE id=?", (r[0],))
+                conn.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                conn.execute("ROLLBACK")
                 raise
-            finally:
-                self._drop_cache()
+
+    def _insert_chunks(self, conn: sqlite3.Connection, sid: int, chunks: list[Chunk], embs: np.ndarray,
+                       section_ids: list[int | None]) -> None:
+        with_vec = vec_loaded(conn) and _vec_table_exists(conn)
+        for j, c in enumerate(chunks):
+            emb = embs[j].astype(np.float32).tobytes()  # IndexError when the embedder returned too few vectors
+            cid = conn.execute(
+                "INSERT INTO chunks(source_id, kind, page, section_id, chunk_idx, text, emb) VALUES(?,?,?,?,?,?,?)",
+                (sid, c.kind, c.page, section_ids[j], c.chunk_idx, c.text, emb)).lastrowid
+            if with_vec:
+                conn.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES(?,?)", (cid, emb))
+            for code, kind in extract_codes(c.text):
+                conn.execute("INSERT INTO codes(code, kind, target, target_id, source_id) VALUES(?,?,?,?,?)",
+                             (code, kind, "chunk", cid, sid))
+
+    def _write_manual(self, rel: str, path: Path, digest: str, mtime: float, imp: ManualImport, embs,
+                      fitment) -> int:
+        conn = self._writer()
+        now = datetime.now(timezone.utc).isoformat()
+        rows = fitment_rows(fitment)
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                r = conn.execute("SELECT id FROM sources WHERE key=?", (rel,)).fetchone()
+                if r is not None:
+                    sid = r[0]
+                    self._clear_source(conn, sid, fitments=fitment is not None)
+                    conn.execute("UPDATE sources SET title=?, origin=?, sha256=?, mtime=?, pages=?, indexed_at=?, "
+                                 "status='ok' WHERE id=?", (Path(rel).stem, str(path), digest, mtime,
+                                                            len(imp.pages), now, sid))
+                else:
+                    sid = conn.execute(
+                        "INSERT INTO sources(kind, key, title, tier, origin, sha256, mtime, pages, added_at, "
+                        "indexed_at) VALUES('manual',?,?,'manual',?,?,?,?,?,?)",
+                        (rel, Path(rel).stem, str(path), digest, mtime, len(imp.pages), now, now)).lastrowid
+                conn.executemany("INSERT OR IGNORE INTO media(sha256, root, ext, mime, kind, bytes, width, height, "
+                                 "added_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                                 [(sha, root, ext, _MIME.get(ext, "application/octet-stream"), kind, size, w, h, now)
+                                  for sha, root, ext, kind, size, w, h in imp.media])
+                conn.executemany(
+                    "INSERT INTO pages(source_id, page, label, text, diagram_text, has_images) VALUES(?,?,?,?,?,?)",
+                    [(sid, p.page, imp.labels.get(p.page), p.text, p.diagram_text, int(p.has_images))
+                     for p in imp.pages])
+                sec_ids: list[int] = []
+                for parent, lv, title, a, b in imp.sections:
+                    sec_ids.append(conn.execute(
+                        "INSERT INTO sections(source_id, parent_id, level, title, page_from, page_to) "
+                        "VALUES(?,?,?,?,?,?)", (sid, sec_ids[parent] if parent >= 0 else None, lv, title, a, b)
+                    ).lastrowid)
+                page_sec = {p.page: section_for_page(imp.sections, p.page) for p in imp.pages}
+                section_ids = [sec_ids[page_sec[c.page]] if page_sec.get(c.page, -1) >= 0 else None
+                               for c in imp.chunks]
+                self._insert_chunks(conn, sid, imp.chunks, embs, section_ids)
+                self._write_extras(conn, sid, imp, sec_ids, page_sec)
+                for f in rows:
+                    conn.execute("INSERT INTO fitments(target, target_id, make, model, model_code, year_from, "
+                                 "year_to, engine, gearbox, market) VALUES('source',?,?,?,?,?,?,?,?,?)",
+                                 (sid, f.make, f.model, f.model_code, f.year_from, f.year_to, f.engine, f.gearbox,
+                                  f.market))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return sid
+
+    def _write_extras(self, conn, sid: int, imp: ManualImport, sec_ids: list[int], page_sec: dict) -> None:
+        """Rows from the per-page extras (filled in by Task 4)."""
 
     # -- search -----------------------------------------------------------
 
-    def _load(self):
-        """The search cache, built on first use. Only the SELECT holds the database lock: building the
-        vector matrix and BM25 over every chunk takes seconds on a big library, and the UI's status calls
-        (stats, page counts) must not wait for it. Never call this while holding self._lock."""
-        with self._build_lock:
-            with self._lock:
-                if self._cache is not None:
-                    return self._cache
-                gen = self._cache_gen
-                rows = self._db.execute("SELECT file, page, kind, text, emb FROM chunks ORDER BY id").fetchall()
-            if not rows:
-                built = ([], None, None)
-            else:
-                from rank_bm25 import BM25Okapi
-
-                matrix = np.vstack([np.frombuffer(r[4], dtype=np.float32) for r in rows])
-                bm25 = BM25Okapi([_tokens(r[3]) or ["\0"] for r in rows])
-                built = (rows, matrix, bm25)
-            with self._lock:
-                if self._cache_gen == gen:  # no index change while building: keep it
-                    self._cache = built
-            return built  # consistent with the rows read above, even when an index change made it stale
-
     def warm(self) -> int:
-        """Build the search cache and load the embedding model now (after any running index_folder(),
-        which would drop the cache again), so the first question doesn't pay for them. Returns the
-        number of chunks cached."""
+        """Load the embedding model and touch the indexes now (after any running index_folder()), so the
+        first question doesn't pay for them. Returns the number of chunks."""
         with self._index_lock:
             pass
-        rows, _, _ = self._load()
-        if rows:
-            self.embedder.embed_query("warm up")
-        return len(rows)
+        with self._search_lock:
+            n = self._sdb.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        if n:
+            self.search("warm up")
+        return n
 
-    def search(self, query: str, k: int = 8) -> list[Hit]:
-        rows, matrix, bm25 = self._load()  # takes the locks it needs (not self._lock while building)
-        if not rows or not query.strip():
+    def _vec_candidates(self, qv: np.ndarray, n: int) -> list[int]:
+        """Chunk ids nearest to `qv`: sqlite-vec KNN, or numpy over the stored embeddings in batches of 4,096
+        (never every row at once) when the extension isn't loaded."""
+        q = qv.astype(np.float32)
+        if self.vec and _vec_table_exists(self._sdb):
+            try:
+                return [r[0] for r in self._sdb.execute(
+                    "SELECT rowid FROM chunks_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                    (q.tobytes(), n))]
+            except sqlite3.Error:
+                pass
+        best_ids = np.zeros(0, dtype=np.int64)
+        best_sc = np.zeros(0, dtype=np.float32)
+        last = 0
+        while True:
+            rows = self._sdb.execute("SELECT id, emb FROM chunks WHERE id>? AND emb IS NOT NULL ORDER BY id LIMIT 4096",
+                                     (last,)).fetchall()
+            if not rows:
+                break
+            last = rows[-1][0]
+            ids = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
+            mat = np.frombuffer(b"".join(r[1] for r in rows), dtype=np.float32).reshape(len(rows), -1)
+            sc = mat @ q
+            best_ids, best_sc = np.concatenate([best_ids, ids]), np.concatenate([best_sc, sc])
+            if len(best_sc) > n:
+                keep = np.argpartition(-best_sc, n - 1)[:n]
+                best_ids, best_sc = best_ids[keep], best_sc[keep]
+        order = np.argsort(-best_sc, kind="stable")
+        return [int(best_ids[i]) for i in order[:n]]
+
+    def search(self, query: str, k: int = 8, kinds: list[str] | None = None, tiers: list[str] | None = None,
+               vehicle: dict | None = None) -> list[Hit]:
+        """Hybrid search: exact codes first (P0300, G341, part numbers), then FTS5 bm25 and the vector index
+        fused with RRF; filtered by chunk kind, source tier and the vehicle's fitment; one hit per page."""
+        if not query or not query.strip():
             return []
-        q = _tokens(query)
+        with self._search_lock:
+            if self._sdb.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is None:
+                return []
+        qv = self.embedder.embed_query(query)
+        filtered = bool(kinds or tiers or vehicle)
+        n = 100 if filtered else CANDIDATES
         fused: dict[int, float] = {}
-        if q:
-            scores = bm25.get_scores(q)
-            order = [int(i) for i in np.argsort(-scores)[:CANDIDATES] if scores[i] > 0]
-            for rank, i in enumerate(order, 1):
-                fused[i] = fused.get(i, 0.0) + 1.0 / (RRF_K + rank)
-        sims = matrix @ self.embedder.embed_query(query)
-        for rank, i in enumerate(np.argsort(-sims)[:CANDIDATES], 1):
-            fused[int(i)] = fused.get(int(i), 0.0) + 1.0 / (RRF_K + rank)
-        best: dict[tuple[str, int], tuple[int, float]] = {}
-        for i, sc in sorted(fused.items(), key=lambda kv: -kv[1]):
-            best.setdefault((rows[i][0], rows[i][1]), (i, sc))
+        with self._search_lock:
+            codes = _query_codes(query)
+            if codes:
+                marks = ",".join("?" * len(codes))
+                for (cid,) in self._sdb.execute(
+                        f"SELECT DISTINCT target_id FROM codes WHERE target='chunk' AND code IN ({marks})", codes):
+                    fused[cid] = fused.get(cid, 0.0) + 1.0  # an exact code outranks any fused score (< 0.04)
+            fq = _fts_query(query)
+            if fq:
+                try:
+                    ids = [r[0] for r in self._sdb.execute(
+                        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?", (fq, n))]
+                except sqlite3.Error:
+                    ids = []
+                for rank, cid in enumerate(ids, 1):
+                    fused[cid] = fused.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+            for rank, cid in enumerate(self._vec_candidates(qv, n), 1):
+                fused[cid] = fused.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+            if not fused:
+                return []
+            ids = list(fused)
+            rows = {}
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                for r in self._sdb.execute(
+                        "SELECT c.id, c.source_id, c.page, c.kind, c.text, c.segment_id, s.key, s.title, s.tier, "
+                        "o.name FROM chunks c JOIN sources s ON s.id=c.source_id LEFT JOIN owners o ON o.id=s.owner_id "
+                        f"WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
+                    rows[r[0]] = r
+            fits: dict[int, list[dict]] = {}
+            if vehicle:
+                for sid in {r[1] for r in rows.values()}:
+                    fits[sid] = [dict(zip(FITMENT_FIELDS, f)) for f in self._sdb.execute(
+                        f"SELECT {', '.join(FITMENT_FIELDS)} FROM fitments WHERE target='source' AND target_id=?",
+                        (sid,))]
+        best: dict[tuple, tuple[tuple, float]] = {}
+        for cid, sc in sorted(fused.items(), key=lambda kv: -kv[1]):
+            r = rows.get(cid)
+            if r is None:  # a stale vector (the store was written without the extension)
+                continue
+            if kinds and r[3] not in kinds:
+                continue
+            if tiers and r[8] not in tiers:
+                continue
+            if vehicle and not fitment_matches(fits.get(r[1], []), vehicle):
+                continue
+            best.setdefault((r[1], r[2], r[5]), (r, sc))
         hits = []
-        for rank, (i, sc) in enumerate(list(best.values())[:k], 1):
-            f, page, kind, text, _ = rows[i]
-            hits.append(Hit(rank, f, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc))
+        for rank, (r, sc) in enumerate(list(best.values())[:k], 1):
+            _cid, sid, page, kind, text, seg, key, title, tier, owner = r
+            hits.append(Hit(rank, key, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc,
+                            evidence_id=f"pg:{sid}:{page}" if page is not None else f"seg:{seg}@0",
+                            source_title=title or key, tier=tier, owner=owner or "",
+                            attribution=f"{owner}" if owner else ""))
         return hits
 
     # -- lookups ----------------------------------------------------------
 
     def page_text(self, file: str, page: int) -> tuple[str, str]:
         with self._lock:
-            r = self._db.execute("SELECT text, diagram_text FROM pages WHERE file=? AND page=?", (file, page)).fetchone()
+            r = self._db.execute("SELECT p.text, p.diagram_text FROM pages p JOIN sources s ON s.id=p.source_id "
+                                 "WHERE s.key=? AND p.page=?", (file, page)).fetchone()
         if r is None:
             raise KeyError((file, page))
         return r[0], r[1]
 
     def page_counts(self) -> dict[str, int]:
         with self._lock:
-            return dict(self._db.execute("SELECT file, pages FROM files ORDER BY file").fetchall())
+            return dict(self._db.execute(
+                "SELECT key, pages FROM sources WHERE kind='manual' AND status='ok' ORDER BY key").fetchall())
 
     def diagram_pages(self, file: str) -> set[int]:
         with self._lock:
-            rows = self._db.execute("SELECT page FROM pages WHERE file=? AND diagram_text<>''", (file,)).fetchall()
+            rows = self._db.execute("SELECT p.page FROM pages p JOIN sources s ON s.id=p.source_id "
+                                    "WHERE s.key=? AND p.diagram_text<>''", (file,)).fetchall()
         return {r[0] for r in rows}
 
     def pdf_path(self, file: str) -> Path:
         with self._lock:
-            r = self._db.execute("SELECT path FROM files WHERE file=?", (file,)).fetchone()
+            r = self._db.execute("SELECT origin FROM sources WHERE key=? AND kind='manual'", (file,)).fetchone()
         if r is None:
             raise KeyError(file)
         return Path(r[0])
@@ -757,20 +1063,46 @@ class Library:
         """Indexed manuals for the Library screen: pages, pages with diagrams (OCR text), when indexed."""
         with self._lock:
             rows = self._db.execute(
-                "SELECT f.file, f.pages, f.indexed_at, (SELECT COUNT(*) FROM pages p WHERE p.file=f.file AND "
-                "p.diagram_text<>'') FROM files f ORDER BY f.file").fetchall()
+                "SELECT s.key, s.pages, s.indexed_at, (SELECT COUNT(*) FROM pages p WHERE p.source_id=s.id AND "
+                "p.diagram_text<>'') FROM sources s WHERE s.kind='manual' ORDER BY s.key").fetchall()
         return [{"file": r[0], "pages": r[1], "indexed": r[2], "diagram_pages": r[3]} for r in rows]
 
     def stats(self) -> dict:
         with self._lock:
             q = lambda sql: self._db.execute(sql).fetchone()[0]  # noqa: E731
             return {
-                "files": q("SELECT COUNT(*) FROM files"),
+                "files": q("SELECT COUNT(*) FROM sources WHERE kind='manual'"),
                 "pages": q("SELECT COUNT(*) FROM pages"),
                 "chunks": q("SELECT COUNT(*) FROM chunks"),
                 "ocr_pages": q("SELECT COUNT(*) FROM pages WHERE diagram_text<>''"),
-                "last_indexed": q("SELECT MAX(indexed_at) FROM files"),
+                "last_indexed": q("SELECT MAX(indexed_at) FROM sources WHERE kind='manual'"),
             }
+
+
+def migrate_index_db(old: Path, lib: "Library") -> int:
+    """Task 6 fills this in. Returns the number of manuals migrated."""
+    return 0
+
+
+# ---- codes found in text (P1 Task 4 refines) ----
+_DTC_RE = re.compile(r"\b([PBCU][0-3][0-9A-F]{3})\b")
+_PART_CODE_RE = re.compile(r"-\s?([A-Z]{1,2}\d{1,4}[A-Z]?)\s?-")
+_PART_NO_RE = re.compile(r"\b\d[A-Z0-9]{2}[ .-]?\d{3}[ .-]?\d{3}(?:[ .-]?[A-Z]{1,3})?\b")
+
+
+def extract_codes(text: str) -> list[tuple[str, str]]:
+    """Codes that tokenizers and embeddings handle badly, normalised (upper case, no spaces/dashes):
+    fault codes (P0300), VW part codes printed between dashes (-G341-), part numbers (5Q0 615 424)."""
+    out: list[tuple[str, str]] = []
+    for m in _DTC_RE.finditer(text or ""):
+        out.append((m.group(1), "dtc"))
+    for m in _PART_CODE_RE.finditer(text or ""):
+        out.append((m.group(1), "part_code"))
+    for m in _PART_NO_RE.finditer(text or ""):
+        code = re.sub(r"[ .-]", "", m.group(0))
+        if any(c.isalpha() for c in code):  # a run of digits is a measurement or a date, not a part number
+            out.append((code, "part_no"))
+    return list(dict.fromkeys(out))
 
 
 # ===== STORE =====
@@ -987,19 +1319,30 @@ def sync_vectors(conn: sqlite3.Connection, batch: int = 4096) -> int:
     return written
 
 
+def connect_store(path: Path) -> tuple[sqlite3.Connection, bool]:
+    """Another connection to an existing store (readers and the writer each get their own, so a reader never
+    waits for an import and sees the last committed state). Returns (connection, sqlite-vec loaded)."""
+    conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=30000")
+        has_vec = _load_vec(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn, has_vec
+
+
 def open_store(path: Path) -> sqlite3.Connection:
     """Open (and create or upgrade) the knowledge store at `path`: WAL, foreign keys on, every schema-v1 table,
     FTS5 indexes kept in step with `chunks` by triggers, and the vector table when sqlite-vec loads.
     Reopening is a no-op. Autocommit mode: callers BEGIN/COMMIT their own transactions."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
+    conn, has_vec = connect_store(path)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=30000")
-        has_vec = _load_vec(conn)
         conn.executescript(_STORE_SCHEMA)
         got = dict(conn.execute("SELECT key, value FROM meta").fetchall())
         version = int(got.get("schema_version") or STORE_SCHEMA_VERSION)
@@ -6679,7 +7022,7 @@ def _startup_log(msg: str) -> None:
 
 
 PREWARM_MODULES = ("litellm", "smolagents", "fastembed", "onnxruntime", "rapidocr_onnxruntime", "pymupdf", "PIL.Image",
-                   "rank_bm25", "keyring", "webview")
+                   "sqlite_vec", "keyring", "webview")
 
 
 def _prewarm() -> int:

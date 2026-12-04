@@ -3,7 +3,7 @@ rapidocr-onnxruntime==1.4.4
 pillow>=10.0
 numpy>=1.26
 fastembed>=0.4
-rank-bm25>=0.2.2
+sqlite-vec==0.1.9
 smolagents[litellm]>=1.26
 keyring>=24
 requests>=2.31
