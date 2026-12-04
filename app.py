@@ -55,7 +55,7 @@ PRESETS: dict[str, tuple[str, str]] = {  # name -> (thorough model, quick model)
 
 
 MONITOR_ITEMS = ("gpu", "vram", "cpu", "ram")  # the monitor pill's donuts: GPU load and VRAM per ticked GPU, CPU, RAM
-MONITOR_DEFAULT = ("vram",)
+MONITOR_DEFAULT = ("cpu", "ram", "gpu", "vram")  # owner, 2026-12-04: CPU, RAM, then load + VRAM per GPU
 
 
 @dataclass
@@ -11277,7 +11277,9 @@ class Server:
                             since = float((q.get("since") or ["0"])[0])
                         except ValueError:
                             since = 0.0
-                        return self._json({"meter": server.perf.meter.read(since), **server.perf.status()})
+                        active = server.perf.busy or any(r.busy for r in list(server.chats.runs.values()))
+                        return self._json({"meter": server.perf.meter.read(since), **server.perf.status(),
+                                           "active": active})  # the monitor's state icon: green while anything runs
                     if url.path == "/api/perf/status":
                         return self._json(server.perf.status())
                     if url.path == "/api/perf/runs":

@@ -521,12 +521,21 @@ a.cite:hover{text-decoration-style:solid}
 .pill.mon .chev{width:15px;height:15px;color:var(--mute);transition:transform .15s}
 .pill.mon[aria-expanded=true] .chev{transform:rotate(180deg)}
 .pill.mon.hasd .ptxt{display:none}
-.mond{display:flex;gap:10px;align-items:center}
-.mong{display:inline-flex;align-items:center;gap:3px}
-.mong small{font-size:9.5px;letter-spacing:.06em;color:var(--mute);margin-right:2px;writing-mode:vertical-rl;transform:rotate(180deg);line-height:1}
+.mond{display:flex;gap:12px;align-items:flex-start}
+.mong{display:inline-flex;align-items:flex-start;gap:5px}
+.mong+.mong{padding-left:12px;border-left:1px solid var(--line)}
+.mdi{display:inline-flex;flex-direction:column;align-items:center;gap:1px}
+.mdl{font:700 9px/1 Barlow,system-ui,sans-serif;letter-spacing:.05em;text-transform:uppercase;color:color-mix(in srgb,var(--ink) 82%,transparent);-webkit-font-smoothing:antialiased;white-space:nowrap}
 .donut{position:relative;display:inline-grid;place-items:center;flex:none}
-.donut svg{position:absolute;inset:0}
-.donut b{position:relative;font-family:"JetBrains Mono",ui-monospace,monospace;font-weight:700;color:var(--ink);letter-spacing:-.03em}
+.donut svg{position:absolute;inset:0;overflow:visible}
+.dtrack{stroke:color-mix(in srgb,var(--mute) 26%,transparent)}
+.darc{transition:stroke-dasharray .8s cubic-bezier(.3,.7,.3,1),stroke .8s ease,filter .9s ease}
+.donut b{position:relative;font-family:"JetBrains Mono",ui-monospace,monospace;font-weight:700;color:var(--ink);letter-spacing:-.04em;line-height:1;display:inline-flex;align-items:baseline}
+.donut b small{font-size:.58em;font-weight:700;margin-left:.5px;opacity:.8}
+.monst{position:relative;display:inline-block;width:22px;height:16px;flex:none;transition:filter .3s}
+.monst i{position:absolute;left:0;top:0;width:4px;height:4px;border-radius:50%;background:rgb(214,54,54)}
+.pill.mon{min-height:46px;padding:4px 10px 4px 10px}
+@media (prefers-reduced-motion:reduce){.darc{transition:none}}
 .pop{width:min(470px,calc(100vw - 32px));padding:0;max-height:calc(100vh - 70px);overflow:auto}
 .monp{display:flex;flex-direction:column;gap:10px;padding:14px}
 .mph{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap}

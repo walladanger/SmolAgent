@@ -301,41 +301,78 @@ const askBox=(title,text,value,ok='OK')=>new Promise(res=>{const d=$('#askD');if
   $('#askT').textContent=title;$('#askP').textContent=text||'';$('#askP').hidden=!text;const inp=$('#askI');inp.hidden=value==null;inp.value=value||'';$('#askOk').textContent=ok;
   d.onclose=()=>res(d.returnValue==='ok'?(value==null?true:inp.value.trim()):null);d.returnValue='';d.showModal();if(value!=null){inp.focus();inp.select()}});
 // ---- the monitor pill (top right) and its panel: donuts with the number inside, verbose detail below ----
-const MON={hist:[],last:null,since:0};
-const tone=p=>p>=90?'var(--bad)':p>=70?'var(--warn)':'var(--ok)';
-const donut=(pct,size,label,num)=>{const r=size/2-(size>40?5:3),c=2*Math.PI*r,v=pct==null?0:Math.max(0,Math.min(100,pct)),sw=size>40?6:3.4;
-  return `<span class="donut" style="width:${size}px;height:${size}px" title="${esc(label)}: ${pct==null?'–':Math.round(pct)+' %'}"><svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}"><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="color-mix(in srgb,var(--mute) 22%,transparent)" stroke-width="${sw}"/><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="${pct==null?'transparent':tone(v)}" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${(c*v/100).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 ${size/2} ${size/2})" style="transition:stroke-dasharray .6s ease"/></svg><b style="font-size:${size>40?Math.round(size*.26):Math.round(size*.36)}px">${num!=null?num:pct==null?'–':Math.round(pct)}</b></span>`};
+const MON={hist:[],last:null,since:0,active:false};
+// Donut colour: green at 0, sliding smoothly through yellow and orange to red at 100 (owner, 2026-12-04).
+const heatH=p=>120*(1-Math.max(0,Math.min(100,p||0))/100);
+const heat=p=>`hsl(${heatH(p).toFixed(1)} 72% ${(43-5*Math.sin(Math.PI*Math.max(0,Math.min(100,p||0))/100)).toFixed(1)}%)`;
+// Glow: nothing up to 25 %, then it fades in, slowly at first and faster toward 100 % (exponential).
+const glowS=p=>{const x=Math.max(0,Math.min(1,((p||0)-25)/75));return x?(Math.exp(3.4*x)-1)/(Math.exp(3.4)-1):0};
+const glowOf=(p,size)=>{const s=glowS(p);if(!s)return 'drop-shadow(0 0 0px transparent)';const r=(size/32)*(.4+7.5*s);return `drop-shadow(0 0 ${r.toFixed(2)}px hsl(${heatH(p).toFixed(1)} 95% 52% / ${(.1+.8*s).toFixed(3)}))`};
+// A donut in the style of the owner's example: grey track, a solid band, the percentage inside (RAM and VRAM
+// too: used of the total; the GB are in the tooltip). o.cap puts a label under it.
+const donut=(pct,size,label,o={})=>{const sw=size*(size>40?.13:.155),r=size/2-sw/2-1,c=2*Math.PI*r,v=pct==null?0:Math.max(0,Math.min(100,pct));
+  const num=o.num!=null?o.num:pct==null?'–':Math.round(v),unit=pct==null?'':(o.unit!=null?o.unit:'%'),fs=size>40?Math.round(size*.25):Math.round(size*.31);
+  const d=`<span class="donut" style="width:${size}px;height:${size}px" title="${esc(label)}: ${o.tip||(pct==null?'–':Math.round(v)+' %')}"><svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}"><circle class="dtrack" cx="${size/2}" cy="${size/2}" r="${r.toFixed(2)}" fill="none" stroke-width="${sw.toFixed(2)}"/><circle class="darc" cx="${size/2}" cy="${size/2}" r="${r.toFixed(2)}" fill="none" stroke-width="${sw.toFixed(2)}" transform="rotate(-90 ${size/2} ${size/2})" style="stroke:${pct==null?'transparent':heat(v)};stroke-dasharray:${(c*v/100).toFixed(2)}px ${c.toFixed(2)}px;filter:${glowOf(pct==null?0:v,size)}"/></svg><b style="font-size:${fs}px">${num}<small>${unit}</small></b></span>`;
+  return o.cap?`<span class="mdi">${d}<small class="mdl">${esc(o.cap)}</small></span>`:d};
+const gbn=mb=>mb==null?'–':mb>=10240?String(Math.round(mb/1024)):(mb/1024).toFixed(1);
+// Update a container in place: same elements, new attributes and text, so the CSS transitions on the donuts
+// (band length, colour, glow) run smoothly instead of the whole thing being redrawn every second.
+const morphKids=(a,b)=>{const ac=[...a.childNodes],bc=[...b.childNodes];for(let i=0;i<Math.max(ac.length,bc.length);i++){if(i>=bc.length)ac[i].remove();else if(i>=ac.length)a.appendChild(bc[i]);else morphNode(ac[i],bc[i])}};
+const morphNode=(a,b)=>{if(a.nodeType!==b.nodeType||a.nodeName!==b.nodeName){a.replaceWith(b);return}if(a.nodeType===3||a.nodeType===8){if(a.nodeValue!==b.nodeValue)a.nodeValue=b.nodeValue;return}if(a.nodeType!==1)return;
+  for(const at of [...a.attributes])if(!b.hasAttribute(at.name))a.removeAttribute(at.name);for(const at of [...b.attributes])if(a.getAttribute(at.name)!==at.value)a.setAttribute(at.name,at.value);morphKids(a,b)};
+const morphHtml=(el,html)=>{const t=document.createElement('template');t.innerHTML=html;if(!el.firstChild){el.appendChild(t.content);return}morphKids(el,t.content)};
 const monGpus=s=>{const on=new Set((S.gpus||[]).filter(g=>g.on).map(g=>g.id));const gs=(s&&s.gpus)||[];return S.cpu?[]:gs.filter(g=>!on.size||on.has(g.uuid))};
-const monItems=()=>S.monItems||['vram'];
-const pillDonuts=()=>{const s=MON.last,out=[];if(!s)return '';const gs=monGpus(s);
-  for(const k of monItems()){if(k==='gpu'&&gs.length)out.push(`<span class="mong"><small>GPU</small>${gs.map(g=>donut(g.util,26,`GPU ${g.index+1} load`)).join('')}</span>`);
-    if(k==='vram'&&gs.length)out.push(`<span class="mong"><small>VRAM</small>${gs.map(g=>donut(g.total_mb?100*g.used_mb/g.total_mb:null,26,`GPU ${g.index+1} VRAM`)).join('')}</span>`);
-    if(k==='cpu')out.push(`<span class="mong"><small>CPU</small>${donut(s.cpu_pct,26,'CPU')}</span>`);
-    if(k==='ram')out.push(`<span class="mong"><small>RAM</small>${donut(s.ram_total_mb?100*s.ram_used_mb/s.ram_total_mb:null,26,'RAM')}</span>`)}
-  if(!out.length&&!gs.length&&monItems().every(k=>k==='gpu'||k==='vram'))out.push(`<span class="mong"><small>CPU</small>${donut(s.cpu_pct,26,'CPU')}</span>`);return out.join('')};
+const monItems=()=>S.monItems||['cpu','ram','gpu','vram'];
+// The pill: CPU, RAM, then two donuts per graphics card (load, VRAM), each with its label.
+const pillDonuts=()=>{const s=MON.last,out=[];if(!s)return '';const gs=monGpus(s),on=new Set(monItems()),many=gs.length>1;
+  if(on.has('cpu'))out.push(`<span class="mong">${donut(s.cpu_pct,32,'CPU',{cap:'CPU'})}</span>`);
+  if(on.has('ram'))out.push(`<span class="mong">${donut(s.ram_total_mb?100*s.ram_used_mb/s.ram_total_mb:null,32,'RAM',{cap:'RAM',tip:`${gbn(s.ram_used_mb)} of ${gbn(s.ram_total_mb)} GB`})}</span>`);
+  for(const g of gs){const n=many?String(g.index+1):'',parts=[];
+    if(on.has('gpu'))parts.push(donut(g.util,32,`GPU ${g.index+1} load`,{cap:'GPU'+n}));
+    if(on.has('vram'))parts.push(donut(g.total_mb?100*g.used_mb/g.total_mb:null,32,`GPU ${g.index+1} VRAM`,{cap:'VRAM'+n,tip:`${gbn(g.used_mb)} of ${gbn(g.total_mb)} GB`}));
+    if(parts.length)out.push(`<span class="mong">${parts.join('')}</span>`)}
+  if(!out.length)out.push(`<span class="mong">${donut(s.cpu_pct,32,'CPU',{cap:'CPU'})}</span>`);return out.join('')};
 const spark=(vals,max,w=150,h=26,color='var(--acc)')=>{vals=vals.filter(v=>v!=null);if(vals.length<2)return `<svg class="spark" width="${w}" height="${h}"></svg>`;const n=vals.length,pts=vals.map((v,k)=>`${(k/(n-1)*w).toFixed(1)},${(h-1-Math.min(1,v/max)*(h-2)).toFixed(1)}`).join(' ');
   return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><polyline points="0,${h} ${pts} ${w},${h}" fill="color-mix(in srgb,${color} 14%,transparent)" stroke="none"/><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`};
 const gb=mb=>mb==null?'–':(mb/1024).toFixed(1);
 const renderPop=()=>{const s=MON.last,H=MON.hist.slice(-90),gs=monGpus(s),busy=S.busy,w=S.msgs.find(m=>m.who==='work');
-  const act=busy?`<span class="mpdot busy"></span><b>${esc(typeof busy==='string'?busy.replace('…',''):'Working')}</b>${w?` · ${esc(w.role)}${w.model?' · <code>'+esc(w.model)+'</code>':''} · ${fmtS(w.t)}${w.meter?` · ${w.meter.calls} tool call${w.meter.calls===1?'':'s'}`:''}`:''}`:`<span class="mpdot"></span>Idle`;
+  const act=busy||MON.active?`<span class="mpdot busy"></span><b>${esc(typeof busy==='string'?busy.replace('…',''):'Working')}</b>${w?` · ${esc(w.role)}${w.model?' · <code>'+esc(w.model)+'</code>':''} · ${fmtS(w.t)}${w.meter?` · ${w.meter.calls} tool call${w.meter.calls===1?'':'s'}`:''}`:''}`:`<span class="mpdot"></span>Idle`;
   const gpuCard=g=>{const vr=g.total_mb?100*g.used_mb/g.total_mb:null,hs=H.map(x=>(x.gpus||[]).find(y=>y.uuid===g.uuid)).filter(Boolean),name=String(g.name||'GPU').replace('NVIDIA GeForce ','');
     return `<div class="mcard"><div class="mrow">${donut(g.util,58,'Load')}<div class="mmain"><div class="mname"><b>${esc(name)}</b><span>GPU ${g.index+1}</span></div>
-      <div class="mbarw"><span>VRAM</span><i class="mbig"><b style="width:${(vr||0).toFixed(1)}%;background:${tone(vr||0)}"></b></i><span class="mnum">${gb(g.used_mb)} / ${gb(g.total_mb)} GB</span></div>
+      <div class="mbarw"><span>VRAM</span><i class="mbig"><b style="width:${(vr||0).toFixed(1)}%;background:${heat(vr||0)}"></b></i><span class="mnum">${gb(g.used_mb)} / ${gb(g.total_mb)} GB</span></div>
       <div class="mstats"><span title="Temperature"><small>Temp</small><b style="color:${g.temp>=85?'var(--bad)':g.temp>=75?'var(--warn)':'inherit'}">${g.temp??'–'}°C</b></span><span title="Power draw / limit"><small>Power</small><b>${g.power_w!=null?Math.round(g.power_w):'–'}</b>${g.power_limit_w?` / ${Math.round(g.power_limit_w)}`:''} W</span><span title="Core clock / max"><small>Clock</small><b>${g.sm_mhz??'–'}</b>${g.sm_max_mhz?` / ${g.sm_max_mhz}`:''} MHz</span></div></div></div>
       <div class="msparks"><span><small>Load, last ${Math.round(hs.length)} s</small>${spark(hs.map(x=>x.util),100,190,28)}</span><span><small>VRAM</small>${spark(hs.map(x=>x.total_mb?100*x.used_mb/x.total_mb:null),100,190,28,'var(--ok)')}</span></div></div>`};
   const ram=s&&s.ram_total_mb?100*s.ram_used_mb/s.ram_total_mb:null,models=(s&&s.models)||MON.models||[];
-  $('#pop').innerHTML=`<div class="monp"><div class="mph"><b>System monitor</b><span class="mps"><span class="dot${S.status&&!S.status.ok?' bad':''}"></span>${esc(S.status?S.status.text:'Ready')}</span><button class="ghost" type="button" id="popX" aria-label="Close">${ic('x')}</button></div>
+  morphHtml($('#pop'),`<div class="monp"><div class="mph"><b>System monitor</b><span class="mps"><span class="dot${S.status&&!S.status.ok?' bad':''}"></span>${esc(S.status?S.status.text:'Ready')}</span><button class="ghost" type="button" id="popX" aria-label="Close">${ic('x')}</button></div>
   <div class="mact">${act}</div>
   ${gs.length?gs.map(gpuCard).join(''):`<div class="mcard mnone">${S.cpu?'CPU only: GPUs are switched off in Settings → GPUs.':'No NVIDIA GPU found (nvidia-smi not available).'}</div>`}
   <div class="mcard mduo"><div class="mrow">${donut(s&&s.cpu_pct,46,'CPU')}<div class="mmain"><div class="mname"><b>CPU</b><span>${s&&s.cpu_pct!=null?Math.round(s.cpu_pct)+' %':'–'}</span></div>${spark(H.map(x=>x.cpu_pct),100,130,24)}</div></div>
-    <div class="mrow">${donut(ram,46,'RAM')}<div class="mmain"><div class="mname"><b>RAM</b><span>${gb(s&&s.ram_used_mb)} / ${gb(s&&s.ram_total_mb)} GB</span></div>${spark(H.map(x=>x.ram_total_mb?100*x.ram_used_mb/x.ram_total_mb:null),100,130,24,'var(--ok)')}</div></div></div>
+    <div class="mrow">${donut(ram,46,'RAM',{tip:`${gbn(s&&s.ram_used_mb)} of ${gbn(s&&s.ram_total_mb)} GB`})}<div class="mmain"><div class="mname"><b>RAM</b><span>${gb(s&&s.ram_used_mb)} / ${gb(s&&s.ram_total_mb)} GB</span></div>${spark(H.map(x=>x.ram_total_mb?100*x.ram_used_mb/x.ram_total_mb:null),100,130,24,'var(--ok)')}</div></div></div>
   <div class="mcard"><div class="mname"><b>Models in memory</b><span>${S.engine==='builtin'?'Built-in engine':'Your Ollama at '+esc(S.url||'')}</span></div>${models.length?`<ul class="mmods">${models.map(m=>{const g=m.size_gb?m.vram_gb/m.size_gb:0;return `<li><code>${esc(m.name)}</code><span>${m.vram_gb.toFixed(1)} GB · ${g>.99?'GPU':g<.01?'CPU':Math.round(g*100)+' % GPU'}</span></li>`}).join('')}</ul>`:'<p class="mmute">None loaded right now. A model loads when you ask.</p>'}</div>
   ${(S.notices||[]).map((n,i)=>`<div class="note"><p>${esc(n)}</p><button type="button" data-dismiss="${i}">Dismiss</button></div>`).join('')}
-  <div class="mfoot"><button type="button" class="ghost mgear" data-cfg="monitor" title="Monitor settings: which donuts the pill shows">${svgI(IC.gear,15)}</button><span>Updated once a second</span><button type="button" class="ghost" data-cfg="perf">Stress test →</button></div></div>`};
-const renderMon=()=>{const d=$('#monD');if(d)d.innerHTML=pillDonuts();const b=$('#pillBtn');if(b)b.classList.toggle('hasd',!!(d&&d.innerHTML));if($('#pop').classList.contains('on'))renderPop()};
+  <div class="mfoot"><button type="button" class="ghost mgear" data-cfg="monitor" title="Monitor settings: which donuts the pill shows">${svgI(IC.gear,15)}</button><span>Updated once a second</span><button type="button" class="ghost" data-cfg="perf">Stress test →</button></div></div>`)};
+// ---- the monitor's state icon (replaces the status dot): three dots, the working animation's little sibling.
+// Red and still: no model loaded, nothing running. Orange and still: a model is loaded and ready. Green: the app
+// is working; the animation speeds up quickly but smoothly, with a soft glow, and slows down the same way. ----
+const ST={speed:0,phase:0,col:[214,54,54],last:0};
+const ST_COL=[[214,54,54],[240,138,28],[30,170,84]];
+const stState=()=>{const s=MON.last,act=!!S.busy||MON.active,loaded=!!((s&&s.models&&s.models.length)||(MON.models&&MON.models.length));return act?2:loaded?1:0};
+const ST_TIP=['Idle: no model loaded','Ready: a model is loaded','Working'];
+const stFrame=now=>{requestAnimationFrame(stFrame);const el=document.getElementById('monSt');if(!el)return;const dt=ST.last?Math.min(.1,(now-ST.last)/1000):0;ST.last=now;
+  const st=stState(),tgt=st===2?1:0,tau=tgt>ST.speed?.32:.6;ST.speed+=(tgt-ST.speed)*(1-Math.exp(-dt/tau));if(ST.speed<.002&&!tgt)ST.speed=0;
+  const tc=ST_COL[st];ST.col=ST.col.map((v,k)=>v+(tc[k]-v)*(1-Math.exp(-dt/.35)));ST.phase+=dt*ST.speed*1000;
+  const T=ST.phase,t=T%3200,cx=11,cy=8,r=4.6,th=T*.0055,tilt=.35+.65*Math.abs(Math.cos(T*.0016)),
+    ring=i=>{const a=th+i*2*Math.PI/3,z=Math.sin(a);return [cx+r*Math.cos(a),cy+r*z*tilt,.78+.22*(z+1)/2,.55+.45*(z+1)/2]},line=i=>[3.5+i*7.5,11,1,1],
+    ease=p=>p<.5?2*p*p:1-Math.pow(-2*p+2,2)/2,mix=(a,b,p)=>a.map((v,k)=>v+(b[k]-v)*p);
+  const pos=i=>{if(t<1600)return ring(i);if(t<1900)return mix(ring(i),line(i),ease((t-1600)/300));if(t<2350){const on=t-1900-i*150;return on<0?[...line(i).slice(0,2),.4,0]:[...line(i).slice(0,2),1+.4*Math.max(0,1-on/110),1]}
+    if(t<2850)return line(i);return mix(line(i),ring(i),ease((t-2850)/350))};
+  const c=ST.col.map(Math.round),rgb=`rgb(${c})`;[...el.children].forEach((d,i)=>{const [x,y,sc,o]=pos(i);d.style.transform=`translate(${(x-2).toFixed(2)}px,${(y-2).toFixed(2)}px) scale(${sc.toFixed(3)})`;d.style.opacity=o.toFixed(3);d.style.background=rgb});
+  el.style.filter=ST.speed>.01?`drop-shadow(0 0 ${(1.5+3*ST.speed).toFixed(2)}px rgba(${c},${(.65*ST.speed).toFixed(3)}))`:'none';if(el.dataset.st!==String(st)){el.dataset.st=st;el.title=ST_TIP[st];const b=$('#pillBtn');if(b)b.dataset.st=st}};
+requestAnimationFrame(stFrame);
+const renderMon=()=>{const d=$('#monD');if(d)morphHtml(d,pillDonuts());const b=$('#pillBtn');if(b)b.classList.toggle('hasd',!!(d&&d.innerHTML));if($('#pop').classList.contains('on'))renderPop()};
 const monPoll=()=>{if(DEMO){const t=Date.now()/1000,g=(k)=>({index:k,uuid:'demo'+k,name:'NVIDIA GeForce RTX 3090',used_mb:(k?9400:18800)+800*Math.sin(t/7+k),total_mb:24576,util:S.busy?(k?60:88)+8*Math.sin(t+k):4+3*Math.sin(t/3+k),temp:S.busy?68+k*3:41+k,power_w:S.busy?310-k*40:38,power_limit_w:350,sm_mhz:S.busy?1890:420,sm_max_mhz:2100});
     MON.hist.push({t,gpus:[g(0),g(1)],cpu_pct:12+6*Math.sin(t/5),ram_used_mb:21000,ram_total_mb:65536,models:[{name:'qwen3:27b-q4_K_M',vram_gb:18.4,size_gb:18.4}]});MON.hist=MON.hist.slice(-120);MON.last=MON.hist[MON.hist.length-1];renderMon();return}
-  api('/api/perf/live?since='+MON.since).then(r=>{for(const s of r.meter||[]){MON.hist.push(s);MON.since=s.t;if(s.models)MON.models=s.models}MON.hist=MON.hist.slice(-120);const l=MON.hist[MON.hist.length-1];if(l){if(!l.models&&MON.models)l.models=MON.models;MON.last=l}renderMon()}).catch(()=>{})};
+  api('/api/perf/live?since='+MON.since).then(r=>{MON.active=!!r.active;for(const s of r.meter||[]){MON.hist.push(s);MON.since=s.t;if(s.models)MON.models=s.models}MON.hist=MON.hist.slice(-120);const l=MON.hist[MON.hist.length-1];if(l){if(!l.models&&MON.models)l.models=MON.models;MON.last=l}renderMon()}).catch(()=>{})};
 // ---- the Chat menu (under the Chat tab) ----
 const CM={q:'',list:[],open:false,timer:0};
 const chatRow=c=>`<div class="cmrow${c.id===CHAT?' cur':''}" role="menuitem" tabindex="-1" data-open="${c.id}"><span class="cmt">${c.pinned?`<span class="cmpin" title="Pinned">${svgI(IC.pin,12)}</span>`:''}${esc(c.title)}</span><span class="cmd">${new Date(c.updated*1000).toLocaleDateString(undefined,{month:'short',day:'numeric'})}</span>
@@ -438,7 +475,7 @@ stage.addEventListener('wheel',e=>{const bd=e.target.closest('.fpb');if(!bd)retu
 stage.addEventListener('click',e=>{const b=e.target.closest('[data-pz]');if(!b)return;e.stopPropagation();const el=b.closest('.fpop'),t=el.st,v=b.dataset.pz;if(v==='x'){el.remove();return}if(v==='0'){el.st={z:1,x:0,y:0};popT(el,true);return}const bd=el.querySelector('.fpb'),k=v==='+'?1.25:0.8,cx=bd.clientWidth/2,cy=bd.clientHeight/2,nz=Math.min(10,Math.max(.5,t.z*k));t.x=cx-(cx-t.x)*nz/t.z;t.y=cy-(cy-t.y)*nz/t.z;t.z=nz;popT(el,true)},true);
 stage.addEventListener('dblclick',e=>{const el=e.target.closest('.fpop');if(!el)return;e.stopPropagation();el.st={z:1,x:0,y:0};popT(el,true)},true);
 const pageNav=d=>{if(!S.v||S.v.kind==='sk')return;const i=DOCORDER.indexOf(S.v.id),n=DOCORDER[(i+d+DOCORDER.length)%DOCORDER.length];S.v={kind:'pg',id:n,mk:null};drawSheet();fit()};
-const pill=()=>{window.renderGpuSafe&&renderGpuSafe();const cons=S.check.mode==='consensus';const sg=document.querySelector('.modew');if(sg)sg.style.display=cons?'none':'';const ch=document.getElementById('chint');if(ch)ch.textContent=(cons?'Two-model consensus: both models answer every question · ':'')+'Enter sends · Shift+Enter for a new line';const busy=S.busy;$('#pdot').className='dot'+(busy?' busy':'');$('#pdot').classList.toggle('bad',!!(S.status&&!S.status.ok&&!busy));const st=S.status?S.status.text:(S.roles.thorough.prov==='local'&&!mdl(S.roles.thorough.model)?.have?'Thorough model not downloaded':'Ready · both models loaded');$('#ptxt').textContent=st;$('#pillBtn').title='System monitor · '+st;renderMon()};
+const pill=()=>{window.renderGpuSafe&&renderGpuSafe();const cons=S.check.mode==='consensus';const sg=document.querySelector('.modew');if(sg)sg.style.display=cons?'none':'';const ch=document.getElementById('chint');if(ch)ch.textContent=(cons?'Two-model consensus: both models answer every question · ':'')+'Enter sends · Shift+Enter for a new line';const busy=S.busy;const st=S.status?S.status.text:(S.roles.thorough.prov==='local'&&!mdl(S.roles.thorough.model)?.have?'Thorough model not downloaded':'Ready · both models loaded');$('#ptxt').textContent=st;$('#pillBtn').title='System monitor · '+st;renderMon()};
 const route=(q,mode)=>{if(mode==='quick')return 'look';if(mode==='thorough')return /torque|spec|capacity/i.test(q)?'look':/\b[pbcu][0-9a-f]{4}\b|misfir|noise|leak|stall|why|fault|warning light/i.test(q)?'diag':(/brake|pad/i.test(q)?'pads':'howto');
 return /\b[pbcu][0-9a-f]{4}\b|misfir|noise|leak|stall|why|diagnos|fault|warning light/i.test(q)?'diag':/torque|\bspec|capacity|where is|fuse|part number/i.test(q)?'look':/brake|pad/i.test(q)?'pads':'howto'};
 const ask=q=>{if(!DEMO)return realAsk(q);if(S.busy||(!q.trim()&&!S.att.length&&!S.refs.length))return;const att=S.att;S.att=[];renderAtt();const refs=S.refs;S.refs=[];renderRefs();const mode=$('input[name=mode]:checked').value,kind=refs.length?'point':att.length?(att.some(f=>f.url)?'photo':'sheet'):route(q,mode),a=kind==='point'?pointAns(refs,q.trim()):JSON.parse(JSON.stringify(ANS[kind]));if(mode==='thorough'&&kind==='look'){a.role='Thorough';a.model=S.roles.thorough.model;a.think=true;a.secs=9}
