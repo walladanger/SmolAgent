@@ -133,3 +133,79 @@ def test_network_and_synced_paths(tmp_path, monkeypatch):
     with pytest.raises(app.StoreLocationError, match="network"):
         app.check_store_location(app.Path("\\\\nas\\share\\library"))
     app.check_store_location(tmp_path / "local")
+
+
+# ---- Task 6: migration from v0.3's index.db (no OCR, no embedding) ----
+
+def _v03_index(home, folder, embedder):
+    """index.db exactly as v0.3 wrote it."""
+    import datetime
+
+    home.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(home / "index.db")
+    conn.executescript(app._V03_SCHEMA)
+    for pdf in sorted(folder.glob("*.pdf")):
+        pages = list(app.extract_pages(pdf, pdf.name))
+        chunks = [c for p in pages for c in app.chunk_page(p)]
+        embs = embedder.embed_docs([c.text for c in chunks])
+        conn.executemany("INSERT INTO pages VALUES(?,?,?,?,?)",
+                         [(p.file, p.page, p.text, p.diagram_text, int(p.has_images)) for p in pages])
+        conn.executemany("INSERT INTO chunks(file,page,chunk_idx,kind,text,emb) VALUES(?,?,?,?,?,?)",
+                         [(c.file, c.page, c.chunk_idx, c.kind, c.text, embs[j].tobytes()) for j, c in enumerate(chunks)])
+        conn.execute("INSERT INTO files VALUES(?,?,?,?,?,?)",
+                     (pdf.name, str(pdf), app._sha256(pdf), pdf.stat().st_mtime, len(pages),
+                      datetime.datetime.now(datetime.timezone.utc).isoformat()))
+    conn.commit()
+    conn.close()
+
+
+def test_migration_reuses_ocr_and_embeddings(tmp_path, embedder, _sample_pdf, monkeypatch):
+    import shutil
+
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(_sample_pdf, folder / "sample.pdf")
+    home = tmp_path / "home"
+    _v03_index(home, folder, embedder)
+    old = sqlite3.connect(home / "index.db")
+    want_pages = old.execute("SELECT page, text, diagram_text FROM pages ORDER BY page").fetchall()
+    want_chunks = old.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    old.close()
+
+    def boom(*a, **kw):
+        raise AssertionError("migration must not OCR or embed again")
+
+    monkeypatch.setattr(app, "extract_pages", boom)
+    monkeypatch.setattr(app.Embedder, "embed_docs", boom)
+    lib = app.Library(home, embedder)
+    events = []
+    r = lib.index_folder(folder, lambda f, d, t, page=None, pages=None: events.append((d, page)))
+    assert r.added == ["sample.pdf"] and r.skipped == [] and lib.migrated == ["sample.pdf"]
+    sid = lib.source_id("sample.pdf")
+    got = lib._db.execute("SELECT page, text, diagram_text FROM pages WHERE source_id=? ORDER BY page", (sid,)).fetchall()
+    assert got == want_pages
+    assert lib.stats()["chunks"] == want_chunks
+    assert lib._db.execute("SELECT COUNT(*) FROM pages WHERE render_sha IS NOT NULL").fetchone()[0] == 2
+    assert lib._db.execute("SELECT COUNT(*) FROM figures").fetchone()[0] >= 1  # page 2's diagram
+    assert events[:3] == [(0, 0), (0, 1), (0, 2)]  # page progress still reported
+    monkeypatch.undo()
+    assert lib.search("caliper guide bolts")[0].page == 1
+    assert not (home / "index.db").exists() and (home / "index.db.v03").exists()  # retired, kept as a backup
+    assert lib.index_folder(folder).added == []  # nothing to redo
+    lib.close()
+
+
+def test_changed_pdf_is_not_migrated(tmp_path, embedder, _sample_pdf):
+    import shutil
+
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(_sample_pdf, folder / "sample.pdf")
+    home = tmp_path / "home"
+    _v03_index(home, folder, embedder)
+    (folder / "sample.pdf").write_bytes((folder / "sample.pdf").read_bytes() + b"\n%changed\n")
+    lib = app.Library(home, embedder)
+    r = lib.index_folder(folder)
+    assert r.added == ["sample.pdf"] and lib.migrated == []  # read afresh
+    assert (home / "index.db.v03").exists()  # nothing left to take over: retired
+    lib.close()
