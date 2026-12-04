@@ -1770,6 +1770,28 @@ class Library:
 
     # -- lookups ----------------------------------------------------------
 
+    def page_record(self, file: str, page: int) -> dict | None:
+        """What the page and figure services need for one page, from the store: the render's media path, the
+        page meta, text lines with boxes, the figures with their crops. None when the page was imported
+        without extras (then the services fall back to the PDF)."""
+        with self._lock:
+            r = self._db.execute(
+                "SELECT p.source_id, p.render_sha, p.meta_json, p.lines_json, p.text FROM pages p JOIN sources s "
+                "ON s.id=p.source_id WHERE s.key=? AND p.page=?", (file, page)).fetchone()
+            if r is None or not r[1] or not r[2]:
+                return None
+            figs = self._db.execute("SELECT x, y, w, h, code, crop_sha FROM figures WHERE source_id=? AND page=? "
+                                    "ORDER BY idx", (r[0], page)).fetchall()
+            render = self.media.path(r[1], self._db)
+            crops = [self.media.path(f[5], self._db) if f[5] else None for f in figs]
+        return {"source_id": r[0], "render_sha": r[1], "render": render, "meta": json.loads(r[2]),
+                "lines": json.loads(r[3] or "[]"), "text": r[4],
+                "figures": [Figure(f[0], f[1], f[2], f[3], f[4] or "") for f in figs], "crops": crops}
+
+    def media_path(self, sha: str) -> Path:
+        with self._lock:
+            return self.media.path(sha, self._db)
+
     def page_text(self, file: str, page: int) -> tuple[str, str]:
         with self._lock:
             r = self._db.execute("SELECT p.text, p.diagram_text FROM pages p JOIN sources s ON s.id=p.source_id "
@@ -3822,10 +3844,81 @@ class Status:
     text: str
 
 
+def _store_page(library, file: str, page: int) -> dict | None:
+    """The page's store record, or None for a stand-in library or a page imported without extras."""
+    fn = getattr(library, "page_record", None)
+    if fn is None:
+        return None
+    try:
+        return fn(file, page)
+    except (KeyError, OSError, sqlite3.Error):
+        return None
+
+
+class _PageSource:
+    """One manual page for the markup and point-and-ask services: from the store (no PDF opened), or from the
+    PDF for a stand-in library or a page imported before the store kept extras."""
+
+    def __init__(self, library, file: str, page: int) -> None:
+        self.rec = _store_page(library, file, page)
+        self._doc = None
+        if self.rec is None:
+            import pymupdf as fitz
+
+            self._doc = fitz.open(library.pdf_path(file))
+            self.pdf_page = self._doc[page - 1]
+            self.tag = _file_tag(library.pdf_path(file))
+        else:
+            self.tag = self.rec["render_sha"][:12]
+
+    def __enter__(self) -> "_PageSource":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._doc is not None:
+            self._doc.close()
+
+    def figures(self) -> list[Figure]:
+        return list(self.rec["figures"]) if self.rec else figure_boxes(self.pdf_page)
+
+    def legend(self, figs: list[Figure]) -> list[LegendItem]:
+        if self.rec:
+            return [LegendItem(i["n"], i["name"], list(i.get("notes") or []), i.get("torque_nm"))
+                    for i in self.rec["meta"].get("legend", [])]
+        return parse_legend(self.pdf_page, figs)
+
+    def lines(self) -> list[list]:
+        return self.rec["lines"] if self.rec else _page_lines(self.pdf_page)
+
+    def crop(self, i: int, fig: Figure) -> tuple[np.ndarray, bytes, float]:
+        """Greyscale array and PNG of figure `i` at LOCATE_DPI, plus pixels per PDF point."""
+        if self.rec and i < len(self.rec["crops"]) and self.rec["crops"][i] is not None:
+            from PIL import Image
+
+            png = self.rec["crops"][i].read_bytes()
+            gray = np.asarray(Image.open(io.BytesIO(png)).convert("L"))
+            return gray, png, LOCATE_DPI / 72
+        return _figure_crop(self.pdf_page, fig)
+
+
 def render_page(library: "Library", file: str, page: int) -> Path:
-    """PNG of one manual page (zoom 1.5), cached under data_dir()/page_cache."""
+    """PNG of one manual page (zoom 1.5), cached under data_dir()/page_cache. Made from the store's render
+    when there is one (no PDF opened)."""
     cache = data_dir() / "page_cache"
     cache.mkdir(parents=True, exist_ok=True)
+    rec = _store_page(library, file, page)
+    if rec is not None:
+        out = cache / f"{rec['render_sha'][:16]}_z{PAGE_ZOOM}.png"
+        if not out.exists():
+            from PIL import Image
+
+            im = Image.open(rec["render"])
+            scale = PAGE_ZOOM * 72 / PAGE_RENDER_DPI
+            im = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.LANCZOS)
+            tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            im.save(tmp, "PNG")
+            os.replace(tmp, out)
+        return out
     out = cache / f"{hashlib.sha256(file.encode('utf-8')).hexdigest()[:12]}_{page}.png"
     if out.exists():
         return out
@@ -3854,14 +3947,28 @@ def _file_tag(path: Path) -> str:
 
 def render_page_jpeg(library: "Library", file: str, page: int, dpi: int = 200) -> Path:
     """Greyscale JPEG of one manual page at `dpi`, lightly sharpened (line drawings stay crisp when the
-    viewer zooms in). Cached under data_dir()/page_cache; the key includes the PDF's size and mtime."""
-    from PIL import Image, ImageFilter
+    viewer zooms in). From the store's render when there is one; otherwise rendered from the PDF and cached
+    under data_dir()/page_cache (the key includes the PDF's size and mtime)."""
+    from PIL import Image
     import pymupdf as fitz
 
     dpi = max(72, min(int(dpi), 300))
-    pdf = library.pdf_path(file)
     cache = data_dir() / "page_cache"
     cache.mkdir(parents=True, exist_ok=True)
+    rec = _store_page(library, file, page)
+    if rec is not None:  # the render made at import; other sizes are made from it, never from the PDF
+        if dpi == PAGE_RENDER_DPI:
+            return rec["render"]
+        out = cache / f"{rec['render_sha'][:16]}_{dpi}.jpg"
+        if not out.exists():
+            im = Image.open(rec["render"])
+            scale = dpi / PAGE_RENDER_DPI
+            im = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.LANCZOS)
+            tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            im.save(tmp, "JPEG", quality=85, optimize=True)
+            os.replace(tmp, out)
+        return out
+    pdf = library.pdf_path(file)
     out = cache / f"{_file_tag(pdf)}_{page}_{dpi}.jpg"
     if out.exists():
         return out
@@ -3995,9 +4102,12 @@ def parse_legend(pdf_page, figures: list[Figure] | None = None) -> list[LegendIt
 
 def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], list[str]] | None = ocr_png) -> dict:
     """{w, h, title, figures, legend} for one page, coordinates in UNIT_DPI pixels. Cached as JSON next to
-    the renders (computing it OCRs each figure's corner once)."""
+    the renders (computing it OCRs each figure's corner once). The store keeps it from import."""
     import pymupdf as fitz
 
+    rec = _store_page(library, file, page)
+    if rec is not None:
+        return rec["meta"]
     pdf = library.pdf_path(file)
     cache = data_dir() / "page_cache"
     cache.mkdir(parents=True, exist_ok=True)
@@ -4073,12 +4183,25 @@ def find_figure(library: "Library", file: str, part: str, near: int | None = Non
     for h in library.search(part, k=16):  # overview pages just before the step first, then search hits
         if h.file == file and h.page not in pages:
             pages.append(h.page)
-    import pymupdf as fitz
-
     code_re = re.compile(r"\b(?=[A-Z0-9-]*\d)(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{1,5}(?:-[A-Z0-9]{1,4})?\b")
-    with fitz.open(library.pdf_path(file)) as doc:
+    with contextlib.ExitStack() as stack:
+        doc = None
+
+        def page_text(pg: int) -> str:  # the text layer, from the store (the PDF only for a stand-in library)
+            nonlocal doc
+            if hasattr(library, "page_text"):
+                try:
+                    return library.page_text(file, pg)[0]
+                except KeyError:
+                    return ""
+            if doc is None:
+                import pymupdf as fitz
+
+                doc = stack.enter_context(fitz.open(library.pdf_path(file)))
+            return doc[pg - 1].get_text()
+
         def codes(pg: int) -> list[str]:  # variant codes such as FN3, FNR-G, C60 printed on a page
-            text = re.sub(r"\b([A-Z]{2,})\s(\d)\b", r"\1\2", doc[pg - 1].get_text())  # "FN 3" -> "FN3"
+            text = re.sub(r"\b([A-Z]{2,})\s(\d)\b", r"\1\2", page_text(pg))  # "FN 3" -> "FN3"
             return [c for c in code_re.findall(text) if not re.fullmatch(r"[A-Z]\d", c)]  # "P1" = link debris
 
         want: set[str] = set()
@@ -4275,13 +4398,14 @@ def _step_tokens(text: str) -> set[str]:
     return {stem(t) for t in _tokens(text) if len(t) > 2 and t not in ("the", "and", "remove", "from", "with")}
 
 
-def _pick_figure(pdf_page, figs: list[Figure], text: str) -> int:
-    """The figure whose surrounding instruction lines share the most words with the step."""
+def _pick_figure(lines_or_page, figs: list[Figure], text: str) -> int:
+    """The figure whose surrounding instruction lines share the most words with the step. Takes the page's
+    text lines [x0, y0, x1, y1, text] (or a PDF page)."""
     if len(figs) < 2:
         return 0
     want = _step_tokens(text)
-    lines = [(ln["bbox"], "".join(s["text"] for s in ln["spans"]))
-             for b in pdf_page.get_text("dict")["blocks"] for ln in b.get("lines", [])]
+    raw = lines_or_page if isinstance(lines_or_page, list) else _page_lines(lines_or_page)
+    lines = [((x0, y0, x1, y1), t) for x0, y0, x1, y1, t in raw]
     best = (-1.0, 0)
     for i, f in enumerate(figs):
         near = " ".join(t for (x0, y0, x1, y1), t in lines  # VW pages: the instruction sits just above its figure
@@ -4342,30 +4466,27 @@ def locate_part(library: "Library", file: str, page: int, part: str = "", text: 
     Tries, in order: the vision model's box for the part; solid arrows when the step says "-arrow(s)-";
     the legend number of the part followed along its leader line; the figure inset by 8 %.
     Returns {"figure", "box": [x, y, w, h] in UNIT_DPI pixels, "how", "item"} or None (no figure)."""
-    import pymupdf as fitz
-
-    pdf = library.pdf_path(file)
     key = hashlib.sha256(json.dumps([part, text, item, figure, vision is not None]).encode()).hexdigest()[:12]
-    cache = data_dir() / "page_cache" / f"{_file_tag(pdf)}_{page}_loc_{key}.json"
-    if cache.exists():
-        try:
-            return json.loads(cache.read_text("utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pass
     k = UNIT_DPI / 72
-    with fitz.open(pdf) as doc:
-        p = doc[page - 1]
-        figs = figure_boxes(p)
+    with _PageSource(library, file, page) as src:
+        cache = data_dir() / "page_cache" / f"{src.tag}_{page}_loc_{key}.json"
+        if cache.exists():
+            try:
+                return json.loads(cache.read_text("utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        figs = src.figures()
         if not figs:
             return None
-        legend = parse_legend(p, figs)
+        legend = src.legend(figs)
         n = item
         if n is None and part.strip():
             scored = sorted(((_name_score(part, li.name), li.n) for li in legend), reverse=True)
             n = scored[0][1] if scored and scored[0][0] >= 0.5 else None
-        fi = figure if figure is not None and 0 <= figure < len(figs) else (0 if n is not None else _pick_figure(p, figs, text or part))
+        fi = figure if figure is not None and 0 <= figure < len(figs) else (
+            0 if n is not None else _pick_figure(src.lines(), figs, text or part))
         fig = figs[fi]
-        gray, png, s = _figure_crop(p, fig)
+        gray, png, s = src.crop(fi, fig)
         out = None
 
         def unit(bx: float, by: float, bw: float, bh: float) -> list[int]:  # crop pixels -> UNIT_DPI page
@@ -4475,15 +4596,13 @@ def describe_point(library: "Library", file: str, page: int, x: float, y: float,
                    ocr_boxes_fn: Callable | None = ocr_boxes) -> str:
     """Words for a point the user clicked on a page (UNIT_DPI coordinates): the figure it is in and the
     nearest legend number with its name, when the page has a legend."""
-    import pymupdf as fitz
-
     k = UNIT_DPI / 72
     px, py = x / k, y / k
     where = f"at point ({round(x)}, {round(y)}) on {file} p.{page}"
-    with fitz.open(library.pdf_path(file)) as doc:
-        p = doc[page - 1]
-        figs = figure_boxes(p)
-        fig = next((f for f in figs if f.x <= px <= f.x + f.w and f.y <= py <= f.y + f.h), None)
+    with _PageSource(library, file, page) as src:
+        figs = src.figures()
+        fi, fig = next(((i, f) for i, f in enumerate(figs) if f.x <= px <= f.x + f.w and f.y <= py <= f.y + f.h),
+                       (None, None))
         if fig is None:
             return where + " (outside the figures, on the page text)"
         meta = page_meta(library, file, page)
@@ -4492,7 +4611,7 @@ def describe_point(library: "Library", file: str, page: int, x: float, y: float,
         legend = {li["n"]: li for li in meta.get("legend", [])}
         if not legend or ocr_boxes_fn is None:
             return where
-        gray, png, s = _figure_crop(p, fig)
+        gray, png, s = src.crop(fi, fig)
         cx, cy = (px - fig.x) * s, (py - fig.y) * s
         best = None
         try:
@@ -5629,7 +5748,6 @@ class Core:
 
     def _candidate_figures(self, question: str, n: int = 3) -> list[tuple[str, int, str, "object"]]:
         """Up to n manual figures that the search finds for the question: (file, page, code, PIL crop)."""
-        import pymupdf as fitz
         from PIL import Image
 
         q = question.strip()
@@ -5642,14 +5760,21 @@ class Core:
             if any(o[0] == h.file and o[1] == h.page for o in out):
                 continue
             try:
-                with fitz.open(self.library.pdf_path(h.file)) as doc:
-                    pg = doc[h.page - 1]
-                    figs = figure_boxes(pg)
+                with _PageSource(self.library, h.file, h.page) as src:
+                    figs = src.figures()
                     if not figs:
                         continue
-                    f = figs[0]
-                    pix = pg.get_pixmap(dpi=120, clip=fitz.Rect(f.x, f.y, f.x + f.w, f.y + f.h))
-                    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                    if src.rec is not None:  # the figure's analysis crop, scaled to 120 dpi
+                        _gray, png, _s = src.crop(0, figs[0])
+                        im = Image.open(io.BytesIO(png)).convert("RGB")
+                        im = im.resize((max(1, round(im.width * 120 / LOCATE_DPI)),
+                                        max(1, round(im.height * 120 / LOCATE_DPI))), Image.LANCZOS)
+                    else:
+                        import pymupdf as fitz
+
+                        f = figs[0]
+                        pix = src.pdf_page.get_pixmap(dpi=120, clip=fitz.Rect(f.x, f.y, f.x + f.w, f.y + f.h))
+                        im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 meta = page_meta(self.library, h.file, h.page)
                 out.append((h.file, h.page, (meta["figures"] or [{}])[0].get("code", ""), im))
             except Exception:
