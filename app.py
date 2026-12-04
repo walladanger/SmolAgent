@@ -3724,6 +3724,49 @@ def _sse(r) -> Iterator[dict]:
             continue
 
 
+class BackendStopped(Exception):
+    """Stop was pressed while a request was still waiting for the server (model loading, prompt reading)."""
+
+
+def _abort_response(r) -> None:
+    """Cut a streamed response from another thread: shut its socket down (a blocked read returns at once on
+    Windows and Linux), then close it. Best effort: test fakes have no socket."""
+    raw = getattr(r, "raw", None)
+    for path in (("_fp", "fp", "raw", "_sock"), ("_connection", "sock")):
+        o = raw
+        for a in path:
+            o = getattr(o, a, None)
+        if o is not None and hasattr(o, "shutdown"):
+            with contextlib.suppress(OSError):
+                o.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(Exception):
+        r.close()
+
+
+@contextlib.contextmanager
+def _stream_guard(r, stop: threading.Event | None):
+    """`with contextlib.closing(r)` that also honours Stop (Stage 3: Stop within 1 s): a watcher cuts the stream
+    as soon as Stop is pressed, even while the server is still silent, and the read error that follows is
+    swallowed. Without a stop event it is plain closing()."""
+    done = threading.Event()
+    if stop is not None:
+        def watch() -> None:
+            while not done.wait(0.05):
+                if stop.is_set():
+                    _abort_response(r)
+                    return
+        threading.Thread(target=watch, name="stream-stop", daemon=True).start()
+    try:
+        yield r
+    except Exception:
+        if stop is None or not stop.is_set():
+            raise
+    finally:
+        done.set()
+        with contextlib.suppress(Exception):
+            r.close()
+
+
 def _err_text(r) -> str:
     try:
         j = r.json()
@@ -3746,12 +3789,50 @@ class Backend:
     def post(self) -> Callable:
         return self._post or requests.post
 
-    def _request(self, url: str, body: dict, headers: dict | None = None, timeout: float = BACKEND_TIMEOUT_S):
-        """POST with retries (429, 5xx, connection errors) and backoff 1, 2, 4 s; raises BackendError."""
+    def _post_stoppable(self, url: str, body: dict, headers: dict, timeout: float, stop: threading.Event | None):
+        """self.post(), but Stop ends the wait at once (the server may sit silent for a long time while it loads
+        the model). The abandoned request finishes on its own thread and its response is closed there."""
+        if stop is None:
+            return self.post(url, json=body, headers=headers, stream=True, timeout=timeout)
+        box: queue.Queue = queue.Queue()
+        gone = threading.Event()
+
+        def send() -> None:
+            try:
+                r = self.post(url, json=body, headers=headers, stream=True, timeout=timeout)
+            except BaseException as e:  # noqa: BLE001 - handed to the waiting thread
+                box.put((False, e))
+                return
+            if gone.is_set():
+                _abort_response(r)
+            else:
+                box.put((True, r))
+                if gone.is_set():  # Stop landed between the check and the put
+                    _abort_response(r)
+
+        threading.Thread(target=send, name="backend-post", daemon=True).start()
+        while True:
+            if stop.is_set():
+                gone.set()
+                raise BackendStopped()
+            try:
+                ok, v = box.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if ok:
+                return v
+            raise v
+
+    def _request(self, url: str, body: dict, headers: dict | None = None, timeout: float = BACKEND_TIMEOUT_S,
+                 stop: threading.Event | None = None):
+        """POST with retries (429, 5xx, connection errors) and backoff 1, 2, 4 s; raises BackendError, or
+        BackendStopped when Stop is pressed before the server answers."""
         last: Exception | None = None
         for attempt in range(BACKEND_RETRIES + 1):
+            if stop is not None and stop.is_set():
+                raise BackendStopped()
             try:
-                r = self.post(url, json=body, headers=headers or {}, stream=True, timeout=timeout)
+                r = self._post_stoppable(url, body, headers or {}, timeout, stop)
             except requests.RequestException as e:
                 last = BackendError(f"Couldn't reach {url.split('?')[0]}: {_one_line(e)}")
             else:
@@ -3769,7 +3850,10 @@ class Backend:
     def chat(self, model: str, messages: list[dict], tools: list[dict] | None = None, think: bool | None = None,
              fmt: dict | None = None, options: dict | None = None,
              stop: threading.Event | None = None) -> Iterator[Delta]:
-        return self._stream(model, messages, tools or [], think, fmt, options or {}, stop)
+        try:
+            yield from self._stream(model, messages, tools or [], think, fmt, options or {}, stop)
+        except BackendStopped:  # Stop before the first byte: the reply simply ends
+            return
 
     def _stream(self, model, messages, tools, think, fmt, options, stop) -> Iterator[Delta]:  # pragma: no cover
         raise NotImplementedError
@@ -3810,16 +3894,16 @@ class OllamaBackend(Backend):
             body["format"] = fmt
         t0 = time.perf_counter()
         try:
-            r = self._request(self.base + "/api/chat", body)
+            r = self._request(self.base + "/api/chat", body, stop=stop)
         except BackendError as e:
             if "think" in body and "think" in str(e).lower():  # this model can't think: ask without the switch
                 body.pop("think")
-                r = self._request(self.base + "/api/chat", body)
+                r = self._request(self.base + "/api/chat", body, stop=stop)
             else:
                 raise
         ttft = None
         calls: list[dict] = []
-        with contextlib.closing(r):
+        with _stream_guard(r, stop):
             for line in r.iter_lines():
                 if stop is not None and stop.is_set():
                     return
@@ -3919,8 +4003,8 @@ class OpenAIBackend(Backend):
         t0, ttft, usage = time.perf_counter(), None, {}
         acc: dict[int, dict] = {}
         r = self._request(self.base + "/v1/chat/completions", body, {"Authorization": f"Bearer {self.key}"},
-                          CLOUD_TIMEOUT_S)
-        with contextlib.closing(r):
+                          CLOUD_TIMEOUT_S, stop=stop)
+        with _stream_guard(r, stop):
             for ev in _sse(r):
                 if stop is not None and stop.is_set():
                     return
@@ -4014,8 +4098,8 @@ class AnthropicBackend(Backend):
         t0, ttft, usage = time.perf_counter(), None, {}
         blocks: dict[int, dict] = {}
         r = self._request(self.base + "/v1/messages", body, {"x-api-key": self.key, "anthropic-version": "2023-06-01"},
-                          CLOUD_TIMEOUT_S)
-        with contextlib.closing(r):
+                          CLOUD_TIMEOUT_S, stop=stop)
+        with _stream_guard(r, stop):
             for ev in _sse(r):
                 if stop is not None and stop.is_set():
                     return
@@ -4118,8 +4202,8 @@ class GeminiBackend(Backend):
         parts_out: list[dict] = []
         calls: list[dict] = []
         r = self._request(f"{self.base}/v1beta/models/{model}:streamGenerateContent?alt=sse", body,
-                          {"x-goog-api-key": self.key}, CLOUD_TIMEOUT_S)
-        with contextlib.closing(r):
+                          {"x-goog-api-key": self.key}, CLOUD_TIMEOUT_S, stop=stop)
+        with _stream_guard(r, stop):
             for ev in _sse(r):
                 if stop is not None and stop.is_set():
                     return
@@ -4242,6 +4326,7 @@ LOOP_SPILL_CHARS = 8000  # a longer tool result goes to storage; the model gets 
 LOOP_REPEAT_NUDGE = 3
 LOOP_MAX_CHECK_ROUNDS = 2  # completion-check reminders before an answer is shown with its failures marked
 LOOP_HARD_TURNS = 200  # a safety stop if a model loops without spending budget
+LOOP_STOP_GRACE_S = 0.5  # Stop: how long running tools get to finish before the loop stops waiting for them
 
 
 @dataclass
@@ -4290,6 +4375,22 @@ class LoopContext:
     spills: dict[str, str] = field(default_factory=dict)
     read: set = field(default_factory=set)  # (file, page) opened during this answer
     calls: list[dict] = field(default_factory=list)  # every tool call: name, arguments, seconds, ok
+
+
+def tool_summary(name: str, text: str) -> str:
+    """A few words on a tool's result for the tool timeline (Stage 3): "8 hits", "2,140 characters"."""
+    text = text or ""
+    base = name.split("__")[-1]
+    if base in ("search", "search_manuals"):
+        n = len(re.findall(r"(?m)^\[\d+\] ", text))
+        return f"{n} hit{'s' if n != 1 else ''}" if n else "no matches"
+    first = text.strip().split("\n", 1)[0]
+    if first.startswith(("No ", "Unknown tool", "The tool")):
+        return _cut(first, 90)
+    if base in ("read_page", "open", "get_table", "read_more"):
+        return f"{len(text):,} characters"
+    lines = [x for x in text.splitlines() if x.strip()]
+    return f"{len(lines)} line{'s' if len(lines) != 1 else ''}" if len(lines) > 1 else _cut(first, 90)
 
 
 def _inputs_schema(inputs: dict) -> dict:
@@ -4485,6 +4586,10 @@ class OwnLoop:
                     elif d.kind == "done":
                         done = d
             except Exception as e:
+                if ctx.stop.is_set():  # Stop cut the stream: keep what was written
+                    yield LoopEvent("answer", "".join(text) or answer, {"stopped": True, "read": ctx.read,
+                                                                        "calls": ctx.calls})
+                    return
                 yield LoopEvent("error", _one_line(e), {"exception": e})
                 return
             stats["requests"] += 1
@@ -4538,7 +4643,7 @@ class OwnLoop:
                     results[futs[f]["id"]] = (ToolResult("The tool took too long and was stopped."), limit[f], False)
                 if ctx.stop.is_set():  # cooperative Stop: a short grace period, then stop waiting
                     stop_seen = stop_seen or now
-                    if now - stop_seen > 1.0:
+                    if now - stop_seen > LOOP_STOP_GRACE_S:
                         break
                 if not pending:
                     break
@@ -4561,7 +4666,8 @@ class OwnLoop:
                 msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
                              "content": self._spill(ctx, res.text), "images": res.images if model.vision else []})
                 yield LoopEvent("tool_end", c["name"], {"id": c["id"], "seconds": round(secs, 3), "ok": ok,
-                                                        "preview": res.text[:200], "refs": res.refs})
+                                                        "preview": res.text[:200], "refs": res.refs,
+                                                        "summary": tool_summary(c["name"], res.text)})
             nudges = [k for k, n in repeats.items() if n == budget.repeat_nudge]
             if nudges:
                 msgs.append({"role": "user", "content": "[System reminder] You made the same tool call "
@@ -4932,7 +5038,8 @@ class StrandsLoop:
                 ev.result = r
             text = res.text if res is not None else _strands_text({"content": (ev.result or {}).get("content")})
             q.put(LoopEvent("tool_end", name, {"id": tid, "seconds": round(secs, 3), "ok": ok, "preview": text[:200],
-                                               "refs": res.refs if res is not None else []}))
+                                               "refs": res.refs if res is not None else [],
+                                               "summary": tool_summary(name, text)}))
 
         def before_model(ev: Any) -> None:
             _prune_strands(ev.agent.messages, st["pruned"])
@@ -5995,11 +6102,14 @@ STATUS_TIMEOUT = 2  # seconds; every network call in status() is bounded by this
 
 @dataclass
 class Event:
-    kind: str  # "step" | "answer" | "error"
+    kind: str  # "step" | "answer" | "error" | Stage 3: "who" | "delta" | "thinking" | "tool" | "meter"
     text: str
     pages: list[tuple[str, int, Path]] = field(default_factory=list)
     header: str = ""  # "answer" events: who answered, e.g. "Thorough · qwen3:8b · thinking on"
-    data: dict | None = None  # "answer" events with structured=True: the parse_answer() dict
+    data: dict | None = None  # "answer" events with structured=True: the parse_answer() dict; Stage 3 live events:
+    # delta / thinking (text), tool ({phase, id, name, label, seconds, ok, summary}), meter (budget use), step (data
+    # {"tool": True} on lines the tool timeline already shows)
+    live: dict | None = None  # "answer" events: footer stats, thinking, stopped, budget_hit (Stage 3)
 
 
 @dataclass
@@ -7191,6 +7301,43 @@ class ChatSession:
         self.history: list[tuple[str, str]] = []  # (question, answer summary) per turn, for summarising
         self.summary = ""  # earlier turns, summarised when the context filled up
         self.stop = threading.Event()  # Stop (Stage 3): ends the current answer's loop
+        self.header = ""  # who answered last (Keep going continues with the same model)
+
+
+KEEP_GOING_PROMPT = ("Keep going: you have a fresh tool budget. Carry on from where you stopped, check what was "
+                     "left to check, then give the complete answer.")
+KEEP_GOING_LABEL = "Keep going"
+
+
+def stopped_answer(answer: str, counts: dict[str, int], read: set) -> dict:
+    """The answer dict for an answer cut short by Stop: what was written so far, marked stopped. Half-written
+    step-card JSON is not shown raw."""
+    text = (answer or "").strip()
+    blob = _json_blob(text)
+    if blob is not None and (blob.get("steps") or blob.get("kind")):
+        data = parse_answer(text, counts, read)
+    elif text.startswith(("{", "```")):
+        data = parse_answer("Stopped while the model was writing the step cards.", counts, read)
+    else:
+        data = parse_answer(text or "Stopped before the model wrote an answer.", counts, read)
+    data["stopped"] = True
+    return data
+
+
+def _live_stats(info: dict, model: "ChatModel") -> dict:
+    """Footer numbers for an answer (Stage 3): model, tokens/s over generation, first token, tool calls, load."""
+    st = info.get("stats") or {}
+    gen_s, gen_tok = info.get("gen_s") or 0.0, info.get("gen_tokens") or 0
+    return {"model": model.model, "provider": model.provider, "adapter": st.get("adapter"),
+            "requests": st.get("requests"), "tool_calls": info.get("calls", st.get("tool_calls")),
+            "tokens_in": st.get("tokens_in"), "tokens_out": st.get("tokens_out"),
+            "ttft_s": _round(info.get("ttft_s"), 2), "loop_s": _round(info.get("seconds"), 1),
+            "tps": round(gen_tok / gen_s, 1) if gen_tok and gen_s > 0 else None,
+            "load_s": _round(info.get("load_s"), 1)}
+
+
+def _round(v, n: int):
+    return round(v, n) if isinstance(v, (int, float)) else None
 
 
 LOOP_BUDGET_LOCAL = 25  # D3 defaults until the model panels (Stage 10) carry the sliders
@@ -8096,9 +8243,21 @@ class Core:
         return bool(caps) and "vision" in caps
 
     def ask(self, question: str, session: ChatSession, mode: str = "auto", structured: bool = False,
-            attachments: list[dict] | None = None, refs: list[dict] | None = None) -> Iterator[Event]:
+            attachments: list[dict] | None = None, refs: list[dict] | None = None,
+            keep_going: bool = False) -> Iterator[Event]:
+        """One answer. Stop is session.stop (cleared here). keep_going: the same model carries on from the last
+        answer with a fresh tool budget (Stage 3, D3 "Keep going")."""
+        session.stop.clear()
         if not self.library.page_counts():
             yield Event("error", EMPTY_LIBRARY_TEXT)
+            return
+        if keep_going:
+            if session.model is None or not session.messages:
+                yield Event("error", "There is no answer to keep going with. Ask a question first.")
+                return
+            asked = session.history[-1][0] if session.history else KEEP_GOING_PROMPT
+            yield from self._answer(session.model, session.header, KEEP_GOING_PROMPT, [], session,
+                                    session.structured, "thorough", 0.0, asked=asked)
             return
         if session.ctx_used >= CTX_SUMMARISE_AT * self.settings.num_ctx and session.history:
             yield Event("step", "context nearly full: summarised the earlier turns to make room")
@@ -8118,6 +8277,7 @@ class Core:
             yield from self._ask_checked(question, session, mode)
             return
         role_name = route(question, mode)
+        t_prep = time.perf_counter()
         if images:  # photos need a model that can see (Thorough, else the check partner)
             role_name = "thorough"
             try:
@@ -8147,22 +8307,65 @@ class Core:
             except Exception as e:
                 yield Event("error", self._answer_error(role_name, e))
                 return
+        yield from self._answer(model, header, question, images, session, structured, role_name,
+                                time.perf_counter() - t_prep)
+
+    def _answer(self, model: "ChatModel", header: str, question: str, images: list, session: ChatSession,
+                structured: bool, role_name: str, prep_s: float, asked: str | None = None) -> Iterator[Event]:
+        """Run the loop for a prepared model and yield its live events, then the answer (with footer numbers,
+        thinking, stopped and budget_hit in Event.live). `asked`: the question the answer is about, when the message
+        sent is not it (Keep going): the step-card pass and the chat summary use it."""
+        asked = asked or question
+        yield Event("who", header, data={"model": model.model})  # the live bubble names the model at once
         try:
-            session.model, session.structured = model, structured
+            session.model, session.structured, session.header = model, structured, header
             counts = self.library.page_counts()
             msgs = list(session.messages) + [{"role": "user", "content": question,
                                               "images": [_jpeg_bytes(im) for im in images]}]
-            answer, read, usage = yield from self._run_loop(model, msgs, structured)
+            info: dict = {"load_s": prep_s if prep_s >= 0.5 else None}  # loading the model happens in _prepare
+            answer, read, usage = yield from self._run_loop(model, msgs, structured, stop=session.stop, info=info)
+            if info["stopped"] and answer:  # keep what was written so a follow-up knows about it
+                msgs.append({"role": "assistant", "content": answer + " [stopped by the user]"})
             session.messages = compact_history(msgs)
-            session.ctx_used = (usage.get("tokens_in") or 0) + (usage.get("tokens_out") or 0)
-            if structured:
-                data = parse_answer(self._structured(model, question, answer), counts, read)
-                session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
-                yield Event("answer", data["intro"] or data["title"], [], header, data)
+            session.ctx_used = (usage.get("tokens_in") or 0) + (usage.get("tokens_out") or 0) or session.ctx_used
+            live = {"stats": {**_live_stats(info, model), "where": self._where(model)},
+                    "thinking": info["thinking"], "stopped": info["stopped"], "budget_hit": info["budget_hit"]}
+            if info["stopped"]:
+                data = stopped_answer(answer, counts, read)
+                session.history.append((asked[-300:], f"(stopped) {data['intro'][:200]}"))
+                yield Event("answer", data["intro"] or data["title"], [], header, data, live)
                 return
-            yield Event("answer", answer, self._pages_for(answer), header)
+            if structured:
+                data = parse_answer(self._structured(model, asked, answer), counts, read)
+                data["budget_hit"] = info["budget_hit"]
+                session.history.append((asked[-300:], f"{data['title']}: {data['intro'][:200]}"))
+                yield Event("answer", data["intro"] or data["title"], [], header, data, live)
+                return
+            yield Event("answer", answer, self._pages_for(answer), header, None, live)
         except Exception as e:
             yield Event("error", self._answer_error(role_name, e))
+
+    def _where(self, model: "ChatModel") -> str:
+        """Where the model ran, for the answer footer: the cloud provider, or the engine plus GPU / CPU share from
+        the engine's own list of loaded models (per-card placement arrives with Stage 9)."""
+        if model.provider in CLOUD_PROVIDERS:
+            return CLOUD_PROVIDERS[model.provider].label
+        engine = "Built-in engine" if self.settings.provider == "engine" else "Ollama"
+        base = getattr(model.backend, "base", None)
+        if not base:
+            return engine
+        try:
+            for m in perf_loaded(base):
+                if _tagged(m.get("name") or "") == _tagged(model.model):
+                    size, vram = m.get("size_gb") or 0, m.get("vram_gb") or 0
+                    if not size:
+                        break
+                    share = vram / size
+                    return f"{engine} · " + ("GPU" if share > 0.99 else "CPU" if share < 0.01
+                                            else f"{share:.0%} GPU / {1 - share:.0%} CPU")
+        except Exception:  # noqa: BLE001 - the footer just leaves it out
+            pass
+        return engine
 
     def _answer_error(self, role_name: str, e: BaseException) -> str:
         """One line for a failed answer; a cloud role whose key was rejected says what to do about it."""
@@ -8173,28 +8376,80 @@ class Core:
         return f"Couldn't get an answer from the model: {_one_line(e)}. Check Settings → Test connection."
 
     def _run_loop(self, model: "ChatModel", msgs: list[dict], structured: bool, label: str = "",
-                  stop: threading.Event | None = None):
-        """Run the agent loop for one answer: yields step Events, returns (answer, pages read, last usage).
-        `msgs` (history + the new question) is extended with the turn's messages."""
+                  stop: threading.Event | None = None, info: dict | None = None,
+                  budget: "Budget | None" = None):
+        """Run the agent loop for one answer: yields Events, returns (answer, pages read, last usage). `msgs`
+        (history + the new question) is extended with the turn's messages. Events: step lines for the v0.3 UI
+        (tool lines carry data {"tool": True}), and the Stage 3 live ones: delta and thinking text as it streams,
+        tool start/end with times and a short result, meter (budget use). `info` gets thinking, stopped,
+        budget_hit and the footer numbers."""
         loop = build_agent(self.library, model, structured, self.settings.harness)
+        budget = budget or loop_budget(model)
         answer, read, usage = None, set(), {}
+        info = info if info is not None else {}
+        info.update(stopped=False, budget_hit=False, thinking="", stats={}, ttft_s=None, gen_tokens=0, gen_s=0.0,
+                    calls=0)
+        info.setdefault("load_s", None)
         tag = f"[{label}] " if label else ""
-        for ev in loop.run(model, msgs, loop_budget(model), stop=stop):
+        t0 = time.perf_counter()
+        thinking: list[str] = []
+
+        def meter(hit: bool = False) -> Event:
+            return Event("meter", "", data={"calls": info["calls"], "max_calls": budget.max_tool_calls,
+                                            "max_s": budget.max_seconds,
+                                            "elapsed_s": round(time.perf_counter() - t0, 1), "hit": hit})
+
+        yield meter()
+        for ev in loop.run(model, msgs, budget, stop=stop):
             log_loop_event(ev)
-            if ev.kind == "tool_start":
-                text = self._step_text(ev.text, ev.data.get("arguments") or {})
+            if ev.kind in ("delta", "thinking"):
+                if not ev.text:
+                    continue
+                if info["ttft_s"] is None:
+                    info["ttft_s"] = time.perf_counter() - t0
+                if ev.kind == "thinking":
+                    thinking.append(ev.text)
+                yield Event(ev.kind, ev.text)
+            elif ev.kind == "tool_start":
+                args = ev.data.get("arguments") or {}
+                text = self._step_text(ev.text, args)
+                yield Event("tool", ev.text, data={"phase": "start", "id": ev.data.get("id"), "name": ev.text,
+                                                   "label": text or f"called {ev.text}"})
                 if text:
-                    yield Event("step", tag + text)
+                    yield Event("step", tag + text, data={"tool": True})
+            elif ev.kind == "tool_end":
+                info["calls"] += 1
+                yield Event("tool", ev.text, data={"phase": "end", "id": ev.data.get("id"), "name": ev.text,
+                                                   "seconds": ev.data.get("seconds"), "ok": ev.data.get("ok"),
+                                                   "summary": ev.data.get("summary") or ""})
+                yield meter()
             elif ev.kind == "notice":
                 yield Event("step", tag + ev.text)
             elif ev.kind == "budget":
+                info["budget_hit"] = True
                 yield Event("step", tag + "tool budget reached: writing up what was found")
+                yield meter(True)
             elif ev.kind == "usage":
                 usage = ev.data
+                if info["load_s"] is None and usage.get("load_s"):
+                    info["load_s"] = usage["load_s"]
+                tout = usage.get("tokens_out") or 0
+                if tout and usage.get("gen_tps"):
+                    info["gen_tokens"] += tout
+                    info["gen_s"] += tout / usage["gen_tps"]
+                elif tout and usage.get("total_s") and usage.get("ttft_s") is not None:
+                    info["gen_tokens"] += tout
+                    info["gen_s"] += max(0.0, usage["total_s"] - usage["ttft_s"])
+            elif ev.kind == "stats":
+                info["stats"] = ev.data
             elif ev.kind == "error":
                 raise ev.data.get("exception") or RuntimeError(ev.text)
             elif ev.kind == "answer":
                 answer, read = ev.text, set(ev.data.get("read") or ())
+                info["stopped"] = bool(ev.data.get("stopped"))
+                info["budget_hit"] = info["budget_hit"] or bool(ev.data.get("budget_hit"))
+        info["thinking"] = "".join(thinking)
+        info["seconds"] = time.perf_counter() - t0
         if answer is None:
             raise RuntimeError("the model gave no answer")
         return answer, read, usage
@@ -8315,18 +8570,20 @@ class Core:
         self._pin(base, _tagged(name), s.provider)
         return m, name
 
-    def _run_agent(self, model: "ChatModel", msgs: list[dict], label: str, out: "queue.Queue") -> None:
+    def _run_agent(self, model: "ChatModel", msgs: list[dict], label: str, out: "queue.Queue",
+                   stop: threading.Event | None = None) -> None:
         """Run one model's loop to its answer, putting ("step", text) / ("done", label, answer, read) / ("error", ..)."""
         _log_ctx.set({**_log_ctx.get(), "member": label})  # this thread's own context copy: every record names it
         try:
-            gen = self._run_loop(model, msgs, True, label)
+            gen = self._run_loop(model, msgs, True, label, stop=stop)
             while True:
                 try:
                     ev = next(gen)
                 except StopIteration as done:
                     answer, read, usage = done.value
                     break
-                out.put(("step", ev.text))
+                if ev.kind == "step":
+                    out.put(("step", ev.text))
             self._last_usage = max(getattr(self, "_last_usage", 0),
                                    (usage.get("tokens_in") or 0) + (usage.get("tokens_out") or 0))
             out.put(("done", label, answer, read))
@@ -8345,7 +8602,7 @@ class Core:
         msgs_b = list(session.messages_b) + [{"role": "user", "content": question}]
         q: _queue.Queue = _queue.Queue()
         threads = [threading.Thread(target=contextvars.copy_context().run,  # keeps the chat id in the log
-                                    args=(self._run_agent, m, ms, lab, q), daemon=True)
+                                    args=(self._run_agent, m, ms, lab, q, session.stop), daemon=True)
                    for m, ms, lab in ((a, msgs_a, labels[0]), (b, msgs_b, labels[1]))]
         for t in threads:
             t.start()
@@ -8419,7 +8676,7 @@ class Core:
 
             q: _queue.Queue = _queue.Queue()
             t = threading.Thread(target=contextvars.copy_context().run,
-                                 args=(self._run_agent, a, msgs, a_name, q), daemon=True)
+                                 args=(self._run_agent, a, msgs, a_name, q, session.stop), daemon=True)
             t.start()
             while True:
                 item = q.get()
@@ -10022,12 +10279,17 @@ class Chats:
         os.replace(tmp, self.dir / f"{run.id}.json")
 
     def ask(self, run: ChatRun, question: str, mode: str, attachments: list[dict] | None = None,
-            refs: list[dict] | None = None) -> None:
+            refs: list[dict] | None = None, keep_going: bool = False) -> None:
         """Start a turn on a worker thread. Caller has checked run.busy."""
         with run.cond:
             run.busy = True
             run.events = []
+        run.session.stop.clear()  # a Stop pressed after the last answer must not end this one
+        if keep_going:
+            question = KEEP_GOING_LABEL
         me = {"who": "me", "text": question}
+        if keep_going:
+            me["keep_going"] = True
         if attachments:
             me["att"] = [{"id": a["id"], "name": a["name"], "kind": a["kind"]} for a in attachments]
         if refs:
@@ -10046,16 +10308,31 @@ class Chats:
             TELEMETRY.app("chat", "Question text", lvl="detail", question=question,
                           attachments=[a["name"] for a in attachments or []], refs=refs or None)
             try:
-                for ev in self.core.ask(question, run.session, mode, structured=True, attachments=attachments, refs=refs):
-                    if ev.kind == "step":
+                for ev in self.core.ask(question, run.session, mode, structured=True, attachments=attachments,
+                                        refs=refs, keep_going=keep_going):
+                    if ev.kind in ("delta", "thinking"):
+                        run.push({"kind": ev.kind, "text": ev.text})
+                    elif ev.kind == "who":
+                        run.push({"kind": "who", "header": ev.text, "model": (ev.data or {}).get("model")})
+                    elif ev.kind in ("tool", "meter"):
+                        run.push({"kind": ev.kind, **(ev.data or {})})
+                    elif ev.kind == "step":
                         plain = re.sub(r"^\[[^\]]+\] ", "", ev.text)  # "[model] searched …" in a two-model check
                         if plain.startswith("searched ") and plain[len("searched "):].strip('"') not in searched:
                             searched.append(plain[len("searched "):].strip('"'))
-                        run.push({"kind": "step", "text": ev.text})
+                        run.push({"kind": "step", "text": ev.text, "tool": bool((ev.data or {}).get("tool"))})
                     elif ev.kind == "answer":
+                        live = ev.live or {}
                         msg = {"who": "bot", "header": ev.header, "data": ev.data,
                                "secs": round(time.monotonic() - started), "searched": searched,
-                               "ctx": {"used": run.session.ctx_used, "max": self.core.settings.num_ctx}}
+                               "ctx": {"used": run.session.ctx_used, "max": self.core.settings.num_ctx},
+                               "stats": {**(live.get("stats") or {}), "total_s": round(time.monotonic() - started, 1)}}
+                        if live.get("thinking"):
+                            msg["thinking"] = live["thinking"]  # D4: kept in the chat file, never sent back
+                        if live.get("stopped"):
+                            msg["stopped"] = True
+                        if live.get("budget_hit"):
+                            msg["budget_hit"] = True
                         if focus:
                             msg["focus"] = focus
                         if refs or attachments:
@@ -10639,7 +10916,8 @@ class Server:
                 if url.path == "/api/ask":
                     question = str(body.get("question") or "").strip() if isinstance(body, dict) else ""
                     mode = body.get("mode") if isinstance(body, dict) else None
-                    if not question and not (isinstance(body, dict) and (body.get("attachments") or body.get("refs"))):
+                    if not question and not (isinstance(body, dict) and (body.get("attachments") or body.get("refs")
+                                                                        or body.get("keep_going"))):
                         return self._json({"error": "empty question"}, 400)
                     if mode not in ("auto", "quick", "thorough"):
                         mode = "auto"
@@ -10657,8 +10935,15 @@ class Server:
                                      "kind": "pdf" if path.suffix == ".pdf" else "image"})
                     refs = [r for r in (body.get("refs") or []) if isinstance(r, dict)][:6] \
                         if isinstance(body.get("refs"), list) else []
-                    server.chats.ask(run, question[:4000], mode, atts, refs)
+                    server.chats.ask(run, question[:4000], mode, atts, refs, keep_going=bool(body.get("keep_going")))
                     return self._json({"chat": run.id})
+                if url.path == "/api/stop":  # Stage 3: Stop (button or Esc) ends the current answer
+                    run = server.chats.runs.get(str(body.get("chat") or "")) if isinstance(body, dict) else None
+                    if run is None or not run.busy:
+                        return self._json({"stopped": False})
+                    run.session.stop.set()
+                    TELEMETRY.app("chat", "Stop pressed")
+                    return self._json({"stopped": True})
                 if url.path == "/api/window":
                     file, page = (body.get("file"), body.get("page")) if isinstance(body, dict) else (None, None)
                     counts = server.core.library.page_counts()

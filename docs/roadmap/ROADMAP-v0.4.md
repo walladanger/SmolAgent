@@ -9,8 +9,8 @@
 
 - [ ] Stage 0: Performance meter and stress test (baseline first) (built on build/v0.4; waiting for the owner's baseline run)
 - [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports (built on build/v0.4; waiting for the owner's check from the exe)
-- [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands)
-- [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop
+- [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands) (both loops built; bake-off scorecard waits for the owner's PC: check set from his manuals)
+- [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop (built; waiting for the owner's check with a real model)
 - [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand
 - [ ] Stage 5: Vision: models see manual pages, figures and photos
 - [ ] Stage 6: More tools: web research, engineering maths, data analysis, vehicle notes
@@ -23,7 +23,7 @@
 - [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
 - [ ] Stage 7b: Knowledge store P3 video (exact clip start) and P4 Revline pack export (after Stage 6)
 
-Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 2** (Stages 0, 1 and 7 built; owner checks pending).
+Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 4** (Stages 0, 1, 3 and 7 built, Stage 2 bake-off waiting for the owner's PC; owner checks pending).
 **Build order** (owner, 2026-12-01): Stage 0 → Stage 1 → **Stage 7 (P1, P2)** → Stages 2–6 → **Stage 7b (P3, P4)** →
 Stages 8–13. Knowledge store design: `docs/superpowers/specs/2026-12-01-knowledge-store-design.md`; plan:
 `docs/superpowers/plans/2026-12-01-knowledge-store-p1-p2.md`.
@@ -486,6 +486,27 @@ smolagents and LiteLLM are gone; no check-set case and no stress-test number wor
 
 **Done when.** First words appear while the model is still writing; Stop works within 1 s.
 
+**Rulings (2026-12-04, while building; the owner can overturn any of them).**
+- Stop cuts the HTTP stream itself: while the engine is still silent (loading the model, reading the prompt) the
+  wait for its first byte is abandoned at once, and mid-stream a watcher shuts the socket down so a blocked read
+  returns. Running tools get 0.5 s to finish (`LOOP_STOP_GRACE_S`). Measured: 0.21 s from Esc to the stopped answer
+  on screen (fake model, real UI); the backend tests require < 1 s with a real HTTP server in both cases.
+- A stopped answer skips the step-card pass (another model call): the text so far is shown as written, marked
+  Stopped; half-written step-card JSON is never shown raw. The session keeps it, marked "[stopped by the user]", so a
+  follow-up knows.
+- While the answer is step-card JSON (the v0.3 format, until Stage 4's D2), the bubble shows "Writing the step
+  cards… N characters" instead of raw JSON; prose streams as Markdown with page citations as links.
+- Text the model writes before a tool call, or before a completion-check reminder makes it answer again, moves into
+  the tool timeline (italic) so the live text always holds the current attempt.
+- Thinking: open while it streams, folds when the answer starts (unless the owner opened or closed it); saved with
+  the answer in the chat file (D4) and shown there collapsed; never sent back to the model.
+- Footer: model, where it ran, total time, first token, tokens/s over generation, tool calls, load time, and the
+  loop when it isn't the own loop. "Where" is the engine plus its GPU/CPU share from `/api/ps`; per-card placement
+  arrives with Stage 9. Load time is the time to get the model ready before the question (the app loads it ahead
+  of the first request), shown from 0.5 s.
+- Keep going: the same model carries on with a fresh budget of the same size; the step-card pass and the chat
+  summary still use the original question.
+
 ## Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand  [ ]
 
 1. Default answer = streamed Markdown with citations; the model may explain, ask back or disagree.
@@ -819,4 +840,5 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 1 | 96a3788 | Stage 1 applied from the owner's zip and pushed (the PC wasn't connected; the session had push access). |
 | 2026-12-04 | 7 | 3acfc4c..ef0a0ff | Knowledge store P1 and P2 built. P1: schema v1 (`open_store`, WAL, FTS5, sqlite-vec, content-addressed media), Library on the store (sections, labels, fitments, one transaction per manual), search = exact codes + FTS5 bm25 + vectors with RRF and kind/tier/vehicle filters, import extras (renders, 300-dpi figure crops, legends, page meta, specs verbatim with `checked`, tables, procedures and steps with cross-references, codes), page services with no PDF opened, `index.db` migration without re-OCR, tools `open`/`get_spec`/`get_table`, Library folder Move/Back up with network and OneDrive guard, sqlite-vec bundled + selftest step, `--store-bench`. P2: Revline pack import (typed tables, `pack_rows`, keyword index, fault-code chunks with engine/model fitments), exact `export_pack`, live link (folder / address / GitHub release, token in Credential Manager) checked at start-up, `lookup_dtc`/`lookup_diag`, Library → Diagnostic data. Suite 489 passed; real pack imports with counts equal to index.json. |
 | 2026-12-04 | 2 | 8aa39e0, 63bc969, (this commit) | Stage 2 part 1: own loop is the app's only agent path. BACKENDS (Ollama native /api/chat, OpenAI, Anthropic with signed-thinking replay, Gemini with thought signatures; 429/5xx retry; Models log per request), LOOP (`AgentTool` registry with v0.3 aliases, `OwnLoop` with D3 budgets, completion check, repeat nudge, pruning, spill + `read_more`, text tool-call fallback, parallel tools with per-tool timeouts, Stop), Core switched to the loop (format pass for step cards, review/consensus paths), smolagents and LiteLLM removed (requirements, spec, notices). Suite 508 passed, selftest OK. Next: Strands challenger adapter and bake-off scorecard. |
-| 2026-12-04 | 2 | (this commit) | Strands challenger adapter (`StrandsLoop`): same tools (v0.3 aliases via a hook), budgets with 50/80 % reminders on tool results then tools off and a write-up, repeat nudge, completion check, pruning, spill + `read_more`, per-tool timeouts, Stop through `cancel_signal`, usage/TTFT, Models log from Strands hooks. Ollama via `ThinkingOllama` (adds `think`; `num_ctx`/`keep_alive` in options), cloud via Strands' OpenAI/Anthropic/Gemini providers, `AppModel` bridge for the app's backends. `AGENT_LOOPS` registry, `Settings.harness`, Settings → Agent loop. Bundled in the exe (requirements, spec, notices); selftest adds strands-roundtrip. 14 new tests; suite 522 passed. |
+| 2026-12-04 | 2 | 42db2fb | Strands challenger adapter (`StrandsLoop`): same tools (v0.3 aliases via a hook), budgets with 50/80 % reminders on tool results then tools off and a write-up, repeat nudge, completion check, pruning, spill + `read_more`, per-tool timeouts, Stop through `cancel_signal`, usage/TTFT, Models log from Strands hooks. Ollama via `ThinkingOllama` (adds `think`; `num_ctx`/`keep_alive` in options), cloud via Strands' OpenAI/Anthropic/Gemini providers, `AppModel` bridge for the app's backends. `AGENT_LOOPS` registry, `Settings.harness`, Settings → Agent loop. Bundled in the exe (requirements, spec, notices); selftest adds strands-roundtrip. 14 new tests; suite 522 passed. |
+| 2026-12-04 | 3 | (this commit) | Live answers: Core forwards the loop's text, thinking, tool start/end (label, short result, time) and a budget meter; Stop through `/api/stop` and Esc (backends abandon a silent request and cut a live stream; 0.5 s tool grace), stopped answers kept and marked; Keep going (`keep_going`) with a fresh budget; answer footer (model, where, total, first token, tokens/s, tool calls, load). UI: live bubble repainted alone once a frame, Markdown with citation links, Thinking panel, tool timeline, meter, Stop, footer, Keep going. 14 new tests. Bake-off scorecard deferred until the owner's PC is connected (check set from his manuals). |
