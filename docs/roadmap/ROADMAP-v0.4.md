@@ -546,17 +546,13 @@ smolagents and LiteLLM are gone; no check-set case and no stress-test number wor
 - **Monitor donuts (owner, second pass):** the owner's example style (grey track, solid band, the percentage
   inside), with a label under each. Default layout: CPU, RAM (used of the total the app reads), then two per
   graphics card: load and VRAM (used of the card's total). Every donut shows a percentage; the GB are in the
-  tooltip. Colour slides smoothly from green at 0 % to red at 100 %. Above 25 % a glow fades in, growing
-  exponentially (s = (e^(3.4x) − 1)/(e^3.4 − 1), x = (p − 25)/75). The pill and the panel update in place, so
-  band, colour and glow change smoothly. The status dot is replaced by a state icon: three dots, the working
+  tooltip. Colour slides smoothly from green at 0 % to red at 100 %. The pill and the panel update in place, so band
+  and colour change smoothly. A glow on the donuts was tried and taken out (owner, 2026-12-04: "we'll come back
+  to it another time"); nothing of it is in the code. The status dot is replaced by a state icon: three dots, the working
   animation's smaller sibling. It is red and still when no model is loaded and nothing runs, orange and still
   when a model is loaded, and green and animated while answering or stress-testing (`/api/perf/live` →
   `active`). Its speed eases up in about 0.3 s and down in about 0.6 s, with a glow that follows the speed. Per-donut
   colours and styles come in the monitor spec later.
-- **Glow turns solid (owner, third pass):** the blur's reach grows only over the first 40 % of the glow
-  strength, then stays put. From there a band of the same colour thickens the ring on both edges, up to 2.5 px
-  outward and 1 px inward at 100 % (mostly outward, so the number stays clear); three-digit numbers are set
-  slightly smaller.
 
 ## Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand  [ ]
 
@@ -896,3 +892,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 3 | (this commit) | Owner review of Stage 3 (annotated screenshots): compact live bubble (Thinking strip with a live ticker, Activity credits roll of 3, metric chips, working dots), live context bar, monitor pill with donuts and its panel, Chat menu (new, private, search, recent, pin, rename, delete, export in 5 formats, side panel, new window), Copy and Branch on answers, side panels, Diagrams as a round button, taller message box, thicker context bar, Settings → Chat and → Monitor. New: `Chats` with list/search/pin/rename/delete/branch/move/prune, `export_chat`, private-chat log redaction, `/api/chats`, `/api/chat/{rename,pin,delete,branch,export,window}`, `/api/chats/location`, `/api/notify`. 10 new tests; suite 547 passed. |
 | 2026-12-04 | 3 | (this commit) | Monitor donuts second pass: example style with labels, default CPU/RAM/GPU load/VRAM per card, all percentages, green→red gradient, exponential glow above 25 %, in-place updates; state icon (red idle, orange loaded, green working with eased speed and glow) replaces the status dot. |
 | 2026-12-04 | 3 | (this commit) | Monitor glow third pass: reach capped after 40 % of the strength, then a solid same-colour band thickens the ring (≤ 2.5 px out, 1 px in). |
+| 2026-12-04 | 3 | (this commit) | Owner: leave the donut glow out for now. Glow and solid-band code removed (V4.12/V4.13 had it); colour gradient, labels, percentages and smooth updates stay. |

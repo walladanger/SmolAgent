@@ -305,24 +305,15 @@ const MON={hist:[],last:null,since:0,active:false};
 // Donut colour: green at 0, sliding smoothly through yellow and orange to red at 100 (owner, 2026-12-04).
 const heatH=p=>120*(1-Math.max(0,Math.min(100,p||0))/100);
 const heat=p=>`hsl(${heatH(p).toFixed(1)} 72% ${(43-5*Math.sin(Math.PI*Math.max(0,Math.min(100,p||0))/100)).toFixed(1)}%)`;
-// Glow: nothing up to 25 %, then it fades in, slowly at first and faster toward 100 % (exponential).
-const glowS=p=>{const x=Math.max(0,Math.min(1,((p||0)-25)/75));return x?(Math.exp(3.4*x)-1)/(Math.exp(3.4)-1):0};
-// The glow's reach grows only in the first part of the ramp (blur radius capped at GLOW_REACH of the strength);
-// after that the reach stays put and the glow turns "solid": a band of the same colour thickens the ring on both
-// edges, inside and out, by up to ~3 px (owner, 2026-12-04).
-const GLOW_REACH=.4;
-const glowOf=(p,size)=>{const s=glowS(p);if(!s)return 'drop-shadow(0 0 0px transparent)';const r=(size/32)*(.4+6*Math.min(1,s/GLOW_REACH));return `drop-shadow(0 0 ${r.toFixed(2)}px hsl(${heatH(p).toFixed(1)} 95% 52% / ${(.1+.8*s).toFixed(3)}))`};
-// [outward px, inward px]: mostly outward, so the number inside stays clear
-const solidOf=(p,size)=>{const s=glowS(p),h=Math.pow(Math.max(0,(s-GLOW_REACH)/(1-GLOW_REACH)),1.15),k=size/32;return [2.5*k*h,1*k*h]};
 // A donut in the style of the owner's example: grey track, a solid band, the percentage inside (RAM and VRAM
 // too: used of the total; the GB are in the tooltip). o.cap puts a label under it.
 const donut=(pct,size,label,o={})=>{const sw=size*(size>40?.13:.155),r=size/2-sw/2-1,c=2*Math.PI*r,v=pct==null?0:Math.max(0,Math.min(100,pct));
-  const so=solidOf(pct==null?0:v,size);const num=o.num!=null?o.num:pct==null?'–':Math.round(v),unit=pct==null?'':(o.unit!=null?o.unit:'%'),fs=size>40?Math.round(size*.25):Math.round(size*.31);
-  const d=`<span class="donut" style="width:${size}px;height:${size}px" title="${esc(label)}: ${o.tip||(pct==null?'–':Math.round(v)+' %')}"><svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}"><circle class="dtrack" cx="${size/2}" cy="${size/2}" r="${r.toFixed(2)}" fill="none" stroke-width="${sw.toFixed(2)}"/><g class="dglow" style="filter:${glowOf(pct==null?0:v,size)}"><circle class="dhalo" cx="${size/2}" cy="${size/2}" r="${(r+(so[0]-so[1])/2).toFixed(2)}" fill="none" transform="rotate(-90 ${size/2} ${size/2})" style="stroke:${pct==null?'transparent':heat(v)};stroke-width:${(sw+so[0]+so[1]).toFixed(2)}px;stroke-dasharray:${(2*Math.PI*(r+(so[0]-so[1])/2)*v/100).toFixed(2)}px ${(2*Math.PI*(r+(so[0]-so[1])/2)).toFixed(2)}px"/><circle class="darc" cx="${size/2}" cy="${size/2}" r="${r.toFixed(2)}" fill="none" stroke-width="${sw.toFixed(2)}" transform="rotate(-90 ${size/2} ${size/2})" style="stroke:${pct==null?'transparent':heat(v)};stroke-dasharray:${(c*v/100).toFixed(2)}px ${c.toFixed(2)}px"/></g></svg><b style="font-size:${(String(num).length>=3?fs*.8:fs).toFixed(1)}px">${num}<small>${unit}</small></b></span>`;
+  const num=o.num!=null?o.num:pct==null?'–':Math.round(v),unit=pct==null?'':(o.unit!=null?o.unit:'%'),fs=size>40?Math.round(size*.25):Math.round(size*.31);
+  const d=`<span class="donut" style="width:${size}px;height:${size}px" title="${esc(label)}: ${o.tip||(pct==null?'–':Math.round(v)+' %')}"><svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}"><circle class="dtrack" cx="${size/2}" cy="${size/2}" r="${r.toFixed(2)}" fill="none" stroke-width="${sw.toFixed(2)}"/><circle class="darc" cx="${size/2}" cy="${size/2}" r="${r.toFixed(2)}" fill="none" stroke-width="${sw.toFixed(2)}" transform="rotate(-90 ${size/2} ${size/2})" style="stroke:${pct==null?'transparent':heat(v)};stroke-dasharray:${(c*v/100).toFixed(2)}px ${c.toFixed(2)}px"/></svg><b style="font-size:${(String(num).length>=3?fs*.8:fs).toFixed(1)}px">${num}<small>${unit}</small></b></span>`;
   return o.cap?`<span class="mdi">${d}<small class="mdl">${esc(o.cap)}</small></span>`:d};
 const gbn=mb=>mb==null?'–':mb>=10240?String(Math.round(mb/1024)):(mb/1024).toFixed(1);
 // Update a container in place: same elements, new attributes and text, so the CSS transitions on the donuts
-// (band length, colour, glow) run smoothly instead of the whole thing being redrawn every second.
+// (band length, colour) run smoothly instead of the whole thing being redrawn every second.
 const morphKids=(a,b)=>{const ac=[...a.childNodes],bc=[...b.childNodes];for(let i=0;i<Math.max(ac.length,bc.length);i++){if(i>=bc.length)ac[i].remove();else if(i>=ac.length)a.appendChild(bc[i]);else morphNode(ac[i],bc[i])}};
 const morphNode=(a,b)=>{if(a.nodeType!==b.nodeType||a.nodeName!==b.nodeName){a.replaceWith(b);return}if(a.nodeType===3||a.nodeType===8){if(a.nodeValue!==b.nodeValue)a.nodeValue=b.nodeValue;return}if(a.nodeType!==1)return;
   for(const at of [...a.attributes])if(!b.hasAttribute(at.name))a.removeAttribute(at.name);for(const at of [...b.attributes])if(a.getAttribute(at.name)!==at.value)a.setAttribute(at.name,at.value);morphKids(a,b)};
