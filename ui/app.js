@@ -74,7 +74,7 @@ items:[{lvl:'Most likely',cls:'bad',t:'Ignition coil, cylinder 1',d:'Swap coil 1
 {lvl:'Less likely',cls:'',t:'Injector, cylinder 1',d:'Swap injectors 1 and 2. If the fault follows, replace the injector.',sk:'inj',checks:['Swap injectors 1 and 2','Read codes again']}],
 sources:[412],searched:['P0301 cylinder 1 misfire','ignition coil test','spark plug gap']},
 look:{kind:'look',role:'Quick',model:'qwen3:8b-q8_0',think:false,secs:3,title:'Front caliper carrier bolts',value:'120 Nm',d:'Use new bolts. Guide pins are separate: see the same page.',pg:233,mk:{cx:450,cy:340,rx:40,ry:100,label:'Carrier bolts',lx:300,ly:560},sources:[233],searched:['front caliper carrier bolt torque']}};
-const S={view:'chat',webTips:true,webExp:true,refs:[],pointing:false,glass:true,fade:true,att:[],big:new Set(),msgs:[],done:new Set(),sel:null,v:null,z:1,tx:0,ty:0,mk:true,sec:'models',mode:'auto',busy:false,notices:['The RTX 4070 is off: it drives your monitors.'],
+const S={view:'chat',loop:'own',webTips:true,webExp:true,refs:[],pointing:false,glass:true,fade:true,att:[],big:new Set(),msgs:[],done:new Set(),sel:null,v:null,z:1,tx:0,ty:0,mk:true,sec:'models',mode:'auto',busy:false,notices:['The RTX 4070 is off: it drives your monitors.'],
 gpus:[{id:'a',name:'NVIDIA GeForce RTX 3090',vram:24,pcie:'4.0 x8',disp:false,on:true},{id:'b',name:'NVIDIA GeForce RTX 3090',vram:24,pcie:'4.0 x8',disp:false,on:true},{id:'c',name:'NVIDIA GeForce RTX 4070',vram:12,pcie:'4.0 x1',disp:true,on:false}],cpu:false,
 models:[{n:'qwen3.8:27b-q8_0',gb:30,have:true,tools:true},{n:'qwen3:8b',gb:5.2,have:true,tools:true},{n:'qwen3:8b-q8_0',gb:8.9,have:true,tools:true},{n:'qwen3.8:27b-q4_K_M',gb:18,have:true,tools:true},{n:'inkling-2-mini',gb:16,have:false,tools:true}],
 roles:{thorough:{prov:'local',model:'qwen3.8:27b-q4_K_M',think:true,load:7.8},quick:{prov:'local',model:'qwen3:8b-q8_0',think:false,load:2.1}},preset:'both',check:{mode:'off',model:'inkling-2-mini'},swap:false,ctx:32768,kv:'f16',
@@ -95,6 +95,7 @@ swap:['Load one model at a time when both do not fit.','When on, SmolAgent unloa
 gpus:['Tick the GPUs the engine may use.','Unticked GPUs are never used, even when memory runs short. Your choice is remembered per card.','Controls which cards hold the models.','Untick a card that drives your monitors or that you need for something else.','Fewer cards means less memory for models.'],
 engine:['Which Ollama answers your questions.','The built-in engine is SmolAgent\'s own hidden copy of Ollama. You can use your own Ollama instead.','The built-in engine is managed for you: GPUs, memory and updates.','Use your own Ollama if you already run one and keep models there.','GPU choice and memory settings only apply to the built-in engine.'],
 ctx:['How much manual text the model can read at once.','Measured in tokens; 32768 is the default.','More context lets the model read more pages per question.','Lower it if answers are slow on the CPU.','More context uses more GPU memory.'],
+xloop:['Which agent loop answers your questions.','Own loop: SmolAgent\'s own loop, built for this app. Strands: the Strands Agents loop with its own model clients. Strands on the app\'s backends: the Strands loop, but model calls go through SmolAgent\'s own clients, so only the loop differs.','All three use the same tools, budget, completion check and Stop, so you can compare them fairly.','Keep Own loop unless you are comparing loops.','Takes effect from the next question. A loop that fails shows the error on the answer; switch back here.'],
 xchk:['A second model checks every answer.','Review: the second model checks each claim against the cited pages and flags anything unsupported. Consensus: both models search and answer on their own. Where they agree and the pages back it, that stands. Where they differ, each must prove its version with page citations and they debate, up to 3 rounds. If they still disagree, you see both versions with their evidence.','Catches claims the manual does not support, missed steps and wrong page numbers.','Turn it on for diagnosis work where a wrong answer costs time or parts.','Review takes about 1.5x as long; Consensus about 2.5x. Both models can still be wrong if the search missed the right page.'],
 keys:['Keys for cloud models.','Keys are stored in Windows Credential Manager, never in a file.','Lets a role use Anthropic, OpenAI or Google Gemini.','Add a key only if you want a cloud model for a role.','Cloud models send your question and manual excerpts to that company.']};
 const tipText=k=>{const [s,hv,what,when,trade]=HELP[k];return `${s}\n\n${hv}\n\nWhat it does: ${what}\nWhen to change it: ${when}\nTrade-off: ${trade}\n\nClick for full help.`};
@@ -121,6 +122,7 @@ if(S.sec==='models')h=`<div class="sec"><header><h2>Models</h2><p>Pick a preset,
 <div class="box sec"><div class="lab" style="justify-content:space-between"><div><b>Presets</b><small>${esc(HELP.presets[0])}</small></div>${hb('presets')}</div><div class="cards pre">${presetCards()}</div></div>
 <div class="box sec"><div class="lab" style="justify-content:space-between"><div><b>Custom setup</b><small>Pick your own model for each kind of question. A preset fills this in for you. Change anything here and it becomes Custom; pick a preset card to go back.</small></div><div style="display:flex;gap:8px;align-items:center">${S.preset==='custom'?'<span class="tag warn">Custom</span>':`<span class="tag">From preset: ${esc(PRESETS.find(x=>x.id===S.preset)?.nm||'')}</span>`}${hb('thorough')}</div></div><div class="roles">${roleRow('thorough')}${roleRow('quick')}</div>
 <div class="row"><div><div class="lab"><div><b>Two-model check</b><small>A second, different model checks or debates every answer.</small></div>${hb('xchk')}</div></div><div class="ctl"><select id="chkMode" aria-label="Two-model check mode"><option value="off"${S.check.mode==='off'?' selected':''}>Off</option><option value="review"${S.check.mode==='review'?' selected':''}>Review: second model checks the answer</option><option value="consensus"${S.check.mode==='consensus'?' selected':''}>Consensus: both research, debate, agree</option></select><select id="chkModel" aria-label="Checker model">${S.models.map(m=>`<option${m.n===S.check.model?' selected':''}>${esc(m.n)}</option>`).join('')}</select></div></div>
+<div class="row"><div><div class="lab"><div><b>Agent loop</b><small>The engine that runs searches and tools for each answer. Same tools and rules either way.</small></div>${hb('xloop')}</div></div><div class="ctl"><select id="loopSel" aria-label="Agent loop">${LOOPS.map(([v,l])=>`<option value="${v}"${S.loop===v?' selected':''}>${l}</option>`).join('')}</select></div></div>
 <div class="row"><div>${lab('swap','Model swapping')}</div><div class="ctl"><label class="toggle"><input type="checkbox" id="swapT" ${S.swap?'checked':''}>${S.swap?'On':'Off'}</label><span style="color:var(--mute);font-size:13px">Last loads: Thorough ${S.roles.thorough.load} s, Quick ${S.roles.quick.load} s</span></div></div>
 <details class="row" style="display:block"><summary style="cursor:pointer;font-weight:600">Advanced</summary><div class="row" style="border:0"><div>${lab('ctx','Context')}</div><div class="ctl"><input type="number" id="ctx" value="${S.ctx}" step="1024" min="4096" style="width:140px"><span style="color:var(--mute)">tokens</span></div></div>
 <div class="row"><div><div class="lab"><div><b>KV cache</b><small>q8_0 halves the memory the context uses.</small></div></div></div><div class="ctl"><label class="toggle"><input type="radio" name="kv" value="f16" ${S.kv==='f16'?'checked':''}>f16 (default)</label><label class="toggle"><input type="radio" name="kv" value="q8_0" ${S.kv==='q8_0'?'checked':''}>q8_0</label></div></div></details></div>
@@ -262,6 +264,7 @@ if(d.rmodel){S.roles[d.rmodel].model=t.value;S.preset='custom';renderCfg();retur
 if(d.think){S.roles[d.think].think=t.checked;S.preset='custom';renderCfg();return}
 if(t.id==='chkMode'){S.check.mode=t.value;S.preset='custom';renderCfg();pill();return}
 if(t.id==='chkModel'){S.check.model=t.value;return}
+if(t.id==='loopSel'){S.loop=t.value;return}
 if(t.id==='ctx'){S.ctx=Math.max(4096,Math.round(Number(t.value)||32768));if(!DEMO)patch({num_ctx:S.ctx});return}
 if(t.name==='kv'){S.kv=t.value;if(!DEMO)patch({kv_cache:S.kv});return}
 if(t.name==='mode'){S.mode=t.value;return}});
@@ -336,6 +339,7 @@ addEventListener('hashchange',()=>setView(location.hash.slice(1)));
 const TOKEN=new URLSearchParams(location.search).get('t');
 const DEMO=!TOKEN||new URLSearchParams(location.search).has('demo');
 const api=async(path,opt={})=>{const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json','X-SmolAgent-Token':TOKEN||'',...(opt.headers||{})}});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j};
+const LOOPS=[['own','Own loop'],['strands','Strands'],['strands-app',"Strands on the app's backends"]];
 const PRESET_IDS={both:'both',swap:'swap',long:'long',card:'card',xchk:'xchk'};
 const applyState=st=>{const s=st.settings;S.real=st;
 if(st.status)S.status=st.status;
@@ -344,7 +348,7 @@ S.ctx=s.num_ctx;S.kv=s.kv_cache;S.swap=s.swapping;S.engine=s.provider==='engine'
 S.roles.thorough={...S.roles.thorough,prov:s.thorough_provider,model:s.thorough_model,think:s.thorough_think};
 S.roles.quick={...S.roles.quick,prov:s.quick_provider,model:s.quick_model,think:s.quick_think};
 S.notices=st.notices;Object.keys(st.keys||{}).forEach(k=>S.keys[k]=st.keys[k]?'••••••••':'');
-S.perfCfg={temp:s.perf_temp_limit,cap:s.perf_cloud_cap,min:s.perf_soak_minutes};S.logCfg={app:s.log_level_app,models:s.log_level_models,keep:s.logs_keep_sessions,mb:s.logs_keep_mb,folder:s.logs_folder};S.preset=s.preset||'custom';S.webCar=s.web_car||'';S.check={mode:s.check_mode,model:s.check_model};S.webTips=s.web_tips;S.webExp=s.web_exp;
+S.perfCfg={temp:s.perf_temp_limit,cap:s.perf_cloud_cap,min:s.perf_soak_minutes};S.logCfg={app:s.log_level_app,models:s.log_level_models,keep:s.logs_keep_sessions,mb:s.logs_keep_mb,folder:s.logs_folder};S.preset=s.preset||'custom';S.webCar=s.web_car||'';S.check={mode:s.check_mode,model:s.check_model};S.loop=s.harness||'own';S.webTips=s.web_tips;S.webExp=s.web_exp;
 if(S.glass!==s.ui_glass||S.fade!==s.ui_fade){S.glass=s.ui_glass;S.fade=s.ui_fade;applyLook()}
 if(st.engine)S.mdir=st.engine.models_dir;const lt=st.load_times||{};S.roles.thorough.load=lt.thorough!=null?lt.thorough.toFixed(1):'–';S.roles.quick.load=lt.quick!=null?lt.quick.toFixed(1):'–';
 CLOUDS.forEach(c=>{if(st.keys&&st.keys[c]&&!S.conn[c])S.conn[c]=[...new Set(['thorough','quick'].map(r=>S.roles[r]).filter(R=>R.prov===c&&R.model).map(R=>R.model))]});
@@ -392,6 +396,7 @@ const realChange=async e=>{if(DEMO)return;const t=e.target,d=t.dataset||{};const
   if(d.think){stop();await patch({[d.think+'_think']:t.checked});return}
   if(t.id==='chkMode'){stop();await patch({check_mode:t.value});mergeModels();rerender();return}
   if(t.id==='chkModel'){stop();await patch({check_model:t.value});mergeModels();rerender();return}
+  if(t.id==='loopSel'){stop();await patch({harness:t.value});S.loop=t.value;toast('Agent loop: '+(LOOPS.find(x=>x[0]===t.value)||[,t.value])[1]+' from the next question');return}
   if(t.id==='wTips'||t.id==='wExp'){stop();await patch({[t.id==='wTips'?'web_tips':'web_exp']:t.checked});renderMsgs();return}
   if(t.id==='glassT'||t.id==='fadeT'){stop();await patch({[t.id==='glassT'?'ui_glass':'ui_fade']:t.checked});return}
   if(t.id==='cpuOnly'){stop();await patch({cpu_only:t.checked});rerender();return}

@@ -78,6 +78,18 @@ their own licenses, mostly MIT, BSD and Apache-2.0):
   keyring                    MIT
   Pillow                     MIT-CMU (HPND)
   pywebview                  BSD-3-Clause
+  python-docx                MIT
+  openpyxl                   MIT
+  strands-agents             Apache-2.0 (the Strands agent loop, Settings → Agent loop)
+    ollama (Python client)   MIT
+    anthropic                MIT
+    openai                   Apache-2.0
+    google-genai             Apache-2.0
+    boto3, botocore          Apache-2.0
+    opentelemetry-*          Apache-2.0
+    mcp                      MIT
+    pydantic                 MIT
+    httpx                    BSD-3-Clause
   PyInstaller (bootloader)   GPL-2.0 with the PyInstaller bootloader exception
 
 

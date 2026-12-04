@@ -8,6 +8,7 @@ import inspect
 import io
 import json
 import os
+import queue
 import re
 import sqlite3
 import sys
@@ -16,7 +17,8 @@ import time
 from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
-from typing import Callable, Iterator
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator
 
 _T0 = time.perf_counter()  # module import start: startup timings in app.log are measured from here
 
@@ -77,6 +79,7 @@ class Settings:
     k: int = 8
     preset: str = ""  # an HTML_PRESETS id, or "" = Custom setup (roadmap Decision 8)
     check_mode: str = "off"  # off | review | consensus (Two-model check)
+    harness: str = "own"  # agent loop: own | strands | strands-app (Stage 2 bake-off; AGENT_LOOPS)
     check_model: str = "inkling-2-mini"
     web_tips: bool = False  # Web extras: both off = SmolAgent never goes online (ruling R13)
     web_exp: bool = False
@@ -3558,11 +3561,14 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
             "kit": {"tools": tools, "fasteners": fasteners}, "sources": sources, "structured": True}
 
 
-def build_agent(library: "Library", model: "ChatModel | None" = None, structured: bool = False) -> "OwnLoop":
-    """The agent for an answer: the own loop (Stage 2, D1') with the store tools, the system prompt (plus the
-    step-card format for the HTML UI) and the completion check (R4: cite only pages you opened)."""
+def build_agent(library: "Library", model: "ChatModel | None" = None, structured: bool = False,
+                harness: str = "own") -> "OwnLoop | StrandsLoop":
+    """The agent for an answer: the loop picked in Settings (AGENT_LOOPS; the own loop by default, D1') with the
+    store tools, the system prompt (plus the step-card format for the HTML UI) and the completion check (R4: cite
+    only pages you opened). Every loop takes the same tools and check and emits the same events."""
     prompt = SYSTEM_PROMPT + (STRUCTURED_PROMPT if structured else "")
-    return OwnLoop(store_tools(library), system=prompt, check=answer_check(library, structured))
+    make = AGENT_LOOPS.get(harness, AGENT_LOOPS["own"])[1]
+    return make(store_tools(library), system=prompt, check=answer_check(library, structured))
 
 
 def answer_check(library: "Library", structured: bool) -> Callable[[str, "LoopContext"], list[str]]:
@@ -4459,8 +4465,7 @@ class OwnLoop:
                                      + f", {elapsed:.0f} s). Start wrapping up: finish what you need and answer.")
             if over and not limit_hit:
                 limit_hit = True
-                reminders.append("Budget reached: tools are off now. Write up what you found, with its sources, and "
-                                 "say what is left to check.")
+                reminders.append(LOOP_BUDGET_TEXT)
                 yield LoopEvent("budget", "limit", {"tool_calls": used, "seconds": round(elapsed, 1)})
             if reminders:
                 msgs.append({"role": "user", "content": "[System reminder] " + " ".join(reminders)})
@@ -4582,6 +4587,478 @@ def compact_history(messages: list[dict]) -> list[dict]:
             m["images"] = []
         out.append(m)
     return out
+
+
+# ---- Strands challenger adapter (Stage 2 bake-off) ----
+STRANDS_MAX_TOKENS = 8192  # reply cap for Strands' cloud providers (Anthropic requires one)
+LOOP_BUDGET_TEXT = ("Budget reached: tools are off now. Write up what you found, with its sources, and say what is "
+                    "left to check.")
+_STRANDS: "SimpleNamespace | None" = None
+
+
+def _img_format(b: bytes) -> str:
+    if b[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if b[:4] == b"GIF8":
+        return "gif"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "webp"
+    return "png"
+
+
+def to_strands_messages(messages: list[dict]) -> list[dict]:
+    """Provider-neutral messages -> Strands (Bedrock-style) messages. The system message is dropped (it goes in
+    `system_prompt`); tool results become toolResult blocks in a user message; consecutive turns of one role are
+    merged into one message."""
+    out: list[dict] = []
+
+    def add(role: str, blocks: list[dict]) -> None:
+        if not blocks:
+            return
+        if out and out[-1]["role"] == role:
+            out[-1]["content"].extend(blocks)
+        else:
+            out.append({"role": role, "content": blocks})
+
+    for m in messages:
+        role = m["role"]
+        if role == "system":
+            continue
+        imgs = [{"image": {"format": _img_format(b), "source": {"bytes": b}}} for b in m.get("images") or []]
+        if role == "tool":
+            body = [{"text": m.get("content") or "(empty)"}] + imgs
+            add("user", [{"toolResult": {"toolUseId": m.get("tool_call_id") or "", "status": "success",
+                                         "content": body}}])
+        elif role == "assistant":
+            blocks = [{"text": m["content"]}] if m.get("content") else []
+            blocks += [{"toolUse": {"toolUseId": c["id"], "name": c["name"],
+                                    "input": c["arguments"] if isinstance(c.get("arguments"), dict) else {}}}
+                       for c in m.get("tool_calls") or []]
+            add("assistant", blocks or [{"text": "(no reply)"}])
+        else:
+            text = m.get("content") or ""
+            add("user", ([{"text": text}] if text or not imgs else []) + imgs)
+    return out
+
+
+def from_strands_messages(smsgs: list[dict]) -> list[dict]:
+    """Strands messages -> provider-neutral messages (the inverse of to_strands_messages; reasoning is dropped)."""
+    out: list[dict] = []
+    names: dict[str, str] = {}
+    for m in smsgs:
+        texts, imgs, calls = [], [], []
+        for b in m.get("content") or []:
+            if "text" in b:
+                texts.append(b["text"])
+            elif "image" in b:
+                data = (b["image"].get("source") or {}).get("bytes")
+                if data:
+                    imgs.append(data)
+            elif "toolUse" in b:
+                tu = b["toolUse"]
+                names[tu["toolUseId"]] = tu["name"]
+                calls.append({"id": tu["toolUseId"], "name": tu["name"], "arguments": tu.get("input") or {}})
+            elif "toolResult" in b:
+                tr = b["toolResult"]
+                parts = tr.get("content") or []
+                text = "\n".join(c["text"] if "text" in c else json.dumps(c["json"], default=str)
+                                 for c in parts if "text" in c or "json" in c)
+                pics = [(c["image"].get("source") or {}).get("bytes") for c in parts if "image" in c]
+                out.append({"role": "tool", "tool_call_id": tr.get("toolUseId", ""),
+                            "name": names.get(tr.get("toolUseId", ""), ""), "content": text,
+                            "images": [p for p in pics if p]})
+        if m["role"] == "assistant":
+            out.append({"role": "assistant", "content": "".join(texts), "tool_calls": calls})
+        elif texts or imgs:
+            out.append({"role": "user", "content": "\n".join(texts), "images": imgs})
+    return out
+
+
+def _strands_text(message: dict | None) -> str:
+    return "".join(b.get("text", "") for b in (message or {}).get("content") or [] if "text" in b)
+
+
+def _prune_strands(smsgs: list[dict], done: set, keep: int = LOOP_KEEP_TOOL_RESULTS) -> None:
+    """The own loop's prune on Strands messages: tool results older than the last `keep` are shortened and lose
+    their images (in place; `done` holds the ids already pruned)."""
+    results = [b["toolResult"] for m in smsgs if m["role"] == "user"
+               for b in m.get("content") or [] if "toolResult" in b]
+    for tr in results[:-keep] if keep else results:
+        tid = tr.get("toolUseId")
+        if tid in done:
+            continue
+        done.add(tid)
+        new, dropped = [], 0
+        for c in tr.get("content") or []:
+            if "image" in c:
+                dropped += 1
+                continue
+            if "text" in c and len(c["text"]) > LOOP_PRUNED_PREVIEW:
+                c = {"text": c["text"][:LOOP_PRUNED_PREVIEW] + " […pruned: call the tool again for the full result]"}
+            new.append(c)
+        if dropped:
+            new.append({"text": f"[{dropped} image(s) removed]"})
+        tr["content"] = new or [{"text": "(pruned)"}]
+
+
+def _strands_kit() -> "SimpleNamespace":
+    """Strands' classes and the app's two model classes for it, imported on first use (the own loop never pays
+    the import)."""
+    global _STRANDS
+    if _STRANDS is not None:
+        return _STRANDS
+    from strands import Agent
+    from strands.agent.conversation_manager import NullConversationManager
+    from strands.hooks import (AfterModelCallEvent, AfterToolCallEvent, BeforeModelCallEvent, BeforeToolCallEvent,
+                               HookProvider)
+    from strands.models import Model
+    from strands.models.ollama import OllamaModel
+    from strands.tools.tools import PythonAgentTool
+
+    class ThinkingOllama(OllamaModel):
+        """Strands' Ollama provider plus the `think` switch (num_ctx and keep_alive go in its own config)."""
+
+        def __init__(self, host: str, think: bool | None = None, **config: Any) -> None:
+            super().__init__(host, **config)
+            self._think = think
+
+        def format_request(self, *a: Any, **k: Any) -> dict:
+            req = super().format_request(*a, **k)
+            if self._think is not None:
+                req["think"] = self._think
+            return req
+
+    class AppModel(Model):
+        """A Strands model that talks through the app's own ChatModel (its backends and Models log). Used for
+        models with no Strands provider mapping (the test fakes) and for a harness-only comparison."""
+
+        def __init__(self, chat: "ChatModel") -> None:
+            self.chat = chat
+            self.config = {"model_id": chat.model}
+
+        def update_config(self, **config: Any) -> None:
+            self.config.update(config)
+
+        def get_config(self) -> dict:
+            return self.config
+
+        async def structured_output(self, output_model: Any, prompt: Any, system_prompt: str | None = None,
+                                    **kwargs: Any):  # pragma: no cover - the app's format pass is used instead
+            raise NotImplementedError("structured output goes through the app's format pass")
+            yield {}
+
+        async def stream(self, messages: list, tool_specs: list | None = None, system_prompt: str | None = None,
+                         **kwargs: Any):
+            msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) \
+                + from_strands_messages(messages)
+            tools = [{"name": s["name"], "description": s.get("description", ""),
+                      "parameters": (s.get("inputSchema") or {}).get("json") or {}} for s in tool_specs or []]
+            yield {"messageStart": {"role": "assistant"}}
+            open_kind, calls, usage, t0 = None, [], {}, time.perf_counter()
+            for d in self.chat.chat(msgs, tools or None, stop=kwargs.get("cancel_signal"), purpose="agent"):
+                if d.kind in ("thinking", "content") and d.text:
+                    kind = "reasoning" if d.kind == "thinking" else "text"
+                    if open_kind != kind:
+                        if open_kind:
+                            yield {"contentBlockStop": {}}
+                        yield {"contentBlockStart": {"start": {}}}
+                        open_kind = kind
+                    delta = {"reasoningContent": {"text": d.text}} if kind == "reasoning" else {"text": d.text}
+                    yield {"contentBlockDelta": {"delta": delta}}
+                elif d.kind == "tool_calls":
+                    calls = d.tool_calls
+                elif d.kind == "done":
+                    usage = d.usage
+            if open_kind:
+                yield {"contentBlockStop": {}}
+            for c in calls:
+                yield {"contentBlockStart": {"start": {"toolUse": {"name": c["name"], "toolUseId": c["id"]}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(c.get("arguments") or {})}}}}
+                yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use" if calls else "end_turn"}}
+            tin, tout = usage.get("tokens_in") or 0, usage.get("tokens_out") or 0
+            yield {"metadata": {"usage": {"inputTokens": tin, "outputTokens": tout, "totalTokens": tin + tout},
+                                "metrics": {"latencyMs": int((time.perf_counter() - t0) * 1000)}}}
+
+    class Hooks(HookProvider):
+        def __init__(self, callbacks: list) -> None:
+            self.callbacks = callbacks
+
+        def register_hooks(self, registry: Any, **kwargs: Any) -> None:
+            for event, fn in self.callbacks:
+                registry.add_callback(event, fn)
+
+    _STRANDS = SimpleNamespace(Agent=Agent, Null=NullConversationManager, Hooks=Hooks, Tool=PythonAgentTool,
+                               BeforeTool=BeforeToolCallEvent, AfterTool=AfterToolCallEvent,
+                               BeforeModel=BeforeModelCallEvent, AfterModel=AfterModelCallEvent,
+                               ThinkingOllama=ThinkingOllama, AppModel=AppModel)
+    return _STRANDS
+
+
+def strands_model(model: "ChatModel", native: bool = True) -> tuple[Any, bool]:
+    """The Strands model for one of the app's models: Strands' own providers (Ollama with think + num_ctx, OpenAI,
+    Anthropic, Gemini; Stage 2 step 5), or the app's backends through AppModel when `native` is off or the backend
+    has no mapping. Returns (model, native?)."""
+    k = _strands_kit()
+    b = model.backend
+    if native and isinstance(b, OllamaBackend):
+        return k.ThinkingOllama(b.base, think=model.think, model_id=model.model, keep_alive=b.keep_alive,
+                                options={"num_ctx": b.num_ctx, **model.options}), True
+    if native and isinstance(b, OpenAIBackend):
+        from strands.models.openai import OpenAIModel
+        return OpenAIModel(client_args={"api_key": b.key, "base_url": b.base + "/v1", "timeout": CLOUD_TIMEOUT_S},
+                           model_id=model.model, params=dict(model.options)), True
+    if native and isinstance(b, AnthropicBackend):
+        from strands.models.anthropic import AnthropicModel
+        return AnthropicModel(client_args={"api_key": b.key, "base_url": b.base, "timeout": CLOUD_TIMEOUT_S},
+                              model_id=model.model, max_tokens=STRANDS_MAX_TOKENS, params=dict(model.options)), True
+    if native and isinstance(b, GeminiBackend):
+        from strands.models.gemini import GeminiModel
+        return GeminiModel(client_args={"api_key": b.key, "http_options": {"base_url": b.base,
+                                                                           "timeout": CLOUD_TIMEOUT_S * 1000}},
+                           model_id=model.model, params=dict(model.options)), True
+    return k.AppModel(model), False
+
+
+class StrandsLoop:
+    """The challenger AgentLoop adapter (Stage 2 step 5): Strands' Agent runs the same tools, with the same
+    contract events, budgets (50/80 % reminders, then tools off and a write-up), repeat nudge, completion check,
+    pruning, spill + read_more, per-tool timeouts and Stop. Model calls go to Strands' own providers and are written
+    to the Models log from its hooks. Picked in Settings (`harness`); the bake-off decides the default."""
+    name = "strands"
+
+    def __init__(self, tools: list[AgentTool], system: str = "", check: Callable[[str, LoopContext], list[str]] | None = None,
+                 parallel: int = LOOP_PARALLEL_TOOLS, native: bool = True) -> None:
+        self._own = OwnLoop(tools, system, check, parallel)
+        self.tools, self.alias, self.system, self.check = self._own.tools, self._own.alias, system, check
+        self.native = native
+
+    def run(self, model: "ChatModel", messages: list[dict], budget: Budget | None = None,
+            stop: threading.Event | None = None, tools_on: bool = True) -> Iterator[LoopEvent]:
+        budget = budget or Budget()
+        ctx = LoopContext(stop=stop or threading.Event())
+        try:
+            k = _strands_kit()
+            smodel, native = strands_model(model, self.native)
+        except Exception as e:  # noqa: BLE001 - an install problem is an answer error, not a crash
+            yield LoopEvent("error", f"Strands isn't available: {_one_line(e)}", {"exception": e})
+            return
+        if self.system and not (messages and messages[0]["role"] == "system"):
+            messages.insert(0, {"role": "system", "content": self.system})
+        system = messages[0]["content"] if messages and messages[0]["role"] == "system" else ""
+        own, lock, q = self._own, threading.Lock(), queue.Queue()
+        st: dict = {"attempted": 0, "used": 0, "over": False, "writeup": False, "warned": set(), "repeats": {},
+                    "t0": time.perf_counter(), "usage": {}, "call_t0": None, "ttft": None, "results": {},
+                    "pruned": set()}
+        stats = {"requests": 0, "tool_calls": 0, "tokens_in": 0, "tokens_out": 0, "ttft_s": None, "adapter": self.name}
+
+        def frac() -> tuple[float, float]:
+            el = time.perf_counter() - st["t0"]
+            return max((st["used"] / budget.max_tool_calls) if budget.max_tool_calls else 0,
+                       (el / budget.max_seconds) if budget.max_seconds else 0), el
+
+        def make(tool: AgentTool):
+            def fn(tool_use: dict, **_: Any) -> dict:
+                args = tool_use.get("input") if isinstance(tool_use.get("input"), dict) else {}
+                call = {"id": tool_use["toolUseId"], "name": tool.name, "arguments": args}
+                from concurrent.futures import ThreadPoolExecutor
+                from concurrent.futures import TimeoutError as FutTimeout
+                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tool")
+                try:  # each tool has its own time limit, as in the own loop
+                    res, secs, ok = pool.submit(own._execute, call, ctx).result(timeout=tool.timeout_s)
+                except FutTimeout:
+                    res, secs, ok = ToolResult("The tool took too long and was stopped."), tool.timeout_s, False
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                with lock:
+                    for r in res.refs:
+                        ctx.read.add((r["file"], r["page"]))
+                    ctx.calls.append({"name": tool_use["name"], "arguments": args, "seconds": round(secs, 3), "ok": ok})
+                    st["results"][call["id"]] = (res, secs, ok)
+                    text = own._spill(ctx, res.text)
+                body = [{"text": text}] + ([{"image": {"format": _img_format(b), "source": {"bytes": b}}}
+                                            for b in res.images] if model.vision else [])
+                return {"toolUseId": call["id"], "status": "success" if ok else "error", "content": body}
+            return fn
+
+        offered = [t for t in self.tools.values() if not (t.needs_vision and not model.vision)]
+        if offered:
+            offered.append(own._read_more())
+        stools = {t.name: k.Tool(t.name, {"name": t.name, "description": t.description,
+                                          "inputSchema": {"json": t.parameters}}, make(t)) for t in offered}
+
+        def before_tool(ev: Any) -> None:
+            name = ev.tool_use["name"]
+            if ev.selected_tool is None and self.alias.get(name) in stools:  # v0.3 names still work
+                ev.selected_tool = stools[self.alias[name]]
+            with lock:
+                st["attempted"] += 1
+                over = (bool(budget.max_tool_calls) and st["attempted"] > budget.max_tool_calls) or frac()[0] >= 1
+                first = over and not st["over"]
+                st["over"] = st["over"] or over
+            if over:
+                ev.cancel_tool = LOOP_BUDGET_TEXT
+                if first:
+                    q.put(LoopEvent("budget", "limit", {"tool_calls": st["used"],
+                                                        "seconds": round(frac()[1], 1)}))
+                    ev.agent.cancel(after_current_tools=True)
+                return
+            q.put(LoopEvent("tool_start", name, {"id": ev.tool_use["toolUseId"], "arguments": ev.tool_use.get("input")}))
+
+        def after_tool(ev: Any) -> None:
+            if ev.cancel_message is not None:
+                return
+            name, tid = ev.tool_use["name"], ev.tool_use["toolUseId"]
+            notes = []
+            with lock:
+                st["used"] += 1
+                stats["tool_calls"] += 1
+                key = json.dumps([self.alias.get(name, name), ev.tool_use.get("input")], sort_keys=True, default=str)
+                n = st["repeats"][key] = st["repeats"].get(key, 0) + 1
+                f, el = frac()
+                for mark in (50, 80):
+                    if f * 100 >= mark and mark not in st["warned"] and f < 1:
+                        st["warned"].add(mark)
+                        notes.append(f"Budget: {mark} % used ({st['used']} tool calls"
+                                     + (f" of {budget.max_tool_calls}" if budget.max_tool_calls else "")
+                                     + f", {el:.0f} s). Start wrapping up: finish what you need and answer.")
+                if n == budget.repeat_nudge:
+                    notes.append(f"You made the same tool call {budget.repeat_nudge} times with the same arguments. "
+                                 "Change approach or answer with what you have.")
+                res, secs, ok = st["results"].get(tid, (None, ev.duration or 0.0, ev.exception is None))
+            if notes and isinstance(ev.result, dict):  # reminders ride on the tool result: never between a call and it
+                r = dict(ev.result)
+                r["content"] = list(r.get("content") or []) + [{"text": "[System reminder] " + " ".join(notes)}]
+                ev.result = r
+            text = res.text if res is not None else _strands_text({"content": (ev.result or {}).get("content")})
+            q.put(LoopEvent("tool_end", name, {"id": tid, "seconds": round(secs, 3), "ok": ok, "preview": text[:200],
+                                               "refs": res.refs if res is not None else []}))
+
+        def before_model(ev: Any) -> None:
+            _prune_strands(ev.agent.messages, st["pruned"])
+            f, el = frac()
+            if budget.max_seconds and el >= budget.max_seconds and not st["writeup"] and not st["over"]:
+                st["over"] = True
+                q.put(LoopEvent("budget", "limit", {"tool_calls": st["used"], "seconds": round(el, 1)}))
+                ev.cancel = LOOP_BUDGET_TEXT
+                return
+            st.update(call_t0=time.perf_counter(), ttft=None, usage={})
+
+        def after_model(ev: Any) -> None:
+            secs = time.perf_counter() - (st["call_t0"] or time.perf_counter())
+            u = st["usage"]
+            with lock:
+                stats["requests"] += 1
+                stats["tokens_in"] += u.get("tokens_in") or 0
+                stats["tokens_out"] += u.get("tokens_out") or 0
+                if stats["ttft_s"] is None:
+                    stats["ttft_s"] = st["ttft"]
+            q.put(LoopEvent("usage", "", {**u, "ttft_s": st["ttft"], "seconds": round(secs, 3)}))
+            if not native or not TELEMETRY.on("models", "error"):
+                return  # AppModel requests are logged by ChatModel itself
+            rec = {"model": model.model, "provider": model.provider, "role": model.role or None, "adapter": self.name,
+                   "options": {"think": model.think, **model.options}, "seconds": round(secs, 3),
+                   "ttft_s": round(st["ttft"], 3) if st["ttft"] is not None else None, **u}
+            if ev.exception is not None:
+                TELEMETRY.error("request", f"{model.model} failed: {_one_line(ev.exception)}", ev.exception,
+                                stream="models", **rec)
+                return
+            msg = ev.stop_response.message if ev.stop_response else {}
+            calls = [b["toolUse"] for b in msg.get("content") or [] if "toolUse" in b]
+            reply = _strands_text(msg)
+            detail = TELEMETRY.on("models", "detail")
+            rec["tool_calls"] = [{"name": c["name"], "arguments": c.get("input") if detail else
+                                  _cut(json.dumps(c.get("input"), ensure_ascii=False, default=str), 500)} for c in calls]
+            if detail:
+                rec["messages"] = [{"role": m["role"], "content": m.get("content") or "",
+                                    **({"images": f"{len(m['images'])} image(s)"} if m.get("images") else {}),
+                                    **({"tool_calls": m["tool_calls"]} if m.get("tool_calls") else {})}
+                                   for m in from_strands_messages(ev.agent.messages)]
+                rec["reply"] = reply
+            else:
+                rec["reply_preview"] = _cut(reply, LOG_PREVIEW)
+            tout = u.get("tokens_out")
+            TELEMETRY.model("request", f"{model.model}: {tout if tout is not None else '?'} tokens in {secs:.1f} s"
+                            + (f", called {', '.join(c['name'] for c in calls)}" if calls else ""), **rec)
+
+        def on_event(**kw: Any) -> None:
+            if kw.get("data") or kw.get("reasoningText"):
+                if st["ttft"] is None and st["call_t0"] is not None:
+                    st["ttft"] = time.perf_counter() - st["call_t0"]
+                q.put(LoopEvent("delta", kw["data"]) if kw.get("data") else LoopEvent("thinking", kw["reasoningText"]))
+            raw = kw.get("event")
+            if isinstance(raw, dict) and "metadata" in raw:
+                u = raw["metadata"].get("usage") or {}
+                st["usage"] = {"tokens_in": u.get("inputTokens"), "tokens_out": u.get("outputTokens")}
+
+        model_hooks = [(k.BeforeModel, before_model), (k.AfterModel, after_model)]
+
+        def agent_for(msgs: list, tools: list) -> Any:
+            return k.Agent(model=smodel, messages=msgs, tools=tools, system_prompt=system or None,
+                           callback_handler=on_event, conversation_manager=k.Null(),
+                           hooks=[k.Hooks(model_hooks + ([(k.BeforeTool, before_tool), (k.AfterTool, after_tool)]
+                                                         if tools else []))])
+
+        def invoke(agent: Any, prompt: Any):
+            def work() -> None:
+                try:
+                    q.put(("result", agent(prompt, cancel_signal=ctx.stop, limits={"turns": LOOP_HARD_TURNS})))
+                except BaseException as e:  # noqa: BLE001 - handed to the consumer
+                    q.put(("exc", e))
+            threading.Thread(target=work, daemon=True, name="strands-agent").start()
+            while True:
+                item = q.get()
+                if isinstance(item, LoopEvent):
+                    yield item
+                else:
+                    return item
+
+        history, last = messages[:-1], messages[-1]
+        pre = to_strands_messages(history)
+        start = len(pre)
+        agent = agent_for(pre, list(stools.values()) if tools_on else [])
+        prompt: Any = (to_strands_messages([last]) or [{"content": [{"text": ""}]}])[0]["content"]
+        checks, answer, problems = 0, "", []
+        try:
+            while True:
+                kind, res = yield from invoke(agent, prompt)
+                if kind == "exc":
+                    yield LoopEvent("error", _one_line(res), {"exception": res})
+                    return
+                answer = _strands_text(res.message)
+                if ctx.stop.is_set():
+                    yield LoopEvent("answer", answer, {"stopped": True, "read": ctx.read, "calls": ctx.calls})
+                    return
+                if st["over"] and not st["writeup"]:
+                    st["writeup"] = True  # tools off: one more request without them for the write-up
+                    agent = agent_for(agent.messages, [])
+                    prompt = "[System reminder] " + LOOP_BUDGET_TEXT
+                    continue
+                if str(res.stop_reason).startswith("limit"):
+                    yield LoopEvent("error", "The model kept calling tools without finishing.", {})
+                    return
+                problems = self.check(answer, ctx) if self.check else []
+                if problems and checks < LOOP_MAX_CHECK_ROUNDS and not st["over"]:
+                    checks += 1
+                    yield LoopEvent("notice", "completion check: " + "; ".join(problems))
+                    prompt = "[System reminder] Before finishing, fix this: " + "; ".join(problems)
+                    continue
+                break
+        finally:  # the session keeps this turn, whatever happened
+            messages.extend(from_strands_messages(agent.messages[start + 1:]))
+        stats["seconds"] = round(time.perf_counter() - st["t0"], 2)
+        yield LoopEvent("stats", "", stats)
+        yield LoopEvent("answer", answer, {"read": ctx.read, "calls": ctx.calls, "problems": problems,
+                                           "budget_hit": st["over"]})
+
+
+# The agent loops the app can run, by Settings `harness` id: (label, factory). Every factory takes
+# (tools, system=, check=) and returns an object with .run(model, messages, budget, stop, tools_on) -> LoopEvents.
+AGENT_LOOPS: dict[str, tuple[str, Callable[..., Any]]] = {
+    "own": ("Own loop", OwnLoop),
+    "strands": ("Strands", StrandsLoop),
+    "strands-app": ("Strands on the app's backends", lambda tools, **kw: StrandsLoop(tools, native=False, **kw)),
+}
 
 
 # ===== ENGINE =====
@@ -7699,7 +8176,7 @@ class Core:
                   stop: threading.Event | None = None):
         """Run the agent loop for one answer: yields step Events, returns (answer, pages read, last usage).
         `msgs` (history + the new question) is extended with the turn's messages."""
-        loop = build_agent(self.library, model, structured)
+        loop = build_agent(self.library, model, structured, self.settings.harness)
         answer, read, usage = None, set(), {}
         tag = f"[{label}] " if label else ""
         for ev in loop.run(model, msgs, loop_budget(model), stop=stop):
@@ -9070,7 +9547,8 @@ def perf_app_answer(library: "Library", s: Settings, base: str, model: str) -> d
     t0 = time.perf_counter()
     try:
         model = build_model(s2, "thorough", engine_url=base, can_think=False)
-        loop = build_agent(library, model, structured=True)
+        loop = build_agent(library, model, structured=True, harness=s.harness)
+        out["harness"] = s.harness
         raw, read, requests_ = "", set(), 0
         for ev in loop.run(model, [{"role": "user", "content": PERF_APP_QUESTION}], loop_budget(model)):
             if ev.kind == "error":
@@ -9484,7 +9962,8 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
 
 
 _CHOICES = {"provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
-            "check_mode": ("off", "review", "consensus"), "thorough_provider": ("local",) + CLOUD_IDS,
+            "check_mode": ("off", "review", "consensus"), "harness": tuple(AGENT_LOOPS),
+            "thorough_provider": ("local",) + CLOUD_IDS,
             "quick_provider": ("local",) + CLOUD_IDS, "preset": ("",) + PRESET_IDS,
             "pack_source_kind": ("", "folder", "address", "github"),
             "log_level_app": LOG_LEVELS, "log_level_models": LOG_LEVELS}
@@ -10564,10 +11043,11 @@ def _log_result(log_path: Path, line: str) -> None:
 SELFTEST_FAKE_ANSWER = "Unbolt the two caliper guide bolts (sample.pdf, p.1)."
 
 
-def _agent_roundtrip(library: "Library") -> None:
-    """Selftest step: one full agent turn the way Core.ask runs it (build_model → build_agent → the loop) against
-    a fake Ollama on 127.0.0.1 (no network). The fake streams a search call, then an answer. It catches a frozen
-    build that lacks any lazily loaded piece of the chat path."""
+def _agent_roundtrip(library: "Library", harness: str = "own") -> None:
+    """Selftest step: one full agent turn the way Core.ask runs it (build_model → the loop picked by `harness`)
+    against a fake Ollama on 127.0.0.1 (no network). The fake streams a search call, then an answer. It catches a
+    frozen build that lacks any lazily loaded piece of the chat path (for Strands: its Ollama client, hooks and
+    OpenTelemetry entry points)."""
     import http.server
 
     chats: list[str] = []  # the tool each /api/chat reply asked for, in order
@@ -10595,7 +11075,8 @@ def _agent_roundtrip(library: "Library") -> None:
                     msg = {"role": "assistant", "content": SELFTEST_FAKE_ANSWER}
                     chats.append("answer")
                 self._send({"model": "selftest", "created_at": "2026-01-01T00:00:00Z", "message": msg,
-                            "done": True, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
+                            "done": True, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1,
+                            "total_duration": 1_000_000, "eval_duration": 500_000})
             elif path == "/api/show":
                 self._send({"capabilities": ["completion", "tools"], "model_info": {}})
             else:
@@ -10614,7 +11095,8 @@ def _agent_roundtrip(library: "Library") -> None:
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
         url = f"http://127.0.0.1:{server.server_address[1]}"
         model = build_model(Settings(provider="ollama", ollama_url=url, thorough_model="selftest"), "thorough")
-        loop = OwnLoop(store_tools(library))  # no completion check: the fake answer cites an unread page
+        # no completion check: the fake answer cites an unread page
+        loop = AGENT_LOOPS[harness][1](store_tools(library))
         searched, answer, observed = False, None, ""
         for ev in loop.run(model, [{"role": "user", "content": ENGINE_SELFTEST_QUESTION}]):
             if ev.kind == "tool_start" and ev.text == "search_manuals":
@@ -10622,7 +11104,7 @@ def _agent_roundtrip(library: "Library") -> None:
             elif ev.kind == "tool_end" and ev.text == "search_manuals":
                 observed = ev.data.get("preview") or ""
             elif ev.kind == "error":
-                raise AssertionError(f"agent round-trip: {ev.text}")
+                raise AssertionError(f"agent round-trip ({harness}): {ev.text}")
             elif ev.kind == "answer":
                 answer = ev.text
         assert searched and "(sample.pdf, p.1)" in observed, \
@@ -10658,6 +11140,10 @@ def _cloud_imports_check() -> None:
                 raise AssertionError(f"cloud-imports: the {provider} path can't import: {_one_line(e)}") from e
             else:
                 raise AssertionError(f"cloud-imports: {provider} answered from {SELFTEST_UNREACHABLE}")
+            try:  # Strands' own provider for it: its client library is bundled and imports
+                strands_model(model)
+            except ImportError as e:
+                raise AssertionError(f"cloud-imports: Strands' {provider} provider can't import: {_one_line(e)}") from e
     finally:
         for k, v in saved.items():
             if v is None:
@@ -10681,6 +11167,8 @@ def _selftest_body() -> None:
             assert got and got[0].page == 1, f"'remove brake caliper' should hit page 1, got {got[:1]}"
             _agent_roundtrip(lib)
             _log_result(log, "selftest step agent-roundtrip OK")
+            _agent_roundtrip(lib, "strands")  # the bundled challenger loop (Stage 2 bake-off)
+            _log_result(log, "selftest step strands-roundtrip OK")
             jpg = render_page_jpeg(lib, "sample.pdf", 2, 100)  # the viewer's page images and figure boxes
             assert jpg.is_file() and jpg.read_bytes()[:2] == b"\xff\xd8", "page render: no JPEG"
             meta = page_meta(lib, "sample.pdf", 2, ocr=None)
