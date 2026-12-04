@@ -114,7 +114,34 @@ const engTag=()=>{if(DEMO)return '<span class="tag ok" style="align-self:flex-st
   if(e.job)return `<span class="tag warn" style="align-self:flex-start">${esc(e.job)}… ${t&&!t.finished?esc(t.text):''}</span>`;
   if(!e.installed)return `<span class="tag bad" style="align-self:flex-start">Not installed</span><span role="button" tabindex="0" class="tag acc" id="engInstall" style="align-self:flex-start;cursor:pointer">Install engine</span>`;
   return `<span class="tag ${e.running?'ok':'warn'}" style="align-self:flex-start">${e.running?'Running':'Stopped'} · Ollama ${esc(e.installed)} · ${S.cpu?'CPU only':on+' GPU'+(on===1?'':'s')}</span>`};
-const SECS=[['models','Models','models'],['gpus','GPUs','chip'],['engine','Engine','engine'],['cloud','Cloud','cloud'],['web','Web extras','book'],['display','Display','panel'],['perf','Performance','chip'],['logs','Logs','log']];
+const SECS=[['chat','Chat','chat'],['monitor','Monitor','chip'],['models','Models','models'],['gpus','GPUs','chip'],['engine','Engine','engine'],['cloud','Cloud','cloud'],['web','Web extras','book'],['display','Display','panel'],['perf','Performance','chip'],['logs','Logs','log']];
+const cRow=(t,d,ctl)=>`<div class="row"><div><div class="lab"><div><b>${t}</b><small>${d}</small></div></div></div><div class="ctl">${ctl}</div></div>`;
+const cTog=(k,v)=>`<label class="toggle"><input type="checkbox" data-set="${k}" data-kind="bool" ${v?'checked':''}>${v?'On':'Off'}</label>`;
+const cSel=(k,v,opts,kind='str')=>`<select data-set="${k}" data-kind="${kind}" aria-label="${k}">${opts.map(([o,l])=>`<option value="${o}"${String(o)===String(v)?' selected':''}>${l}</option>`).join('')}</select>`;
+const chatCfgHtml=()=>{const s=S.chatSet||{};return `<div class="sec"><header><h2>Chat</h2><p>How answers are made and shown, and where chats are kept. Changes apply from the next question.</p></header>
+<div class="box sec"><div class="lab"><div><b>Answers and tools</b></div></div>
+${cRow('Default answer mode','The mode a new chat starts in. You can still switch per question.',cSel('chat_mode_default',s.chat_mode_default,[['auto','Auto'],['quick','Quick'],['thorough','Thorough']]))}
+${cRow('Max tool calls per answer','Searches, page reads and other tools one answer may use. At 50 % and 80 % the model is told to wrap up; at the limit it writes up what it found and you get Keep going.',cSel('chat_max_tools',s.chat_max_tools,[[0,'Model default (25 local · 50 cloud)'],...[5,10,15,25,40,50,75,100].map(n=>[n,String(n)]),[101,'No limit']],'int'))}
+${cRow('Max time per answer','Same wrap-up as the tool limit, by the clock.',cSel('chat_max_minutes',s.chat_max_minutes,[[0,'No limit'],...[1,2,5,10,15,20,30].map(n=>[n,n+' min'])],'int'))}
+${cRow('Web search','Look on the web for owner tips and experiences after each job answer (Web extras). The models get their own web tools in a later stage.',cTog('web_tips',s.web_tips))}
+${cRow('Open cited diagrams automatically','When an answer arrives, open the page it cites first in the diagram viewer.',cTog('chat_auto_open',s.chat_auto_open))}</div>
+<div class="box sec"><div class="lab"><div><b>Live view</b></div></div>
+${cRow('Thinking','Compact: one line that scrolls as the model thinks; click it to open. Expanded: open from the start.',cSel('chat_thinking_view',s.chat_thinking_view,[['compact','Compact'],['expanded','Expanded'],['hidden','Hidden']]))}
+${cRow('Tool activity','Compact: the last three actions, rolling up as new ones start; click to see them all.',cSel('chat_activity_view',s.chat_activity_view,[['compact','Compact'],['expanded','Expanded'],['hidden','Hidden']]))}
+${cRow('Numbers under each answer','Model, where it ran, time, first token, tokens a second, tool calls, load time.',cTog('chat_footer',s.chat_footer))}
+${cRow('Text size','',cSel('chat_text_size',s.chat_text_size,[['small','Small'],['normal','Normal'],['large','Large']]))}
+${cRow('Spacing','',cSel('chat_density',s.chat_density,[['roomy','Roomy'],['compact','Compact']]))}</div>
+<div class="box sec"><div class="lab"><div><b>When an answer is ready</b></div></div>
+${cRow('Notify me','If the app isn\'t in front: flash its taskbar button and the window title.',cTog('chat_notify',s.chat_notify))}
+${cRow('Play a chime','',cTog('chat_notify_sound',s.chat_notify_sound))}
+${cRow('Only for answers longer than','',cSel('chat_notify_after_s',s.chat_notify_after_s,[[0,'Always'],[10,'10 s'],[30,'30 s'],[60,'1 min'],[120,'2 min'],[300,'5 min']],'int'))}</div>
+<div class="box sec"><div class="lab"><div><b>Storage</b></div></div>
+${cRow('Chats folder','Every chat is saved here after each answer. Private chats never are.',`<code class="pathc">${esc(CM.folder||'…')}</code><button type="button" class="ghost" id="chatsMove">Change…</button>`)}
+${cRow('Delete old chats','Chats not opened for this long are deleted. Pinned chats are always kept.',cSel('chat_keep_days',s.chat_keep_days,[[0,'Never'],[30,'After 30 days'],[90,'After 90 days'],[180,'After 6 months'],[365,'After a year']],'int'))}</div></div>`};
+const monCfgHtml=()=>{const on=new Set(S.monItems||[]);const it=[['gpu','GPU load','One donut per GPU you use: how busy it is.'],['vram','VRAM','One donut per GPU: how full its memory is. Shows whether a model fits.'],['cpu','CPU','All cores together.'],['ram','RAM','System memory.']];
+return `<div class="sec"><header><h2>Monitor</h2><p>The pill at the top right: small donuts with the live number inside. It gets wider with each one you turn on. Click it for the full view.</p></header>
+<div class="box sec"><div class="lab"><div><b>Preview</b></div></div><div style="padding:6px 0 4px"><span class="pill mon hasd" style="display:inline-flex;margin:0"><span class="mond">${pillDonuts()||'<small style="color:var(--mute)">No data yet</small>'}</span></span></div></div>
+<div class="box sec"><div class="lab"><div><b>Donuts in the pill</b><small>Numbers come from nvidia-smi and Windows once a second.</small></div></div>${it.map(([k,t,d])=>cRow(t,d,`<label class="toggle"><input type="checkbox" data-mon="${k}" ${on.has(k)?'checked':''}>${on.has(k)?'On':'Off'}</label>`)).join('')}</div></div>`};
 const renderCfg=()=>{$('#side').innerHTML=SECS.map(([k,t,i])=>`<a href="#config" data-sec="${k}" aria-current="${S.sec===k}">${ic(i)}${t}</a>`).join('')+`<a href="#setup" data-v="setup">${ic('wrench')}Run setup again</a>`;
 if(S.sec==='logs'&&$('#lgRoot')){lgSoft();return}  // the viewer keeps its rows, scroll and open details
 let h='';
@@ -136,6 +163,7 @@ ${S.engine==='own'?`<div class="row"><div><div class="lab"><div><b>Ollama addres
 <div class="row"><div><div class="lab"><div><b>Engine version</b><small>Update installs the newest Ollama, which may be newer than the tested v0.40.9.</small></div></div></div><div class="ctl"><button type="button" id="engRestart" data-t="Engine restarted">Restart</button><button type="button" id="engUpdate" data-t="Checking for a newer Ollama…">Update</button>${S.engMsg?`<span style="color:var(--mute);font-size:13px">${esc(S.engMsg)}</span>`:''}</div></div>`}</div></div>`;
 if(S.sec==='cloud')h=`<div class="sec"><header><h2>Cloud</h2><p>Optional. A role set to a cloud model sends questions and manual excerpts to that company.</p></header><div class="box sec">${lab('keys','API keys')}${[['anthropic','Anthropic (Claude)'],['openai','OpenAI'],['gemini','Google Gemini']].map(([k,t])=>`<div class="row"><div><b>${t}</b>${S.conn[k]?`<small class="tag ok" style="display:inline-block;margin-left:6px">Connected · ${S.conn[k].length} models</small>`:''}</div><div class="ctl"><input type="password" data-key="${k}" placeholder="Paste API key" value="${esc(S.keys[k])}" style="flex:1" aria-label="${t} API key"><button type="button" data-test="${k}">Test</button></div></div>`).join('')}</div></div>`;
 if(S.sec==='web')h=`<div class="sec"><header><h2>Web extras</h2><p>Extra context from the internet, shown under each step when you press Expand. The manual stays the authority. With both off, SmolAgent never goes online.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Community tips</b><small>Tips and tricks from DIY guides and parts suppliers, with a link to each source. Shown in a blue box marked “not in the manual”.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wTips" ${S.webTips?'checked':''}>${S.webTips?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Owner experiences</b><small>What owners report from doing the job themselves, gathered from forums, with links. Shown in a purple box.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wExp" ${S.webExp?'checked':''}>${S.webExp?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Car for web searches</b><small>Leave empty to read it from the manual (for example “VW Passat CC 2009”).</small></div></div></div><div class="ctl"><input type="text" id="webCar" value="${esc(S.webCar||'')}" placeholder="2014 VW CC" style="flex:1" aria-label="Car for web searches"></div></div><div class="row"><div><div class="lab"><div><b>Brave Search API key</b><small>Optional. Without a key SmolAgent searches DuckDuckGo; with one it uses Brave Search.</small></div></div></div><div class="ctl"><input type="password" id="braveKey" placeholder="${S.keys.brave?'Saved · paste to replace':'Paste Brave API key'}" style="flex:1" aria-label="Brave Search API key"><button type="button" id="braveSave">Save</button></div></div><div class="row"><div><div class="lab"><div><b>How it works</b><small>A web search runs once per job, after the manual answer, and the results are kept with the chat. Your question goes to the search provider; your manuals and files never do.</small></div></div></div><div class="ctl"></div></div></div></div>`;
+if(S.sec==='chat')h=chatCfgHtml();if(S.sec==='monitor')h=monCfgHtml();
 if(S.sec==='display')h=`<div class="sec"><header><h2>Display</h2><p>How the chat looks.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Glass chat bar</b><small>The message box floats over the chat with a frosted, see-through background, and the chat scrolls under it. Turn off for a solid bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="glassT" ${S.glass?'checked':''}>${S.glass?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Fade at the top of the chat</b><small>Messages blur out as they scroll under the title bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="fadeT" ${S.fade?'checked':''}>${S.fade?'On':'Off'}</label></div></div></div></div>`;
 if(S.sec==='perf')h=perfHtml();
 if(S.sec==='logs')h=logsHtml();
@@ -164,7 +192,10 @@ const renderAns=(a,mi)=>{if(a.kind==='look')return `<article class="ans">${metaL
 const n=a.items.length,d=a.items.filter((_,i)=>S.done.has(mi+'-'+i)).length;
 return `<article class="ans">${metaLine(a)}<h3>${esc(a.title)}</h3><div class="md">${md(a.intro)}</div>${a.kit?kitBox(a.kit,mi):''}<div class="meta" style="margin:0"><span>${d} of ${n} ${a.kind==='diag'?'checked':'done'}</span></div><div class="prog"><i style="width:${n?d/n*100:0}%"></i></div>
 <ol class="steps">${a.items.map((it,i)=>{const id=mi+'-'+i,dn=S.done.has(id);return `<li class="step${S.sel===id?' sel':''}${dn?' done':''}${S.big.has(id)?' xp':''}" data-sid="${id}" data-open="${it.sk?'sk:'+it.sk:'pg:'+it.pg}" data-mk="${id}"><span class="num">${dn?'✓':i+1}</span><span class="stxt">${it.lvl?`<span class="lvl" style="color:var(--${it.cls||'mute'})">${esc(it.lvl)}</span>`:''}<b>${esc(it.t)}</b>${esc(it.d)}${S.big.has(id)?(it.det?`<dl class="det">${it.det.map(([h,t])=>`<dt>${esc(h)}</dt><dd>${esc(t)}</dd>`).join('')}</dl>`:it.more?`<span class="more">${esc(it.more)}</span>`:'')+(S.webTips&&it.tips?`<span class="tips"><span class="th">From the community · not in the manual</span><span class="ts">Tips from owners and DIY guides on the web. Unofficial: the manual steps and specs above take priority.</span>${it.tips.map(([t,src,u])=>`<span class="tip"><span>${esc(t)}</span><a href="${safeUrl(u)}" target="_blank" rel="noopener">${esc(src)} ↗</a></span>`).join('')}</span>`:'')+(S.webExp&&it.exp?`<span class="tips exp"><span class="th">Owner experiences</span><span class="ts">What people report from doing this job, gathered from forums. Some may be from related models. Read as stories, not instructions.</span>${it.exp.map(([t,src,u])=>`<span class="tip"><span>“${esc(t)}”</span><a href="${safeUrl(u)}" target="_blank" rel="noopener">${esc(src)} ↗</a></span>`).join('')}</span>`:''):''}${it.checks?`<ul class="checks">${it.checks.map(c=>`<li>${esc(c)}</li>`).join('')}</ul>`:''}<span class="chips">${srcBtn(it.pg||SKETCH[it.sk].src)}<label class="tick"><input type="checkbox" data-done="${id}" ${dn?'checked':''}>${a.kind==='diag'?'Checked':'Done'}</label>${a.kit?needBtn(a.kit,i+1,id):''}<button type="button" class="needb" data-big="${id}" aria-pressed="${S.big.has(id)}" title="${S.big.has(id)?'Back to the short version':'Show the full instructions for this step'}">${ic('max')}<span>${S.big.has(id)?'Collapse':'Expand'}</span></button>${(it.chips||[]).map(c=>`<span class="tag">${esc(c)}</span>`).join('')}${it.sk?'<span class="tag warn">AI diagram</span>':''}</span></span>${thumb(it)}</li>`}).join('')}</ol>${srcs(a)}</article>`};
-// ---- Live answers (roadmap v0.4 Stage 3): streamed text, thinking, tool timeline, budget meter, Stop, footer ----
+// ---- Live answers (roadmap v0.4 Stage 3; owner review 2026-12-04): a compact live bubble that grows on demand.
+// Thinking and tool activity each sit in one short collapsible strip; the activity strip rolls up like film
+// credits (three rows at most, the oldest fading out at the top). The bubble is updated in place, piece by piece,
+// so nothing restarts or jumps while tokens stream. ----
 const mdInline=t=>t.replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>').replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g,'$1<i>$2</i>')
   .replace(/\(([^()]*?\.pdf)(?:,|\s|—|–|-)+pp?\.\s?(\d+)([^()]*)\)/gi,(m,f,p)=>`<a class="cite" href="#" data-cf="${f.trim()}" data-cp="${p}" title="Open ${f.trim()} page ${p}">${m}</a>`);
 // Markdown for answers as they stream: paragraphs, headings, lists, code, bold/italic, page citations as links.
@@ -181,49 +212,209 @@ const md=src=>{const out=[],L=esc(String(src||'')).split('\n');let i=0;
 const looksJson=t=>{t=(t||'').trimStart();return t.startsWith('{')||/^```(json)?\s*\n?\s*\{/.test(t)||t.startsWith('```json')};
 const fmtS=s=>s==null?'':s<60?`${Math.round(s)} s`:`${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,'0')}`;
 const fmtClock=s=>`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+const fmtK=n=>n==null?'–':n>=1e4?(n/1e3).toFixed(0)+'k':n>=1e3?(n/1e3).toFixed(1)+'k':String(Math.round(n));
 const words=t=>(String(t||'').trim().match(/\S+/g)||[]).length;
-const meterHtml=w=>{const m=w.meter;if(!m)return '';const el=m.elapsed_s+(w.done?0:(Date.now()-m.at)/1000),fc=m.max_calls?m.calls/m.max_calls:0,ft=m.max_s?el/m.max_s:0,f=Math.min(1,Math.max(fc,ft));
-  const txt=`tool calls ${m.calls}${m.max_calls?' / '+m.max_calls:''} · ${fmtClock(el)}${m.max_s?' / '+fmtClock(m.max_s):''}`;
-  return `<div class="meter${m.hit?' hit':f>=.8?' warn':''}" title="Tool budget for this answer (D3): reminders at 50 % and 80 %, then tools turn off and the model writes up what it found"><span>${m.hit?'Budget reached: writing up what was found · ':''}${txt}</span><i><b style="width:${(m.hit?1:f)*100}%"></b></i></div>`};
-const thinkHtml=(t,open,live)=>t?`<details class="think"${open?' open':''}><summary>Thinking${live?'…':''} · ${words(t).toLocaleString()} words</summary><div class="thtxt">${esc(t)}</div></details>`:'';
-const tlHtml=w=>{const tl=w.tl||(w.lines||[]).map(t=>({k:'note',t}));return `<ul class="tl">${tl.map(x=>x.k==='tool'?`<li class="tool ${x.state}"><span class="tlab">${esc(x.label)}</span><span class="tres">${x.state==='run'?`${fmtS((Date.now()-x.t0)/1000)}…`:`${esc(x.summary||'')}${x.secs!=null?` · ${x.secs<1?Math.round(x.secs*1000)+' ms':x.secs.toFixed(1)+' s'}`:''}`}</span></li>`
-  :x.k==='say'?`<li class="say">${esc(x.t)}</li>`:`<li>${esc(x.t)}</li>`).join('')}</ul>`};
-const liveTxt=w=>{if(!w.text)return '';if(looksJson(w.text))return `<p class="writing">Writing the step cards… ${w.text.length.toLocaleString()} characters</p>`;return `<div class="livetxt md">${md(w.text)}<span class="caret"></span></div>`};
-const workHtml=(w,i)=>`<div class="work${w.live?' live':''}" data-wi="${i}"><div class="whead"><b>${esc(w.role)}${w.model?` · <code>${esc(w.model)}</code>`:''} · ${w.t} s</b>${w.live&&!DEMO?`<button type="button" class="stopb" data-stop ${w.stopping?'disabled':''} title="Stop this answer (Esc)">${w.stopping?'Stopping…':'Stop'}</button>`:''}</div>
-  ${meterHtml(w)}${thinkHtml(w.think,w.thinkOpen,!w.answering)}${tlHtml(w)}${liveTxt(w)}</div>`;
-const footHtml=a=>{const L=a.live||{},s=L.stats||{};if(!s.model&&!L.stopped)return '';const bits=[];
-  if(s.where)bits.push(esc(s.where));if(s.total_s!=null)bits.push(`${fmtS(s.total_s)} total`);if(s.ttft_s!=null)bits.push(`first token ${s.ttft_s<10?s.ttft_s.toFixed(1):Math.round(s.ttft_s)} s`);
-  if(s.tps)bits.push(`${s.tps} tokens/s`);if(s.tool_calls!=null)bits.push(`${s.tool_calls} tool call${s.tool_calls===1?'':'s'}`);if(s.load_s)bits.push(`load ${s.load_s} s`);if(s.adapter&&s.adapter!=='own')bits.push(`loop: ${esc(s.adapter)}`);
-  return `<div class="afoot">${L.stopped?'<span class="tag warn">Stopped</span>':''}${s.model?`<code>${esc(s.model)}</code>`:''}${bits.map(b=>`<span>${b}</span>`).join('')}</div>`};
-const ansWrap=(a,i)=>{const L=a.live||{},last=S.msgs.slice(i+1).every(m=>m.who!=='bot'&&m.who!=='work');
-  return `${thinkHtml(L.thinking,false,false)}${renderAns(a,i)}${footHtml(a)}${L.budgetHit&&last&&!DEMO?`<div class="keepw"><span>The tool budget ran out: this is what the model found so far.</span><button type="button" class="pri keepb" data-keep ${S.busy?'disabled':''}>Keep going</button></div>`:''}`};
+const CV=()=>S.cv||{think:'compact',act:'compact',footer:true};
+const svgI=(d,w=14)=>`<svg class="ic" width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const IC={chev:'<path d="M9 6l6 6-6 6"/>',copy:'<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>',branch:'<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11 7"/>',
+  think:'<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>',tool:'<path d="M14.7 6.3a4 4 0 0 0-5.4 5.2L4 16.8V20h3.2l5.3-5.3a4 4 0 0 0 5.2-5.4l-2.5 2.5-2.3-.6-.6-2.3z"/>',
+  lock:'<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',pin:'<path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/>',dots:'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  win:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/>',side:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>',trash:'<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  edit:'<path d="M4 20h4L19 9l-4-4L4 16z"/>',exp:'<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',plus:'<path d="M12 5v14M5 12h14"/>',search:'<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',gear:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'};
+// ---- the agent's "working" dots: four orange dots spin on a tilting axis, unravel into a line, get typed out
+// one by one like "....", then gather back and spin again (owner, 2026-12-04) ----
+const DOTS={t0:performance.now(),run:false,rm:matchMedia('(prefers-reduced-motion: reduce)')};
+const dotsHtml='<span class="agdots" aria-hidden="true"><i></i><i></i><i></i><i></i></span>';
+const dotsFrame=now=>{const els=document.querySelectorAll('.agdots');if(!els.length){DOTS.run=false;return}requestAnimationFrame(dotsFrame);
+  const T=now-DOTS.t0,t=T%3500,cx=19,cy=9,r=6.5,th=T*.006,tilt=.3+.7*Math.abs(Math.cos(T*.0017)),ring=i=>{const a=th+i*Math.PI/2,z=Math.sin(a);return [cx+r*Math.cos(a),cy+r*z*tilt,.72+.28*(z+1)/2,.5+.5*(z+1)/2]},
+    line=i=>[4.5+i*9.6,13,1,1],ease=p=>p<.5?2*p*p:1-Math.pow(-2*p+2,2)/2,mix=(a,b,p)=>a.map((v,k)=>v+(b[k]-v)*p);
+  const pos=i=>{if(DOTS.rm.matches)return [4.5+i*9.6,9,1,.4+.6*((Math.floor(T/400)%4)===i?1:0)];
+    if(t<1700)return ring(i);if(t<2050)return mix(ring(i),line(i),ease((t-1700)/350));
+    if(t<2650){const on=t-2050-i*150;return on<0?[...line(i).slice(0,2),.4,0]:[...line(i).slice(0,2),1+.5*Math.max(0,1-on/120),1]}
+    if(t<3150)return line(i);return mix(line(i),ring(i),ease((t-3150)/350))};
+  els.forEach(el=>{[...el.children].forEach((d,i)=>{const [x,y,s,o]=pos(i);d.style.transform=`translate(${(x-2.5).toFixed(2)}px,${(y-2.5).toFixed(2)}px) scale(${s.toFixed(3)})`;d.style.opacity=o.toFixed(3)})})};
+const dotsGo=()=>{if(!DOTS.run){DOTS.run=true;requestAnimationFrame(dotsFrame)}};
+// ---- live bubble pieces ----
+const roleKey=w=>w.key||(w.key=Math.random().toString(36).slice(2));
+const metHtml=w=>{const m=w.meter||{},el=m.elapsed_s!=null?m.elapsed_s+(w.done?0:(Date.now()-m.at)/1000):w.t,fc=m.max_calls?m.calls/m.max_calls:0,ft=m.max_s?el/m.max_s:0,f=Math.min(1,Math.max(fc,ft)),tok=(m.tokens_out||0)+Math.round((w.cur||0)/4),ctx=(m.ctx||0)+Math.round((w.cur||0)/4);
+  const tps=w.rate&&w.rate>0?`<span class="mchip" title="Tokens a second while writing">${w.rate.toFixed(0)} tok/s</span>`:'';
+  return `<span class="mchip${m.hit?' hit':f>=.8?' warn':''}" title="Tool calls / budget (D3); time / limit">${svgI(IC.tool,12)}${m.calls||0}${m.max_calls?'/'+m.max_calls:''}${m.max_s?` · ${fmtClock(el)}/${fmtClock(m.max_s)}`:''}<i class="mbar"><b style="width:${((m.hit?1:f)*100).toFixed(0)}%"></b></i></span><span class="mchip" title="Tokens written">↓ ${fmtK(tok)}</span>${tps}${ctx?`<span class="mchip" title="Context the model is holding / context size">ctx ${fmtK(ctx)}/${fmtK(S.ctx||32768)}</span>`:''}`};
+const tickTxt=t=>{t=String(t||'').replace(/\s+/g,' ').trim();return t.length>240?'…'+t.slice(-240):t};
+const thinkBlock=(t,open,live,secs)=>!t||CV().think==='hidden'?'':`<div class="wthink${open?' open':''}" data-tw><button type="button" class="wtog" data-tog="think" aria-expanded="${!!open}" title="${open?'Collapse':'Expand'} thinking">${svgI(IC.chev,12)}</button><span class="wlab">${svgI(IC.think,12)}${live?'Thinking':secs?`Thought for ${fmtS(secs)}`:'Thinking'}</span><span class="wcnt">${words(t).toLocaleString()} words</span><span class="wtick"><span>${esc(tickTxt(t))}</span></span><div class="wbody thtxt">${esc(t)}</div></div>`;
+const rowHtml=(x,n)=>x.k==='tool'?`<li class="tool ${x.state}" data-n="${n}"><span class="tlab">${esc(x.label)}</span><span class="tres">${x.state==='run'?'…':`${esc(x.summary||'')}${x.secs!=null?` · ${x.secs<1?Math.round(x.secs*1000)+' ms':x.secs.toFixed(1)+' s'}`:''}`}</span></li>`
+  :x.k==='say'?`<li class="say" data-n="${n}">${esc(x.t)}</li>`:`<li class="note" data-n="${n}">${esc(x.t)}</li>`;
+const actBlock=(tl,open,live)=>{tl=tl||[];if(CV().act==='hidden'||!tl.length)return '';const tools=tl.filter(x=>x.k==='tool'),secs=tools.reduce((a,x)=>a+(x.secs||0),0);
+  return `<div class="wact${open?' open':''}${live?' live':''}" data-aw><button type="button" class="wtog" data-tog="act" aria-expanded="${!!open}" title="${open?'Collapse':'Expand'} tool activity">${svgI(IC.chev,12)}</button><span class="wlab">${svgI(IC.tool,12)}Activity</span><span class="wcnt">${tools.length} call${tools.length===1?'':'s'}${!live&&secs?` · ${secs<1?Math.round(secs*1000)+' ms':secs.toFixed(1)+' s'}`:''}</span><div class="roll"><ul>${tl.map(rowHtml).join('')}</ul></div></div>`};
+const phaseTxt=w=>{if(w.stopping)return 'Stopping';const run=(w.tl||[]).filter(x=>x.k==='tool'&&x.state==='run').pop();if(run){const l=run.label.toLowerCase();return l.startsWith('search')?'Searching':l.startsWith('read')||l.startsWith('open')?'Reading':'Working'}
+  if(w.answering)return looksJson(w.text)?'Writing the step cards':'Writing';if(w.think&&!w.answering)return 'Thinking';return w.model?'Reading the question':'Starting'};
+const liveTxt=w=>{if(!w.text)return '';if(looksJson(w.text))return `<p class="writing">Writing the step cards… ${w.text.length.toLocaleString()} characters</p>`;return md(w.text)};
+const workHtml=(w,i)=>`<div class="work${w.live?' live':''}" data-wi="${i}" data-key="${roleKey(w)}"><div class="whead"><b class="wwho">${esc(w.role)}${w.model?` · <code>${esc(w.model)}</code>`:''}</b><span class="wmet">${w.live?metHtml(w):''}</span>${w.live&&!DEMO?`<button type="button" class="stopb" data-stop ${w.stopping?'disabled':''} title="Stop this answer (Esc)">${w.stopping?'Stopping…':'Stop'}</button>`:''}</div>
+  ${thinkBlock(w.think,w.thinkOpen,!w.answering)}${actBlock(w.tl,w.actOpen,true)}<div class="livetxt md">${liveTxt(w)}</div>${w.live?`<div class="wind">${dotsHtml}<span class="wst">${phaseTxt(w)}…</span><span class="wst2">${fmtS(w.t)}</span></div>`:''}</div>`;
 let workRaf=0;
-// Repaint only the live bubble (at most once a frame): per-token updates never rebuild the whole chat.
-const paintWork=()=>{if(workRaf)return;workRaf=requestAnimationFrame(()=>{workRaf=0;const box=$('#msgs'),i=S.msgs.findIndex(m=>m.who==='work'),el=box&&box.querySelector(`.work[data-wi="${i}"]`);
-  if(i<0||!el){renderMsgs();return}const end=box.scrollHeight-box.scrollTop-box.clientHeight<80,th=el.querySelector('.thtxt'),thEnd=th?th.scrollHeight-th.scrollTop-th.clientHeight<24:true;
-  el.outerHTML=workHtml(S.msgs[i],i);const nt=box.querySelector(`.work[data-wi="${i}"] .thtxt`);if(nt&&thEnd)nt.scrollTop=nt.scrollHeight;if(end)box.scrollTop=box.scrollHeight})};
+// Update the live bubble in place (at most once a frame): stable elements, so the credits roll and the open
+// panels never restart or jump while tokens stream.
+const paintWork=()=>{if(workRaf)return;workRaf=requestAnimationFrame(()=>{workRaf=0;const box=$('#msgs'),i=S.msgs.findIndex(m=>m.who==='work');if(i<0)return;const w=S.msgs[i],el=box&&box.querySelector(`.work[data-wi="${i}"]`);
+  if(!el||el.dataset.key!==roleKey(w)||(!!w.think&&CV().think!=='hidden')!==!!el.querySelector('[data-tw]')||(!!(w.tl&&w.tl.length)&&CV().act!=='hidden')!==!!el.querySelector('[data-aw]')||w._full){w._full=false;w._painted=0;renderMsgs();dotsGo();return}
+  const end=box.scrollHeight-box.scrollTop-box.clientHeight<80;
+  el.querySelector('.wwho').innerHTML=`${esc(w.role)}${w.model?` · <code>${esc(w.model)}</code>`:''}`;el.querySelector('.wmet').innerHTML=metHtml(w);
+  const sb=el.querySelector('[data-stop]');if(sb){sb.disabled=!!w.stopping;sb.textContent=w.stopping?'Stopping…':'Stop'}
+  const tw=el.querySelector('[data-tw]');if(tw){tw.querySelector('.wcnt').textContent=words(w.think).toLocaleString()+' words';
+    if(w.thinkOpen){const b=tw.querySelector('.wbody'),near=b.scrollHeight-b.scrollTop-b.clientHeight<24;const add=w.think.slice(b.textContent.length);if(add)b.insertAdjacentText('beforeend',add);if(near)b.scrollTop=b.scrollHeight}
+    else tw.querySelector('.wtick span').textContent=tickTxt(w.think)}
+  const aw=el.querySelector('[data-aw]');if(aw){const ul=aw.querySelector('ul'),tl=w.tl||[],have=ul.children.length,tools=tl.filter(x=>x.k==='tool');aw.querySelector('.wcnt').textContent=`${tools.length} call${tools.length===1?'':'s'}`;
+    for(let n=0;n<Math.min(have,tl.length);n++){const li=ul.children[n],h=rowHtml(tl[n],n);if(li.outerHTML!==h)li.outerHTML=h}
+    if(tl.length>have){const before=ul.offsetHeight;ul.insertAdjacentHTML('beforeend',tl.slice(have).map((x,k)=>rowHtml(x,have+k)).join(''));
+      if(!w.actOpen&&!DOTS.rm.matches){const dy=ul.offsetHeight-before;ul.style.transition='none';ul.style.transform=`translateY(${dy}px)`;ul.offsetHeight;ul.style.transition='transform .38s cubic-bezier(.2,.7,.2,1)';ul.style.transform='translateY(0)';
+        [...ul.children].slice(have).forEach(li=>li.classList.add('enter'))}
+      else if(w.actOpen){const r=aw.querySelector('.roll');r.scrollTop=r.scrollHeight}}}
+  const lt=el.querySelector('.livetxt');if(lt._len!==(w.text||'').length){lt._len=(w.text||'').length;lt.innerHTML=liveTxt(w)}
+  const ws=el.querySelector('.wst');if(ws)ws.textContent=phaseTxt(w)+'…';const w2=el.querySelector('.wst2');if(w2)w2.textContent=fmtS(w.t);
+  if(w.ctxLive!=null){S.ctxReal=w.ctxLive;renderCtx()}
+  dotsGo();if(end)box.scrollTop=box.scrollHeight})};
 const stopAnswer=async()=>{const w=S.msgs.find(m=>m.who==='work'&&m.live);if(!w||w.stopping||!CHAT)return;w.stopping=true;paintWork();
   try{await api('/api/stop',{method:'POST',body:JSON.stringify({chat:CHAT})})}catch(e){w.stopping=false;paintWork();toast(e.message)}};
 // One live event from the server into the work bubble `w`
-const liveEvent=(w,e)=>{
-  if(e.kind==='delta'){if(!w.answering){w.answering=true;if(!w.userThink)w.thinkOpen=false}w.text=(w.text||'')+e.text}
-  else if(e.kind==='thinking'){w.think=(w.think||'')+e.text;if(!w.userThink&&!w.answering)w.thinkOpen=true}
+const liveEvent=(w,e)=>{const now=Date.now();
+  if(e.kind==='delta'||e.kind==='thinking'){const n=e.text.length;w.cur=(w.cur||0)+n;w.rw=(w.rw||[]).filter(x=>now-x[0]<3000);w.rw.push([now,n]);const span=(now-w.rw[0][0])/1000;w.rate=span>.4?w.rw.reduce((a,x)=>a+x[1],0)/4/span:w.rate;
+    w.ctxLive=w.meter&&w.meter.ctx?w.meter.ctx+Math.round(w.cur/4):null}
+  if(e.kind==='delta'){if(!w.answering){w.answering=true;if(!w.userThink)w.thinkOpen=CV().think==='expanded'}w.text=(w.text||'')+e.text}
+  else if(e.kind==='thinking'){w.think=(w.think||'')+e.text;if(!w.userThink&&!w.answering)w.thinkOpen=CV().think==='expanded'}
   else if(e.kind==='tool'){w.tl=w.tl||[];if(e.phase==='start'){const t=(w.text||'').trim();if(t&&!looksJson(t))w.tl.push({k:'say',t:t.length>300?t.slice(0,300)+'…':t});w.text='';w.answering=false;
-      const lab=String(e.label||e.name||'');w.tl.push({k:'tool',id:e.id,label:lab[0]?lab[0].toUpperCase()+lab.slice(1):lab,state:'run',t0:Date.now()})}
+      const lab=String(e.label||e.name||'');w.tl.push({k:'tool',id:e.id,label:lab[0]?lab[0].toUpperCase()+lab.slice(1):lab,state:'run',t0:now})}
     else{const x=w.tl.find(x=>x.k==='tool'&&x.id===e.id&&x.state==='run')||w.tl.slice().reverse().find(x=>x.k==='tool'&&x.state==='run');if(x){x.state=e.ok===false?'bad':'ok';x.summary=e.summary;x.secs=e.seconds}}}
-  else if(e.kind==='meter'){w.meter={...e,at:Date.now()}}
+  else if(e.kind==='meter'){w.meter={...e,at:now};w.cur=0;if(e.ctx){w.ctxLive=e.ctx}}
   else if(e.kind==='who'){const [r,m]=String(e.header||'').split(' · ');if(r&&!w.keep)w.role=r;w.model=e.model||m||''}
   else if(e.kind==='step'){if(!e.tool){w.tl=w.tl||[];const t=(w.text||'').trim();if(t&&!looksJson(t))w.tl.push({k:'say',t:t.length>300?t.slice(0,300)+'…':t});w.text='';w.answering=false;w.tl.push({k:'note',t:e.text[0].toUpperCase()+e.text.slice(1)})}}  // e.g. a completion-check reminder: the model writes its answer again
   paintWork()};
-document.addEventListener('click',e=>{const c=e.target.closest&&e.target.closest('a.cite');if(c){e.preventDefault();pageKey(c.dataset.cf,+c.dataset.cp).then(id=>openV('pg:'+id,null)).catch(()=>toast(`Couldn't open ${c.dataset.cf} p.${c.dataset.cp}`));return}
-  if(e.target.closest&&e.target.closest('[data-stop]')){stopAnswer();return}
-  if(e.target.closest&&e.target.closest('[data-keep]')){if(!S.busy)realAsk('',{keep:true});return}
-  const sm=e.target.closest&&e.target.closest('.work.live .think > summary');if(sm){const w=S.msgs.find(m=>m.who==='work');if(w){w.userThink=true;w.thinkOpen=!sm.parentElement.open}}});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&S.busy&&!S.pointing&&!DEMO&&!document.querySelector('.modem:not([hidden])'))stopAnswer()},true);
+// ---- a finished answer: thinking and activity strips (collapsed), the footer, Copy and Branch ----
+const footHtml=(a,i)=>{const L=a.live||{},s=L.stats||{},bits=[];
+  if(CV().footer){if(s.where)bits.push(esc(s.where));if(s.total_s!=null)bits.push(`${fmtS(s.total_s)} total`);if(s.ttft_s!=null)bits.push(`first token ${s.ttft_s<10?s.ttft_s.toFixed(1):Math.round(s.ttft_s)} s`);
+    if(s.tps)bits.push(`${s.tps} tokens/s`);if(s.tool_calls!=null)bits.push(`${s.tool_calls} tool call${s.tool_calls===1?'':'s'}`);if(s.load_s)bits.push(`load ${s.load_s} s`);if(s.adapter&&s.adapter!=='own')bits.push(`loop: ${esc(s.adapter)}`)}
+  const acts=DEMO?'':`<span class="aacts"><button type="button" class="ghost aact" data-copy="${i}" title="Copy this answer">${svgI(IC.copy,13)}Copy</button><button type="button" class="ghost aact" data-branch="${i}" title="Branch: a new chat with everything up to this answer, to try a different follow-up">${svgI(IC.branch,13)}Branch</button></span>`;
+  return `<div class="afoot">${L.stopped?'<span class="tag warn">Stopped</span>':''}${CV().footer&&s.model?`<code>${esc(s.model)}</code>`:''}${bits.map(b=>`<span>${b}</span>`).join('')}${acts}</div>`};
+const ansWrap=(a,i)=>{const L=a.live||{},last=S.msgs.slice(i+1).every(m=>m.who!=='bot'&&m.who!=='work'),tl=(L.tools||[]).map(t=>({k:'tool',label:t.label?t.label[0].toUpperCase()+t.label.slice(1):'',state:t.ok===false?'bad':'ok',summary:t.summary,secs:t.seconds}));
+  return `<div data-ai="${i}">${thinkBlock(L.thinking,L._th,false,L.thinkSecs)}${actBlock(tl,L._act,false)}</div>${renderAns(a,i)}${footHtml(a,i)}${L.budgetHit&&last&&!DEMO?`<div class="keepw"><span>The tool budget ran out: this is what the model found so far.</span><button type="button" class="pri keepb" data-keep ${S.busy?'disabled':''}>Keep going</button></div>`:''}`};
+const ansText=a=>{const out=[];if(a.title&&a.title!=='Answer')out.push(a.title);if(a.value)out.push(a.value);if(a.kind==='look'&&a.d)out.push(a.d);else if(a.intro)out.push(a.intro);
+  (a.items||[]).forEach((x,n)=>{const p=x.pg&&PAGES[x.pg];out.push(`${n+1}. ${x.t||''}${x.d?' — '+x.d:''}${p&&p.doc?` (${p.doc}, p.${p.pg})`:''}`)});return out.join('\n')};
+// ---- a small text / confirm dialog (rename, delete) ----
+const askBox=(title,text,value,ok='OK')=>new Promise(res=>{const d=$('#askD');if(!d||!d.showModal){res(value==null?confirm(title):prompt(title,value||''));return}
+  $('#askT').textContent=title;$('#askP').textContent=text||'';$('#askP').hidden=!text;const inp=$('#askI');inp.hidden=value==null;inp.value=value||'';$('#askOk').textContent=ok;
+  d.onclose=()=>res(d.returnValue==='ok'?(value==null?true:inp.value.trim()):null);d.returnValue='';d.showModal();if(value!=null){inp.focus();inp.select()}});
+// ---- the monitor pill (top right) and its panel: donuts with the number inside, verbose detail below ----
+const MON={hist:[],last:null,since:0};
+const tone=p=>p>=90?'var(--bad)':p>=70?'var(--warn)':'var(--ok)';
+const donut=(pct,size,label,num)=>{const r=size/2-(size>40?5:3),c=2*Math.PI*r,v=pct==null?0:Math.max(0,Math.min(100,pct)),sw=size>40?6:3.4;
+  return `<span class="donut" style="width:${size}px;height:${size}px" title="${esc(label)}: ${pct==null?'–':Math.round(pct)+' %'}"><svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}"><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="color-mix(in srgb,var(--mute) 22%,transparent)" stroke-width="${sw}"/><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="${pct==null?'transparent':tone(v)}" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${(c*v/100).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 ${size/2} ${size/2})" style="transition:stroke-dasharray .6s ease"/></svg><b style="font-size:${size>40?Math.round(size*.26):Math.round(size*.36)}px">${num!=null?num:pct==null?'–':Math.round(pct)}</b></span>`};
+const monGpus=s=>{const on=new Set((S.gpus||[]).filter(g=>g.on).map(g=>g.id));const gs=(s&&s.gpus)||[];return S.cpu?[]:gs.filter(g=>!on.size||on.has(g.uuid))};
+const monItems=()=>S.monItems||['vram'];
+const pillDonuts=()=>{const s=MON.last,out=[];if(!s)return '';const gs=monGpus(s);
+  for(const k of monItems()){if(k==='gpu'&&gs.length)out.push(`<span class="mong"><small>GPU</small>${gs.map(g=>donut(g.util,26,`GPU ${g.index+1} load`)).join('')}</span>`);
+    if(k==='vram'&&gs.length)out.push(`<span class="mong"><small>VRAM</small>${gs.map(g=>donut(g.total_mb?100*g.used_mb/g.total_mb:null,26,`GPU ${g.index+1} VRAM`)).join('')}</span>`);
+    if(k==='cpu')out.push(`<span class="mong"><small>CPU</small>${donut(s.cpu_pct,26,'CPU')}</span>`);
+    if(k==='ram')out.push(`<span class="mong"><small>RAM</small>${donut(s.ram_total_mb?100*s.ram_used_mb/s.ram_total_mb:null,26,'RAM')}</span>`)}
+  if(!out.length&&!gs.length&&monItems().every(k=>k==='gpu'||k==='vram'))out.push(`<span class="mong"><small>CPU</small>${donut(s.cpu_pct,26,'CPU')}</span>`);return out.join('')};
+const spark=(vals,max,w=150,h=26,color='var(--acc)')=>{vals=vals.filter(v=>v!=null);if(vals.length<2)return `<svg class="spark" width="${w}" height="${h}"></svg>`;const n=vals.length,pts=vals.map((v,k)=>`${(k/(n-1)*w).toFixed(1)},${(h-1-Math.min(1,v/max)*(h-2)).toFixed(1)}`).join(' ');
+  return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><polyline points="0,${h} ${pts} ${w},${h}" fill="color-mix(in srgb,${color} 14%,transparent)" stroke="none"/><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`};
+const gb=mb=>mb==null?'–':(mb/1024).toFixed(1);
+const renderPop=()=>{const s=MON.last,H=MON.hist.slice(-90),gs=monGpus(s),busy=S.busy,w=S.msgs.find(m=>m.who==='work');
+  const act=busy?`<span class="mpdot busy"></span><b>${esc(typeof busy==='string'?busy.replace('…',''):'Working')}</b>${w?` · ${esc(w.role)}${w.model?' · <code>'+esc(w.model)+'</code>':''} · ${fmtS(w.t)}${w.meter?` · ${w.meter.calls} tool call${w.meter.calls===1?'':'s'}`:''}`:''}`:`<span class="mpdot"></span>Idle`;
+  const gpuCard=g=>{const vr=g.total_mb?100*g.used_mb/g.total_mb:null,hs=H.map(x=>(x.gpus||[]).find(y=>y.uuid===g.uuid)).filter(Boolean),name=String(g.name||'GPU').replace('NVIDIA GeForce ','');
+    return `<div class="mcard"><div class="mrow">${donut(g.util,58,'Load')}<div class="mmain"><div class="mname"><b>${esc(name)}</b><span>GPU ${g.index+1}</span></div>
+      <div class="mbarw"><span>VRAM</span><i class="mbig"><b style="width:${(vr||0).toFixed(1)}%;background:${tone(vr||0)}"></b></i><span class="mnum">${gb(g.used_mb)} / ${gb(g.total_mb)} GB</span></div>
+      <div class="mstats"><span title="Temperature"><small>Temp</small><b style="color:${g.temp>=85?'var(--bad)':g.temp>=75?'var(--warn)':'inherit'}">${g.temp??'–'}°C</b></span><span title="Power draw / limit"><small>Power</small><b>${g.power_w!=null?Math.round(g.power_w):'–'}</b>${g.power_limit_w?` / ${Math.round(g.power_limit_w)}`:''} W</span><span title="Core clock / max"><small>Clock</small><b>${g.sm_mhz??'–'}</b>${g.sm_max_mhz?` / ${g.sm_max_mhz}`:''} MHz</span></div></div></div>
+      <div class="msparks"><span><small>Load, last ${Math.round(hs.length)} s</small>${spark(hs.map(x=>x.util),100,190,28)}</span><span><small>VRAM</small>${spark(hs.map(x=>x.total_mb?100*x.used_mb/x.total_mb:null),100,190,28,'var(--ok)')}</span></div></div>`};
+  const ram=s&&s.ram_total_mb?100*s.ram_used_mb/s.ram_total_mb:null,models=(s&&s.models)||MON.models||[];
+  $('#pop').innerHTML=`<div class="monp"><div class="mph"><b>System monitor</b><span class="mps"><span class="dot${S.status&&!S.status.ok?' bad':''}"></span>${esc(S.status?S.status.text:'Ready')}</span><button class="ghost" type="button" id="popX" aria-label="Close">${ic('x')}</button></div>
+  <div class="mact">${act}</div>
+  ${gs.length?gs.map(gpuCard).join(''):`<div class="mcard mnone">${S.cpu?'CPU only: GPUs are switched off in Settings → GPUs.':'No NVIDIA GPU found (nvidia-smi not available).'}</div>`}
+  <div class="mcard mduo"><div class="mrow">${donut(s&&s.cpu_pct,46,'CPU')}<div class="mmain"><div class="mname"><b>CPU</b><span>${s&&s.cpu_pct!=null?Math.round(s.cpu_pct)+' %':'–'}</span></div>${spark(H.map(x=>x.cpu_pct),100,130,24)}</div></div>
+    <div class="mrow">${donut(ram,46,'RAM')}<div class="mmain"><div class="mname"><b>RAM</b><span>${gb(s&&s.ram_used_mb)} / ${gb(s&&s.ram_total_mb)} GB</span></div>${spark(H.map(x=>x.ram_total_mb?100*x.ram_used_mb/x.ram_total_mb:null),100,130,24,'var(--ok)')}</div></div></div>
+  <div class="mcard"><div class="mname"><b>Models in memory</b><span>${S.engine==='builtin'?'Built-in engine':'Your Ollama at '+esc(S.url||'')}</span></div>${models.length?`<ul class="mmods">${models.map(m=>{const g=m.size_gb?m.vram_gb/m.size_gb:0;return `<li><code>${esc(m.name)}</code><span>${m.vram_gb.toFixed(1)} GB · ${g>.99?'GPU':g<.01?'CPU':Math.round(g*100)+' % GPU'}</span></li>`}).join('')}</ul>`:'<p class="mmute">None loaded right now. A model loads when you ask.</p>'}</div>
+  ${(S.notices||[]).map((n,i)=>`<div class="note"><p>${esc(n)}</p><button type="button" data-dismiss="${i}">Dismiss</button></div>`).join('')}
+  <div class="mfoot"><button type="button" class="ghost mgear" data-cfg="monitor" title="Monitor settings: which donuts the pill shows">${svgI(IC.gear,15)}</button><span>Updated once a second</span><button type="button" class="ghost" data-cfg="perf">Stress test →</button></div></div>`};
+const renderMon=()=>{const d=$('#monD');if(d)d.innerHTML=pillDonuts();const b=$('#pillBtn');if(b)b.classList.toggle('hasd',!!(d&&d.innerHTML));if($('#pop').classList.contains('on'))renderPop()};
+const monPoll=()=>{if(DEMO){const t=Date.now()/1000,g=(k)=>({index:k,uuid:'demo'+k,name:'NVIDIA GeForce RTX 3090',used_mb:(k?9400:18800)+800*Math.sin(t/7+k),total_mb:24576,util:S.busy?(k?60:88)+8*Math.sin(t+k):4+3*Math.sin(t/3+k),temp:S.busy?68+k*3:41+k,power_w:S.busy?310-k*40:38,power_limit_w:350,sm_mhz:S.busy?1890:420,sm_max_mhz:2100});
+    MON.hist.push({t,gpus:[g(0),g(1)],cpu_pct:12+6*Math.sin(t/5),ram_used_mb:21000,ram_total_mb:65536,models:[{name:'qwen3:27b-q4_K_M',vram_gb:18.4,size_gb:18.4}]});MON.hist=MON.hist.slice(-120);MON.last=MON.hist[MON.hist.length-1];renderMon();return}
+  api('/api/perf/live?since='+MON.since).then(r=>{for(const s of r.meter||[]){MON.hist.push(s);MON.since=s.t;if(s.models)MON.models=s.models}MON.hist=MON.hist.slice(-120);const l=MON.hist[MON.hist.length-1];if(l){if(!l.models&&MON.models)l.models=MON.models;MON.last=l}renderMon()}).catch(()=>{})};
+// ---- the Chat menu (under the Chat tab) ----
+const CM={q:'',list:[],open:false,timer:0};
+const chatRow=c=>`<div class="cmrow${c.id===CHAT?' cur':''}" role="menuitem" tabindex="-1" data-open="${c.id}"><span class="cmt">${c.pinned?`<span class="cmpin" title="Pinned">${svgI(IC.pin,12)}</span>`:''}${esc(c.title)}</span><span class="cmd">${new Date(c.updated*1000).toLocaleDateString(undefined,{month:'short',day:'numeric'})}</span>
+  <span class="cmrb"><button type="button" class="ghost" data-pin="${c.id}" data-on="${c.pinned?0:1}" title="${c.pinned?'Unpin':'Pin to the top'}">${svgI(IC.pin,13)}</button><button type="button" class="ghost" data-side="${c.id}" title="Open in a side panel">${svgI(IC.side,13)}</button><button type="button" class="ghost" data-rename="${c.id}" title="Rename">${svgI(IC.edit,13)}</button><button type="button" class="ghost" data-del="${c.id}" title="Delete">${svgI(IC.trash,13)}</button></span></div>`;
+const renderCM=()=>{const m=$('#chatM');if(!m)return;const cur=CM.list.find(c=>c.id===CHAT),priv=S.private;
+  m.innerHTML=`<div class="cmtop"><button type="button" class="cmi" data-cm="new">${svgI(IC.plus)}New chat<kbd>Ctrl+N</kbd></button><button type="button" class="cmi" data-cm="private">${svgI(IC.lock)}New private chat<kbd>Ctrl+Shift+N</kbd></button></div>
+  <div class="cmsearch">${svgI(IC.search)}<input type="search" id="cmQ" placeholder="Search chats" value="${esc(CM.q)}" aria-label="Search chats"></div>
+  <div class="cmlist" id="cmList">${CM.list.length?CM.list.map(chatRow).join(''):`<p class="cmempty">${CM.q?'No chat mentions that.':'No saved chats yet.'}</p>`}</div>
+  <div class="cmsec"><small>This chat${priv?' · private':''}</small>
+   <button type="button" class="cmi" data-cm="rename" ${!CHAT||priv?'disabled':''}>${svgI(IC.edit)}Rename…</button>
+   <button type="button" class="cmi" data-cm="pin" ${!cur?'disabled':''}>${svgI(IC.pin)}${cur&&cur.pinned?'Unpin':'Pin to the top'}</button>
+   <div class="cmi cmexp" ${!S.msgs.length?'aria-disabled="true"':''}>${svgI(IC.exp)}Export<span class="cmfmt">${['md','pdf','docx','html','txt'].map(f=>`<button type="button" class="ghost" data-exp="${f}" ${!S.msgs.length?'disabled':''}>${{md:'Markdown',pdf:'PDF',docx:'Word',html:'HTML',txt:'Text'}[f]}</button>`).join('')}</span></div>
+   <button type="button" class="cmi" data-cm="side" ${!CHAT?'disabled':''}>${svgI(IC.side)}Open in a side panel</button>
+   <button type="button" class="cmi" data-cm="window" ${!CHAT?'disabled':''}>${svgI(IC.win)}Open in a new window</button>
+   <button type="button" class="cmi danger" data-cm="delete" ${!CHAT?'disabled':''}>${svgI(IC.trash)}Delete…</button></div>
+  <div class="cmfoot"><button type="button" class="cmi" data-cfg="chat">${svgI(IC.gear)}Chat settings</button></div>`};
+const loadCM=()=>DEMO?Promise.resolve():api('/api/chats?q='+encodeURIComponent(CM.q)).then(r=>{CM.list=r.chats||[];CM.folder=r.folder||CM.folder;const l=$('#cmList');if(l&&CM.open){l.innerHTML=CM.list.length?CM.list.map(chatRow).join(''):`<p class="cmempty">${CM.q?'No chat mentions that.':'No saved chats yet.'}</p>`}}).catch(()=>{});
+const openCM=on=>{const m=$('#chatM'),b=$('#chatMB');if(!m)return;CM.open=on;m.hidden=!on;b&&b.setAttribute('aria-expanded',on);if(on){renderCM();loadCM().then(renderCM);const q=$('#cmQ');q&&q.focus()}};
+const openChat=async id=>{if(S.busy){toast('Wait for the answer, or press Stop');return}const c=await api('/api/chat?id='+id);CHAT=c.id;S.private=!!c.private;S.ctxReal=null;try{if(!PANEL)localStorage.setItem('smolagent.chat',CHAT)}catch(e){}await showChat(c.messages);markPrivate();setView('chat')};
+const markPrivate=()=>{document.body.classList.toggle('privchat',!!S.private);const q=$('#q');if(q)q.placeholder=S.private?'Private chat: not saved, nothing it says goes in the logs':'Ask about a fault or a job'};
+const exportChat=async fmt=>{if(!CHAT)return;try{const r=await api('/api/chat/export',{method:'POST',body:JSON.stringify({chat:CHAT,format:fmt})});if(r.cancelled)return;toast(`Saved ${r.name}`)}catch(e){toast(e.message)}};
+const renameChat=async id=>{const c=CM.list.find(x=>x.id===id);const t=await askBox('Rename chat','',c?c.title:'','Rename');if(!t)return;try{await api('/api/chat/rename',{method:'POST',body:JSON.stringify({chat:id,title:t})});await loadCM();renderCM()}catch(e){toast(e.message)}};
+const deleteChat=async id=>{const c=CM.list.find(x=>x.id===id);if(!await askBox('Delete this chat?',(c?`“${c.title}” `:'')+'is deleted for good.',null,'Delete'))return;
+  try{await api('/api/chat/delete',{method:'POST',body:JSON.stringify({chat:id})});closePanel(id);if(id===CHAT)await newChat();await loadCM();renderCM();toast('Chat deleted')}catch(e){toast(e.message)}};
+const branchAt=async i=>{if(!CHAT||S.busy)return;const saved=S.msgs.slice(0,i+1).filter(m=>m.who==='me'||m.who==='bot'||m.who==='error').length-1;
+  try{const r=await api('/api/chat/branch',{method:'POST',body:JSON.stringify({chat:CHAT,upto:saved})});await openChat(r.chat);toast('Branched: this is a new chat with everything up to that answer')}catch(e){toast(e.message)}};
+// ---- side panels: more chats beside the chat and the diagram viewer, each in its own resizable panel ----
+const PANEL=new URLSearchParams(location.search).get('panel');
+const panels=[];
+const openPanel=id=>{if(!id)return;if(id===CHAT&&!PANEL){toast('That chat is already open here. Pick another chat for the side panel.');return}if(panels.includes(id)){document.querySelector(`.spanel[data-chat="${id}"] iframe`)?.focus();return}
+  if(PANEL){parent.__openPanel&&parent.__openPanel(id);return}panels.push(id);const vc=$('#v-chat'),c=CM.list.find(x=>x.id===id);
+  vc.insertAdjacentHTML('beforeend',`<div class="pdiv" data-pd="${id}" role="separator" aria-orientation="vertical" aria-label="Resize panel" tabindex="0"></div><section class="spanel" data-chat="${id}" aria-label="Chat panel"><div class="sbar"><b title="${esc(c?c.title:'Chat')}">${esc(c?c.title:'Chat')}</b><button type="button" class="ghost" data-pmain="${id}" title="Open here instead">${svgI(IC.chat||IC.side,14)}</button><button type="button" class="ghost" data-pwin="${id}" title="Open in a new window">${svgI(IC.win,14)}</button><button type="button" class="ghost" data-pclose="${id}" aria-label="Close panel">${ic('x')}</button></div><iframe title="Chat panel" src="/?t=${encodeURIComponent(TOKEN)}&panel=chat&chat=${id}"></iframe></section>`);
+  requestAnimationFrame(fit)};
+const closePanel=id=>{const i=panels.indexOf(id);if(i<0)return;panels.splice(i,1);document.querySelector(`.spanel[data-chat="${id}"]`)?.remove();document.querySelector(`.pdiv[data-pd="${id}"]`)?.remove();requestAnimationFrame(fit)};
+window.__openPanel=openPanel;window.__openPage=(f,p)=>pageKey(f,p).then(id=>openV('pg:'+id,null));
+let pdrag=null;
+document.addEventListener('pointerdown',e=>{const d=e.target.closest&&e.target.closest('.pdiv');if(!d)return;const sp=d.nextElementSibling;pdrag={sp,x:e.clientX,w:sp.getBoundingClientRect().width};d.setPointerCapture(e.pointerId);document.body.classList.add('pdragging')});
+document.addEventListener('pointermove',e=>{if(!pdrag)return;const w=Math.max(300,Math.min(innerWidth*.6,pdrag.w-(e.clientX-pdrag.x)));pdrag.sp.style.flexBasis=w+'px'});
+document.addEventListener('pointerup',()=>{if(pdrag){pdrag=null;document.body.classList.remove('pdragging');requestAnimationFrame(fit)}});
+// ---- clicks and keys for everything above ----
+document.addEventListener('click',async e=>{const T=e.target.closest?e.target:null;if(!T)return;
+  const c=T.closest('a.cite');if(c){e.preventDefault();if(PANEL&&parent.__openPage){parent.__openPage(c.dataset.cf,+c.dataset.cp);return}pageKey(c.dataset.cf,+c.dataset.cp).then(id=>openV('pg:'+id,null)).catch(()=>toast(`Couldn't open ${c.dataset.cf} p.${c.dataset.cp}`));return}
+  if(T.closest('[data-stop]')){stopAnswer();return}
+  if(T.closest('[data-keep]')){if(!S.busy)realAsk('',{keep:true});return}
+  const tg=T.closest('[data-tog]');if(tg){const ai=tg.closest('[data-ai]');const which=tg.dataset.tog;
+    if(ai){const a=S.msgs[+ai.dataset.ai].a;a.live=a.live||{};if(which==='think')a.live._th=!a.live._th;else a.live._act=!a.live._act;renderMsgs();return}
+    const w=S.msgs.find(m=>m.who==='work');if(w){if(which==='think'){w.thinkOpen=!w.thinkOpen;w.userThink=true}else w.actOpen=!w.actOpen;w._full=true;paintWork()}return}
+  const cp=T.closest('[data-copy]');if(cp){const a=S.msgs[+cp.dataset.copy].a;try{await navigator.clipboard.writeText(ansText(a));toast('Copied')}catch(_){toast("Couldn't copy")}return}
+  const br=T.closest('[data-branch]');if(br){branchAt(+br.dataset.branch);return}
+  const cf=T.closest('[data-cfg]');if(cf){S.sec=cf.dataset.cfg;openCM(false);$('#pop').classList.remove('on');if(PANEL&&parent!==window){parent.location.hash='config';parent.__cfg&&parent.__cfg(S.sec);return}location.hash='config';setView('config');renderCfg();return}
+  if(T.closest('#chatMB')){openCM(!CM.open);return}
+  if(CM.open&&!T.closest('#chatM')&&!T.closest('#askD')){openCM(false)}
+  if(!T.closest('#chatM'))return;
+  const pin=T.closest('[data-pin]');if(pin){await api('/api/chat/pin',{method:'POST',body:JSON.stringify({chat:pin.dataset.pin,pinned:pin.dataset.on==='1'})}).catch(x=>toast(x.message));await loadCM();renderCM();return}
+  const sd=T.closest('[data-side]');if(sd){openCM(false);openPanel(sd.dataset.side);return}
+  const rn=T.closest('[data-rename]');if(rn){renameChat(rn.dataset.rename);return}
+  const dl=T.closest('[data-del]');if(dl){deleteChat(dl.dataset.del);return}
+  const ex=T.closest('[data-exp]');if(ex){openCM(false);exportChat(ex.dataset.exp);return}
+  const op=T.closest('[data-open]');if(op){openCM(false);openChat(op.dataset.open).catch(x=>toast(x.message));return}
+  const cm=T.closest('[data-cm]');if(!cm)return;const a=cm.dataset.cm;openCM(false);
+  if(a==='new')newChat();else if(a==='private')newChat(true);else if(a==='rename')renameChat(CHAT);else if(a==='delete')deleteChat(CHAT);
+  else if(a==='pin'){const cur=CM.list.find(x=>x.id===CHAT);await api('/api/chat/pin',{method:'POST',body:JSON.stringify({chat:CHAT,pinned:!(cur&&cur.pinned)})}).catch(x=>toast(x.message))}
+  else if(a==='side'){openPanel(CHAT)}else if(a==='window'){api('/api/chat/window',{method:'POST',body:JSON.stringify({chat:CHAT})}).then(r=>{if(r.opened)toast('Opened in its own window');else window.open(r.url,'_blank')}).catch(x=>toast(x.message))}});
+document.addEventListener('click',e=>{const T=e.target.closest?e.target:null;if(!T)return;const pc=T.closest('[data-pclose]');if(pc){closePanel(pc.dataset.pclose);return}
+  const pm=T.closest('[data-pmain]');if(pm){const id=pm.dataset.pmain;closePanel(id);openChat(id).catch(x=>toast(x.message));return}
+  const pw=T.closest('[data-pwin]');if(pw){api('/api/chat/window',{method:'POST',body:JSON.stringify({chat:pw.dataset.pwin})}).then(r=>{if(r.opened){closePanel(pw.dataset.pwin);toast('Opened in its own window')}else window.open(r.url,'_blank')}).catch(x=>toast(x.message))}});
+document.addEventListener('input',e=>{if(e.target.id==='cmQ'){CM.q=e.target.value;clearTimeout(CM.timer);CM.timer=setTimeout(loadCM,180)}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&CM.open){openCM(false);$('#chatMB')?.focus();return}
+  if(e.key==='Escape'&&S.busy&&!S.pointing&&!DEMO&&!document.querySelector('.modem:not([hidden])')&&!document.querySelector('#askD[open]'))stopAnswer();
+  if((e.ctrlKey||e.metaKey)&&!e.altKey&&(e.key==='n'||e.key==='N')){e.preventDefault();newChat(e.shiftKey)}
+  if((e.ctrlKey||e.metaKey)&&!e.altKey&&(e.key==='k'||e.key==='K')){e.preventDefault();openCM(!CM.open)}},true);
+// ---- notify when a long answer finishes and the app isn't in front ----
+const chime=()=>{try{const A=new (window.AudioContext||window.webkitAudioContext)(),t=A.currentTime;[[880,0],[1318.5,.14]].forEach(([f,d])=>{const o=A.createOscillator(),g=A.createGain();o.frequency.value=f;o.type='sine';g.gain.setValueAtTime(0,t+d);g.gain.linearRampToValueAtTime(.12,t+d+.02);g.gain.exponentialRampToValueAtTime(.001,t+d+.45);o.connect(g).connect(A.destination);o.start(t+d);o.stop(t+d+.5)})}catch(_){}};
+const notifyDone=secs=>{const N=S.notify||{};if(!N.on||secs<(N.after??30)||document.hasFocus())return;if(N.sound)chime();api('/api/notify',{method:'POST',body:'{}'}).catch(()=>{});
+  const t0=document.title;let n=0;const iv=setInterval(()=>{document.title=n++%2?t0:'● Answer ready';if(document.hasFocus()||n>40){clearInterval(iv);document.title=t0}},900)};
 const renderMsgs=()=>{const box=$('#msgs');const end=box.scrollHeight-box.scrollTop-box.clientHeight<80;
 box.innerHTML=S.msgs.map((m,i)=>m.who==='me'?`<div class="me">${m.refs&&m.refs.length?`<div class="mrefs">${m.refs.map((r,i)=>`<span>📍 ${esc(r.label)}</span>`).join('')}</div>`:''}${m.att&&m.att.length?`<div class="matt">${m.att.map(f=>f.url?`<img src="${f.url}" alt="${esc(f.name)}">`:`<span class="fi">📄 ${esc(f.name)}</span>`).join('')}</div>`:''}${esc(m.text)}</div>`:m.who==='work'?workHtml(m,i):m.who==='error'?`<div class="work err"><b>Couldn't answer</b><p>${esc(m.text)}</p></div>`:ansWrap(m.a,i)).join('');
 if(end)box.scrollTop=box.scrollHeight;
-window.__ctx&&__ctx()};
+window.__ctx&&__ctx();dotsGo()};
 const findItem=id=>{const [mi,ii]=id.split('-').map(Number);const a=S.msgs[mi]&&S.msgs[mi].a;if(!a)return null;return a.kind==='look'?a:a.items[ii]};
 const stage=$('#stage'),sheet=$('#sheet');
 const layout=()=>{if(!S.v)return;const W=stage.clientWidth,H=stage.clientHeight,pp=S.v.kind==='pg'?PAGES[S.v.id]:null,ar=pp&&pp.img?pp.h/pp.w:800/600,bw=Math.min(W-32,(H-32)/ar);sheet.style.width=bw+'px';sheet.style.height=bw*ar+'px';S.base={bw,bh:bw*ar}};
@@ -247,8 +438,7 @@ stage.addEventListener('wheel',e=>{const bd=e.target.closest('.fpb');if(!bd)retu
 stage.addEventListener('click',e=>{const b=e.target.closest('[data-pz]');if(!b)return;e.stopPropagation();const el=b.closest('.fpop'),t=el.st,v=b.dataset.pz;if(v==='x'){el.remove();return}if(v==='0'){el.st={z:1,x:0,y:0};popT(el,true);return}const bd=el.querySelector('.fpb'),k=v==='+'?1.25:0.8,cx=bd.clientWidth/2,cy=bd.clientHeight/2,nz=Math.min(10,Math.max(.5,t.z*k));t.x=cx-(cx-t.x)*nz/t.z;t.y=cy-(cy-t.y)*nz/t.z;t.z=nz;popT(el,true)},true);
 stage.addEventListener('dblclick',e=>{const el=e.target.closest('.fpop');if(!el)return;e.stopPropagation();el.st={z:1,x:0,y:0};popT(el,true)},true);
 const pageNav=d=>{if(!S.v||S.v.kind==='sk')return;const i=DOCORDER.indexOf(S.v.id),n=DOCORDER[(i+d+DOCORDER.length)%DOCORDER.length];S.v={kind:'pg',id:n,mk:null};drawSheet();fit()};
-const pill=()=>{window.renderGpuSafe&&renderGpuSafe();const cons=S.check.mode==='consensus';const sg=document.querySelector('.modew');if(sg)sg.style.display=cons?'none':'';const ch=document.getElementById('chint');if(ch)ch.textContent=(cons?'Two-model consensus: both models answer every question · ':'')+'Enter sends · Shift+Enter for a new line';const busy=S.busy;$('#pdot').className='dot'+(busy?' busy':'');$('#pdot').classList.toggle('bad',!!(S.status&&!S.status.ok&&!busy));$('#ptxt').textContent=busy?busy:S.status?S.status.text:(S.roles.thorough.prov==='local'&&!mdl(S.roles.thorough.model)?.have?'Thorough model not downloaded':'Ready · both models loaded')};
-const renderPop=()=>{$('#pop').innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center"><b>Status</b><button class="ghost" type="button" id="popX" aria-label="Close">${ic('x')}</button></div><dl><dt>Engine</dt><dd>${S.engine==='builtin'?'Built-in, running on port 11435':'Your Ollama at '+esc(S.url)}</dd><dt>GPUs</dt><dd>${S.cpu?'CPU only':S.gpus.filter(g=>g.on).map(g=>esc(g.name.replace('NVIDIA GeForce ',''))).join(', ')}</dd><dt>Thorough</dt><dd><code>${esc(S.roles.thorough.model)}</code>, loaded in ${S.roles.thorough.load} s</dd><dt>Quick</dt><dd><code>${esc(S.roles.quick.model)}</code>, loaded in ${S.roles.quick.load} s</dd></dl>${S.notices.map((n,i)=>`<div class="note"><p>${esc(n)}</p><button type="button" data-dismiss="${i}">Dismiss</button></div>`).join('')||'<p style="color:var(--mute);font-size:14px;margin:6px 0 0">No notices.</p>'}`};
+const pill=()=>{window.renderGpuSafe&&renderGpuSafe();const cons=S.check.mode==='consensus';const sg=document.querySelector('.modew');if(sg)sg.style.display=cons?'none':'';const ch=document.getElementById('chint');if(ch)ch.textContent=(cons?'Two-model consensus: both models answer every question · ':'')+'Enter sends · Shift+Enter for a new line';const busy=S.busy;$('#pdot').className='dot'+(busy?' busy':'');$('#pdot').classList.toggle('bad',!!(S.status&&!S.status.ok&&!busy));const st=S.status?S.status.text:(S.roles.thorough.prov==='local'&&!mdl(S.roles.thorough.model)?.have?'Thorough model not downloaded':'Ready · both models loaded');$('#ptxt').textContent=st;$('#pillBtn').title='System monitor · '+st;renderMon()};
 const route=(q,mode)=>{if(mode==='quick')return 'look';if(mode==='thorough')return /torque|spec|capacity/i.test(q)?'look':/\b[pbcu][0-9a-f]{4}\b|misfir|noise|leak|stall|why|fault|warning light/i.test(q)?'diag':(/brake|pad/i.test(q)?'pads':'howto');
 return /\b[pbcu][0-9a-f]{4}\b|misfir|noise|leak|stall|why|diagnos|fault|warning light/i.test(q)?'diag':/torque|\bspec|capacity|where is|fuse|part number/i.test(q)?'look':/brake|pad/i.test(q)?'pads':'howto'};
 const ask=q=>{if(!DEMO)return realAsk(q);if(S.busy||(!q.trim()&&!S.att.length&&!S.refs.length))return;const att=S.att;S.att=[];renderAtt();const refs=S.refs;S.refs=[];renderRefs();const mode=$('input[name=mode]:checked').value,kind=refs.length?'point':att.length?(att.some(f=>f.url)?'photo':'sheet'):route(q,mode),a=kind==='point'?pointAns(refs,q.trim()):JSON.parse(JSON.stringify(ANS[kind]));if(mode==='thorough'&&kind==='look'){a.role='Thorough';a.model=S.roles.thorough.model;a.think=true;a.secs=9}
@@ -301,7 +491,7 @@ if(t.id==='vMax'){const on=$('#v-chat').classList.toggle('vmax');t.setAttribute(
 if(t.id==='vWin'&&!DEMO){const p=S.v&&S.v.kind==='pg'&&PAGES[S.v.id];if(!p||!p.doc){toast('Open a manual page first');return}api('/api/window',{method:'POST',body:JSON.stringify({file:p.doc,page:p.pg})}).then(r=>{if(r.opened)toast('Opened in its own window');else window.open(r.url,'_blank')}).catch(e=>toast(e.message));return}
 if(t.id==='vWin'){let ok=false;try{const u=URL.createObjectURL(new Blob([sheet.innerHTML],{type:'image/svg+xml'}));ok=!!window.open(u,'_blank')}catch(_){}toast(ok?'Opened in a new window':'In the app this opens the page in its own window you can move to another screen');return}
 if(t.id==='vHide'){$('#v-chat').classList.add('nov');$('#v-chat').classList.remove('vmax');return}
-if(t.id==='vShow'){$('#v-chat').classList.remove('nov');requestAnimationFrame(fit);return}
+if(t.id==='vShow'){const vc=$('#v-chat');if(vc.classList.contains('nov')){vc.classList.remove('nov');requestAnimationFrame(fit)}else{vc.classList.add('nov');vc.classList.remove('vmax')}return}
 if(t.id==='vClose'){$('#v-chat').classList.remove('vopen');return}
 if(t.id==='wNext'){if(S.wiz===4){location.hash='chat';return}S.wiz++;renderWiz();return}
 if(t.id==='wBack'){S.wiz=Math.max(0,S.wiz-1);renderWiz();return}
@@ -345,7 +535,7 @@ const why=it?(it.more||it.d):'That part of the answer comes from the pages liste
 const mk=r.kind==='page'?{cx:r.x,cy:r.y,rx:46,ry:46,label:`You pointed here (${refs.length>1?refs.length+' marks':'1 mark'})\n${it?`This is step ${n}: ${it.t}. `:''}${why}`,lx:120,ly:Math.max(160,Math.min(1100,r.y)),fs:12,fig:r.fig?[Math.max(40,r.fig[0]-480),r.fig[1]-60,r.fig[2]+500,r.fig[3]+120]:[Math.max(0,r.x-380),Math.max(0,r.y-220),760,440]}:it&&it.mk;
 return {kind:'look',badge:'Pointed question',role:'Thorough',model:S.roles.thorough.model,think:true,secs:9,title:r.kind==='step'?`About step ${n}: ${it?it.t:''}`:`About the spot you marked on p.${p.pg}`,value:it&&it.chips&&it.chips.length?it.chips[0]:(r.fig?r.fig[4]:`p.${p.pg}`),d:`${q?`You asked: "${q}". `:''}${why}`,pg,mk,searched:[r.label],sources:[pg]}};
 window.__ctx=renderCtx;window.__pins=drawPins;renderCtx();
-const HINTS={attach:['Attach a photo or spec sheet','Give the AI something to look at alongside your question.',['Click to pick photos (JPG, PNG) or PDF spec sheets.','Or drag files onto the message box, or paste a screenshot with Ctrl+V.','Photos are matched to parts in the manuals; spec sheets are checked against the manual values.','Each file shows as a chip; click × to remove it before sending.']],
+const HINTS={diagrams:['Diagram viewer','Show or hide the manual pages and diagrams beside the chat.',['Answers open the page they cite here.','Drag the divider to resize; Expand fills the app.']],attach:['Attach a photo or spec sheet','Give the AI something to look at alongside your question.',['Click to pick photos (JPG, PNG) or PDF spec sheets.','Or drag files onto the message box, or paste a screenshot with Ctrl+V.','Photos are matched to parts in the manuals; spec sheets are checked against the manual values.','Each file shows as a chip; click × to remove it before sending.']],
 point:['Point and ask','Ask about something without having to describe it.',['Click this button: the cursor becomes a crosshair.','Click a step, a fasteners row, or any spot on a manual page (a blue pin marks it).','A chip appears above the box. Type your question, or press Enter for "Explain this".','The answer zooms to what you marked. Esc cancels.']]};
 const hp=$('#hintp');let hT=null;
 const showHint=(b,now)=>{clearTimeout(hT);hT=setTimeout(()=>{const H=HINTS[b.dataset.hint],[t,d,l]=typeof H==='function'?H():H;hp.innerHTML=`<b>${t}</b>${d}<ul>${l.map(x=>`<li>${x}</li>`).join('')}</ul><span class="k">Right-click the button to show this again</span>`;const r=b.getBoundingClientRect();hp.style.left=Math.max(8,Math.min(innerWidth-316,r.left))+'px';hp.classList.add('on');hp.style.top=(r.top-hp.offsetHeight-10)+'px'},now?0:450)};
@@ -361,7 +551,8 @@ const renderGpu=()=>{const el=$('#gpum');if(!el)return;const L=gpuLoad();if(!L.l
 HINTS.gpu=()=>{const L=gpuLoad();return ['GPUs',L.length?'Live memory and load for each GPU SmolAgent is using. Bar and numbers = VRAM used (GB and %); the small column on the right = how busy the card is right now.':'Running on the CPU. No GPU is ticked in Settings.',L.map(x=>`<b style="display:inline;font-size:13px">${x.i+1} · ${esc(x.g.name.replace('NVIDIA GeForce ',''))}</b>: ${x.used.toFixed(1)} / ${x.g.vram} GB VRAM, ${Math.round(x.util)}% busy, ${Math.round(x.temp)} °C`).concat(['Click to open the GPU settings.'])]};
 renderGpu();setInterval(renderGpu,1500);window.renderGpuSafe=renderGpu;
 $('#gpum').addEventListener('click',()=>{S.sec='gpus';location.hash='config'});
-const setModeL=()=>{const v=$('input[name=mode]:checked').value;$('#modeL').textContent=v[0].toUpperCase()+v.slice(1);$('#modeB').dataset.m=v};
+const setModeL=()=>{const v=$('input[name=mode]:checked').value;$('#modeL').textContent=v[0].toUpperCase()+v.slice(1);$('#modeB').dataset.m=v};window.__modeLabel=setModeL;
+new MutationObserver(()=>{const b=$('#vShow');if(b)b.setAttribute('aria-pressed',String(!$('#v-chat').classList.contains('nov')))}).observe($('#v-chat'),{attributes:true,attributeFilter:['class']});
 const modeOpen=o=>{$('#modeM').hidden=!o;$('#modeB').setAttribute('aria-expanded',o)};
 $('#modeB').addEventListener('click',e=>{e.stopPropagation();modeOpen($('#modeM').hidden)});
 $('#modeM').addEventListener('change',()=>{setModeL();setTimeout(()=>modeOpen(false),120)});
@@ -397,7 +588,9 @@ const DEMO=!TOKEN||new URLSearchParams(location.search).has('demo');
 const api=async(path,opt={})=>{const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json','X-SmolAgent-Token':TOKEN||'',...(opt.headers||{})}});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j};
 const LOOPS=[['own','Own loop'],['strands','Strands'],['strands-app',"Strands on the app's backends"]];
 const PRESET_IDS={both:'both',swap:'swap',long:'long',card:'card',xchk:'xchk'};
-const applyState=st=>{const s=st.settings;S.real=st;
+const applyState=st=>{const s=st.settings;S.real=st;S.cv={think:s.chat_thinking_view||'compact',act:s.chat_activity_view||'compact',footer:s.chat_footer!==false};S.monItems=s.monitor_items||['vram'];S.notify={on:!!s.chat_notify,sound:!!s.chat_notify_sound,after:s.chat_notify_after_s??30};S.autoOpen=s.chat_auto_open!==false;S.chatSet=s;
+document.body.classList.remove('ts-small','ts-large','dens-compact');if(s.chat_text_size&&s.chat_text_size!=='normal')document.body.classList.add('ts-'+s.chat_text_size);if(s.chat_density==='compact')document.body.classList.add('dens-compact');
+if(!S.modeInit&&s.chat_mode_default){S.modeInit=1;const r=document.querySelector(`input[name=mode][value=${s.chat_mode_default}]`);if(r){r.checked=true;S.mode=s.chat_mode_default;window.__modeLabel&&__modeLabel()}}
 if(st.status)S.status=st.status;
 S.gpus=st.gpus.map(g=>({id:g.uuid,name:g.name,vram:g.vram_gb,pcie:g.pcie,disp:g.display,on:g.on}));S.cpu=s.cpu_only;
 S.ctx=s.num_ctx;S.kv=s.kv_cache;S.swap=s.swapping;S.engine=s.provider==='engine'?'builtin':'own';S.url=s.ollama_url;
@@ -428,6 +621,7 @@ const busyInput=()=>{const a=document.activeElement;return a&&a.closest&&a.close
 const post=(path,obj)=>api(path,{method:'POST',body:JSON.stringify(obj||{})});
 const rerender=()=>{if(S.view==='config')renderCfg();if(S.view==='setup')renderWiz();pill()};
 const realClick=async e=>{if(DEMO)return;const t=e.target.closest('button,[role=button]')||e.target,d=t.dataset||{};
+  if(t.id==='chatsMove'){e.stopImmediatePropagation();let r=null;try{r=await post('/api/pick-folder',{})}catch(_){r=null}if(!r||!r.folder)return;try{const m=await api('/api/chats/location',{method:'POST',body:JSON.stringify({folder:r.folder})});CM.folder=m.folder;toast(`Moved ${m.moved} chat${m.moved===1?'':'s'} to ${m.folder}`);renderCfg()}catch(x){toast(x.message)}return}
   const stop=()=>{e.stopImmediatePropagation();e.preventDefault()};
   try{
   if(d.preset){stop();applyState(await post('/api/preset',{id:d.preset}));const p=PRESETS.find(x=>x.id===d.preset);toast((p?p.nm:d.preset)+' selected');mergeModels();rerender();return}
@@ -455,6 +649,8 @@ const realChange=async e=>{if(DEMO)return;const t=e.target,d=t.dataset||{};const
   if(t.id==='loopSel'){stop();await patch({harness:t.value});S.loop=t.value;toast('Agent loop: '+(LOOPS.find(x=>x[0]===t.value)||[,t.value])[1]+' from the next question');return}
   if(t.id==='wTips'||t.id==='wExp'){stop();await patch({[t.id==='wTips'?'web_tips':'web_exp']:t.checked});renderMsgs();return}
   if(t.id==='glassT'||t.id==='fadeT'){stop();await patch({[t.id==='glassT'?'ui_glass':'ui_fade']:t.checked});return}
+  if(d.set){stop();const v=d.kind==='bool'?t.checked:d.kind==='int'?parseInt(t.value,10):t.value;await patch({[d.set]:v});renderMsgs();return}
+  if(d.mon){stop();const keys=[...document.querySelectorAll('[data-mon]')].filter(x=>x.checked).map(x=>x.dataset.mon);await patch({monitor_items:keys});renderMon();return}
   if(t.id==='cpuOnly'){stop();await patch({cpu_only:t.checked});rerender();return}
   if(t.id==='url'){stop();await patch({ollama_url:t.value.trim()});return}
   if(t.id==='webCar'){stop();await patch({web_car:t.value.trim()});toast('Car for web searches saved');return}
@@ -585,7 +781,7 @@ const fromData=async(m)=>{const d=m.data||{},[role,model]=(m.header||'Thorough �
   if(m.extras)applyExtras(items,m.extras);
   const kit=d.kit&&(d.kit.tools.length||d.kit.fasteners.length)?{tools:d.kit.tools.map(t=>[t.name,t.steps.length?(t.steps.length>1?'Steps ':'Step ')+t.steps.join(', '):'',t.steps]),
     fix:await Promise.all(d.kit.fasteners.map(async f=>[f.qty,f.type,f.note,f.step||'',f.page?await pageKey(f.page.file,f.page.page):(f.step&&ids[f.step-1])||srcIds[0]||0]))}:undefined;
-  const base={kind:d.kind||'look',role:role||'Thorough',model:model||'',think:/thinking on/.test(m.header||''),secs:m.secs||0,title:d.title||'Answer',intro:d.intro||'',searched:m.searched||[],sources:srcIds,live:{stats:m.stats||null,thinking:m.thinking||'',stopped:!!m.stopped,budgetHit:!!m.budget_hit},...agreeFields(d.agreement),...(m.badge?{badge:m.badge}:d.kind==='check'?{badge:'Spec sheet'}:{})};
+  const base={kind:d.kind||'look',role:role||'Thorough',model:model||'',think:/thinking on/.test(m.header||''),secs:m.secs||0,title:d.title||'Answer',intro:d.intro||'',searched:m.searched||[],sources:srcIds,live:{stats:m.stats||null,thinking:m.thinking||'',stopped:!!m.stopped,budgetHit:!!m.budget_hit,tools:m.tools||[]},...agreeFields(d.agreement),...(m.badge?{badge:m.badge}:d.kind==='check'?{badge:'Spec sheet'}:{})};
   if(base.kind==='look'){const pid=ids[0]||srcIds[0];return {...base,value:d.value||'',d:d.intro||(steps[0]&&steps[0].text)||'',pg:pid,mk:pid&&steps[0]?(mks[0]||await markFor(pid,steps[0],steps,0)):undefined,noPage:!pid}}
   return {...base,items,kit}};
 let CHAT=null;
@@ -600,33 +796,35 @@ const realAsk=async(q,o={})=>{q=q.trim();if(S.busy||(!q&&!S.att.length&&!S.refs.
   const att=S.att,refs=S.refs;S.att=[];S.refs=[];renderAtt();renderRefs();
   S.msgs.push({who:'me',text:o.keep?'Keep going':q||(refs.length?'Explain this':att.some(f=>f.url)?'What is this?':att.length?'Check this against the manual':''),att,refs});const w={who:'work',live:true,keep:!!o.keep,role:o.keep?'Keep going':mode==='quick'?'Quick':mode==='thorough'?'Thorough':'Auto',model:'',t:0,tl:[{k:'note',t:att.length?`Uploading ${att.length} attachment${att.length>1?'s':''}`:'Sent to SmolAgent'}]};S.msgs.push(w);S.busy='Answering…';pill();renderMsgs();$('#msgs').scrollTop=1e9;
   const t0=Date.now(),tk=setInterval(()=>{w.t=Math.round((Date.now()-t0)/1000);paintWork()},1000);
-  let r;try{if(!CHAT){CHAT=(await api('/api/chat/new',{method:'POST',body:'{}'})).chat}const ups=att.length?await uploadAll(att):[];if(att.length)w.tl.push({k:'note',t:'Sent to SmolAgent'});
+  let r;try{if(!CHAT){CHAT=(await api('/api/chat/new',{method:'POST',body:JSON.stringify({private:!!S.private})})).chat}const ups=att.length?await uploadAll(att):[];if(att.length)w.tl.push({k:'note',t:'Sent to SmolAgent'});
     r=await api('/api/ask',{method:'POST',body:JSON.stringify({question:q,mode,chat:CHAT,attachments:ups,refs:refs.map(refOut),keep_going:!!o.keep})})}catch(e){clearInterval(tk);S.msgs.splice(S.msgs.indexOf(w),1,{who:'error',text:e.message});S.busy=false;pill();renderMsgs();return}
-  CHAT=r.chat;try{localStorage.setItem('smolagent.chat',CHAT)}catch(e){}
+  CHAT=r.chat;try{if(!PANEL&&!S.private)localStorage.setItem('smolagent.chat',CHAT)}catch(e){}
   const es=new EventSource(`/api/events?chat=${CHAT}&since=0&t=${encodeURIComponent(TOKEN)}`);
   let chain=Promise.resolve();es.onmessage=ev=>{chain=chain.then(()=>handle(JSON.parse(ev.data))).catch(err=>console.error(err))};
   const handle=async e=>{
     if(['delta','thinking','tool','meter','step','who'].includes(e.kind))liveEvent(w,e);
     else if(e.kind==='answer'){const a=await fromData(e);const mi=S.msgs.indexOf(w);S.msgs[mi]={who:'bot',a};if(e.ctx&&e.ctx.used)S.ctxReal=e.ctx.used;renderMsgs();
       if(e.focus&&e.focus.file){const pid=await pageKey(e.focus.file,e.focus.page),p=PAGES[pid],x=+e.focus.x,y=+e.focus.y;openV('pg:'+pid,{cx:x,cy:y,rx:46,ry:46,label:'You pointed here',lx:Math.max(20,x-300),ly:y,fs:12,wrap:40,fig:[Math.max(0,x-320),Math.max(0,y-200),600,400]});return}
-      const first=a.kind==='look'?a:(a.items.find(x=>x.pg||x.sk)||a.items[0]);if(first&&(first.pg||first.sk)){S.sel=mi+'-'+(a.kind==='look'?0:a.items.indexOf(first));renderMsgs();openV(first.sk?'sk:'+first.sk:'pg:'+first.pg,first.mk)}}
+      const first=a.kind==='look'?a:(a.items.find(x=>x.pg||x.sk)||a.items[0]);if(S.autoOpen!==false&&!PANEL&&first&&(first.pg||first.sk)){S.sel=mi+'-'+(a.kind==='look'?0:a.items.indexOf(first));renderMsgs();openV(first.sk?'sk:'+first.sk:'pg:'+first.pg,first.mk)}}
     else if(e.kind==='extras'){const bot=S.msgs.filter(x=>x.who==='bot').pop();if(bot&&bot.a.items){applyExtras(bot.a.items,e.extras);renderMsgs();const n=Object.values(e.extras.tips||{}).flat().length+Object.values(e.extras.exp||{}).flat().length;
       toast(e.extras.error?e.extras.error:n?`Web extras: ${n} item${n>1?'s':''} from ${e.extras.engine}. Press Expand on a step to see them.`:'Web extras: nothing useful found for this job.')}}
     else if(e.kind==='error'){const mi=S.msgs.indexOf(w);if(mi>=0)S.msgs[mi]={who:'error',text:e.text};else S.msgs.push({who:'error',text:e.text});renderMsgs()}
-    else if(e.kind==='done'){es.close();clearInterval(tk);const mi=S.msgs.indexOf(w);if(mi>=0)S.msgs.splice(mi,1);S.busy=false;pill();renderMsgs()}};
+    else if(e.kind==='done'){es.close();clearInterval(tk);notifyDone((Date.now()-t0)/1000);loadCM();const mi=S.msgs.indexOf(w);if(mi>=0)S.msgs.splice(mi,1);S.busy=false;pill();renderMsgs()}};
   es.onerror=()=>{if(es.readyState===2){clearInterval(tk);S.busy=false;pill()}}};
-const newChat=async()=>{if(S.busy)return;S.ctxReal=null;CHAT=(await api('/api/chat/new',{method:'POST',body:'{}'})).chat;try{localStorage.setItem('smolagent.chat',CHAT)}catch(e){}S.msgs=[];S.done.clear();renderMsgs();$('#v-chat').classList.add('nov')};
+const newChat=async priv=>{if(S.busy){toast('Wait for the answer, or press Stop');return}S.ctxReal=null;const r=await api('/api/chat/new',{method:'POST',body:JSON.stringify({private:!!priv})});CHAT=r.chat;S.private=!!r.private;try{if(!PANEL&&!S.private)localStorage.setItem('smolagent.chat',CHAT)}catch(e){}S.msgs=[];S.done.clear();renderMsgs();markPrivate();renderCtx();if(!PANEL)$('#v-chat').classList.add('nov');setView('chat');$('#q')?.focus();if(priv)toast('Private chat: it is not saved and nothing it says goes in the logs')};
 window.SmolAPI={api,patch};
 if(DEMO){
 S.msgs=[{who:'me',text:'How do I replace the front brake pads?'},{who:'bot',a:JSON.parse(JSON.stringify(ANS.pads))}];S.done.add('1-0');S.sel='1-1';
-renderMsgs();pill();setView(location.hash.slice(1)||'chat');
+renderMsgs();pill();setView(location.hash.slice(1)||'chat');monPoll();setInterval(monPoll,1000);
 const it=findItem('1-1');setTimeout(()=>openV('pg:'+it.pg,it.mk),60);
 }else{
 document.querySelector('.sample')?.remove();
 S.msgs=[];renderMsgs();setView(location.hash.slice(1)||'chat');$('#v-chat').classList.add('nov');
-let cid=null;try{cid=localStorage.getItem('smolagent.chat')}catch(e){}
-api('/api/chat'+(cid?'?id='+cid:'')).then(c=>{CHAT=c.id;return showChat(c.messages)}).catch(()=>{});
-$('#newChat')?.addEventListener('click',newChat);
+let cid=null;try{cid=PANEL?new URLSearchParams(location.search).get('chat'):localStorage.getItem('smolagent.chat')}catch(e){}
+if(PANEL){document.body.classList.add('inpanel','in'+PANEL);if(PANEL==='chat')$('#v-chat').classList.add('nov')}
+api('/api/chat'+(cid?'?id='+cid:'')).then(c=>{CHAT=c.id;S.private=!!c.private;markPrivate();return showChat(c.messages)}).catch(()=>{});
+monPoll();setInterval(()=>{if(!document.hidden&&!(PANEL==='chat'))monPoll()},1000);loadCM();
+window.__cfg=sec=>{S.sec=sec;setView('config');renderCfg()};
 const refresh=()=>api('/api/state').then(st=>{applyState(st);if(!S.bootDone){S.bootDone=1;if(!st.settings.setup_done&&!Object.keys(st.manuals||{}).length&&!location.hash)location.hash='setup'}pill();if(!busyInput()&&S.view==='library')renderLib();if(!busyInput()){if(S.view==='config')renderCfg();if(S.view==='setup')renderWiz()}}).catch(e=>{S.status={ok:false,text:'SmolAgent server not reachable: '+e.message};pill()});
 window.__refresh=refresh;refresh();loadModels();let tickN=0;const gpuPoll=()=>api('/api/gpu').then(r=>{S.gpuLive=r.gpus;renderGpu()}).catch(()=>{});gpuPoll();setInterval(()=>{if(!document.hidden)gpuPoll()},1500);setInterval(()=>{if(document.hidden)return;tickN++;const R=S.real||{},fast=Object.keys(S.dl).length||(R.engine&&R.engine.job)||(R.index_task&&R.index_task.folder&&!R.index_task.finished)||(R.setup_task&&R.setup_task.items&&!R.setup_task.finished);if(fast||tickN%4===0)refresh();if((S.view==='config'||S.view==='setup')&&tickN%8===0)loadModels()},1000);
 addEventListener('hashchange',()=>{if(location.hash==='#config'||location.hash==='#setup')loadModels();if(location.hash==='#library'||location.hash==='#setup')loadLib()});loadLib();

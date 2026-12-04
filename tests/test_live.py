@@ -267,7 +267,9 @@ def test_budget_hit_then_keep_going(sample_home, monkeypatch):
     s = core.new_session()
     evs = list(core.ask("caliper?", s))
     meters = [e.data for e in evs if e.kind == "meter"]
-    assert meters[-1]["hit"] and meters[-1]["calls"] == 2
+    hit = [m for m in meters if m["hit"]]
+    assert hit and hit[0]["calls"] == 2
+    assert any(m.get("ctx") for m in meters) and meters[-1]["tokens_out"] >= 20  # the live context bar and tokens
     ans = evs[-1]
     assert ans.kind == "answer" and ans.live["budget_hit"]
     model.backend.turns.append([Delta("content", ANSWER), DONE])

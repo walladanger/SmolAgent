@@ -54,6 +54,10 @@ PRESETS: dict[str, tuple[str, str]] = {  # name -> (thorough model, quick model)
 }
 
 
+MONITOR_ITEMS = ("gpu", "vram", "cpu", "ram")  # the monitor pill's donuts: GPU load and VRAM per ticked GPU, CPU, RAM
+MONITOR_DEFAULT = ("vram",)
+
+
 @dataclass
 class Settings:
     config_version: int = CONFIG_VERSION
@@ -100,6 +104,22 @@ class Settings:
     clip_lead_in_s: float = 3.0  # a video clip opens this many seconds before the moment it shows (owner: >= 3)
     pack_source_kind: str = ""  # the diagnostic pack's live link: "" (none) | folder | address | github
     pack_source: str = ""  # the decode repo's out\packs folder, an index.json URL, or owner/repo (release "latest")
+    # Settings → Chat (owner, 2026-12-04)
+    chat_mode_default: str = "auto"  # the answer mode a new chat starts in: auto | quick | thorough
+    chat_max_tools: int = 0  # max tool calls per answer: 0 = the model's default (25 local, 50 cloud), 101 = no limit
+    chat_max_minutes: int = 0  # max time per answer in minutes; 0 = no limit
+    chat_auto_open: bool = True  # open the first page an answer cites in the diagram viewer
+    chat_thinking_view: str = "compact"  # the live Thinking panel: compact | expanded | hidden
+    chat_activity_view: str = "compact"  # the live tool activity: compact | expanded | hidden
+    chat_footer: bool = True  # the numbers under each answer
+    chats_folder: str = ""  # "" = data_dir()/chats; changed only through /api/chats/location, which moves the chats
+    chat_keep_days: int = 0  # delete chats not opened for this many days (pinned ones are kept); 0 = keep all
+    chat_text_size: str = "normal"  # small | normal | large
+    chat_density: str = "roomy"  # roomy | compact
+    chat_notify: bool = True  # when an answer took long and the app isn't in front: flash the taskbar
+    chat_notify_sound: bool = True  # … and play a short chime
+    chat_notify_after_s: int = 30
+    monitor_items: list[str] = field(default_factory=lambda: list(MONITOR_DEFAULT))  # donuts in the monitor pill
 
 
 # v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
@@ -503,6 +523,9 @@ class Telemetry:
         rec = {"t": datetime.fromtimestamp(now).isoformat(timespec="milliseconds"), "ts": round(now, 3),
                "stream": stream, "lvl": lvl, "cat": cat, "msg": _cut(redact_text(str(msg), secrets_), 4000)}
         payload = {**ctx, **(data or {})}
+        if ctx.get("private"):  # a private chat: timings and counts only, never what was asked or answered
+            payload = {k: v for k, v in payload.items() if k in PRIVATE_LOG_KEYS}
+            rec["msg"] = re.sub(r'"[^"]*"', '"…"', rec["msg"])
         if payload:
             rec["data"] = log_clean(payload, secrets_)
         with self._lock:
@@ -813,6 +836,11 @@ def export_log(rows: list[dict], fmt: str, meta: dict) -> bytes:
 
 def _lh(v) -> str:
     return str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+PRIVATE_LOG_KEYS = frozenset({"chat", "purpose", "private", "role", "member", "model", "provider", "adapter", "seconds",
+                               "tokens_in", "tokens_out", "ttft_s", "gen_tps", "prompt_tps", "load_s", "total_s",
+                               "ok", "tool", "requests", "tool_calls_n", "mode", "think", "num_ctx", "status"})
 
 
 def _export_html(rows: list[dict], title: str, meta: dict) -> bytes:
@@ -4688,7 +4716,7 @@ class OwnLoop:
 
             pool = ThreadPoolExecutor(max_workers=max(1, min(self.parallel, len(calls))), thread_name_prefix="tool")
             start = time.perf_counter()
-            futs = {pool.submit(self._execute, c, ctx): c for c in calls}
+            futs = {pool.submit(contextvars.copy_context().run, self._execute, c, ctx): c for c in calls}
             limit = {f: (self.tools.get(self.alias.get(c["name"], c["name"])) or self._read_more()).timeout_s
                      for f, c in futs.items()}  # each tool has its own time limit
             pending, stop_seen = set(futs), None
@@ -5028,7 +5056,8 @@ class StrandsLoop:
                 from concurrent.futures import TimeoutError as FutTimeout
                 pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tool")
                 try:  # each tool has its own time limit, as in the own loop
-                    res, secs, ok = pool.submit(own._execute, call, ctx).result(timeout=tool.timeout_s)
+                    res, secs, ok = pool.submit(contextvars.copy_context().run, own._execute, call,
+                                                ctx).result(timeout=tool.timeout_s)
                 except FutTimeout:
                     res, secs, ok = ToolResult("The tool took too long and was stopped."), tool.timeout_s, False
                 finally:
@@ -5169,7 +5198,8 @@ class StrandsLoop:
                     q.put(("result", agent(prompt, cancel_signal=ctx.stop, limits={"turns": LOOP_HARD_TURNS})))
                 except BaseException as e:  # noqa: BLE001 - handed to the consumer
                     q.put(("exc", e))
-            threading.Thread(target=work, daemon=True, name="strands-agent").start()
+            threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True,
+                             name="strands-agent").start()
             while True:
                 item = q.get()
                 if isinstance(item, LoopEvent):
@@ -7401,8 +7431,18 @@ LOOP_BUDGET_LOCAL = 25  # D3 defaults until the model panels (Stage 10) carry th
 LOOP_BUDGET_CLOUD = 50
 
 
-def loop_budget(model: "ChatModel") -> "Budget":
-    return Budget(max_tool_calls=LOOP_BUDGET_LOCAL if model.provider == "local" else LOOP_BUDGET_CLOUD)
+def loop_budget(model: "ChatModel", s: "Settings | None" = None) -> "Budget":
+    """D3 for one answer: the model's default tool budget, or the owner's from Settings → Chat (until the model
+    panels of Stage 10 carry a slider each)."""
+    calls: int | None = LOOP_BUDGET_LOCAL if model.provider == "local" else LOOP_BUDGET_CLOUD
+    secs = None
+    if s is not None:
+        if s.chat_max_tools >= 101:
+            calls = None
+        elif s.chat_max_tools > 0:
+            calls = s.chat_max_tools
+        secs = s.chat_max_minutes * 60.0 if s.chat_max_minutes else None
+    return Budget(max_tool_calls=calls, max_seconds=secs)
 
 
 def _jpeg_bytes(im) -> bytes:
@@ -8441,11 +8481,11 @@ class Core:
         tool start/end with times and a short result, meter (budget use). `info` gets thinking, stopped,
         budget_hit and the footer numbers."""
         loop = build_agent(self.library, model, structured, self.settings.harness)
-        budget = budget or loop_budget(model)
+        budget = budget or loop_budget(model, self.settings)
         answer, read, usage = None, set(), {}
         info = info if info is not None else {}
         info.update(stopped=False, budget_hit=False, thinking="", stats={}, ttft_s=None, gen_tokens=0, gen_s=0.0,
-                    calls=0)
+                    calls=0, ctx=None, tokens_in=0, tokens_out=0)
         info.setdefault("load_s", None)
         tag = f"[{label}] " if label else ""
         t0 = time.perf_counter()
@@ -8454,7 +8494,9 @@ class Core:
         def meter(hit: bool = False) -> Event:
             return Event("meter", "", data={"calls": info["calls"], "max_calls": budget.max_tool_calls,
                                             "max_s": budget.max_seconds,
-                                            "elapsed_s": round(time.perf_counter() - t0, 1), "hit": hit})
+                                            "elapsed_s": round(time.perf_counter() - t0, 1), "hit": hit,
+                                            "ctx": info.get("ctx"), "tokens_out": info["tokens_out"],
+                                            "tokens_in": info["tokens_in"]})
 
         yield meter()
         for ev in loop.run(model, msgs, budget, stop=stop):
@@ -8490,6 +8532,12 @@ class Core:
                 usage = ev.data
                 if info["load_s"] is None and usage.get("load_s"):
                     info["load_s"] = usage["load_s"]
+                tin_, tout_ = usage.get("tokens_in") or 0, usage.get("tokens_out") or 0
+                info["tokens_in"] += tin_
+                info["tokens_out"] += tout_
+                if tin_ or tout_:
+                    info["ctx"] = tin_ + tout_  # the context the model is holding now: the live context bar
+                    yield meter()
                 tout = usage.get("tokens_out") or 0
                 if tout and usage.get("gen_tps"):
                     info["gen_tokens"] += tout
@@ -10161,7 +10209,8 @@ TOKEN_HEADER = "X-SmolAgent-Token"
 def _settable() -> dict[str, type]:
     out: dict[str, type] = {}
     for f in fields(Settings):
-        if f.name in ("config_version", "gpus_known", "roles_set", "logs_folder"):  # logs_folder: /api/logs/location
+        if f.name in ("config_version", "gpus_known", "roles_set", "logs_folder",
+                      "chats_folder"):  # these two move files: /api/logs/location, /api/chats/location
             continue
         default = getattr(Settings(), f.name)
         out[f.name] = type(default) if default is not None else list
@@ -10238,6 +10287,8 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
     for k, v in patch.items():
         if k == "library_folder":
             raise ValueError("library_folder changes with Library → Move, which moves the database")
+        if k == "chats_folder":
+            raise ValueError("chats_folder changes with Chat settings → Storage, which moves the chats")
         if k not in allowed:
             raise ValueError(f"unknown setting: {k}")
         want = allowed[k]
@@ -10269,6 +10320,16 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
             raise ValueError("logs_keep_mb must be between 10 and 100,000 MB")
         if k == "clip_lead_in_s" and not 3 <= v <= 15:
             raise ValueError("clip_lead_in_s must be between 3 and 15 seconds")
+        if k == "chat_max_tools" and not 0 <= v <= 101:
+            raise ValueError("chat_max_tools must be between 0 (model default) and 101 (no limit)")
+        if k == "chat_max_minutes" and not 0 <= v <= 30:
+            raise ValueError("chat_max_minutes must be between 0 (no limit) and 30")
+        if k == "chat_keep_days" and not 0 <= v <= 3650:
+            raise ValueError("chat_keep_days must be between 0 (keep all) and 3650")
+        if k == "chat_notify_after_s" and not 0 <= v <= 3600:
+            raise ValueError("chat_notify_after_s must be between 0 and 3600 seconds")
+        if k == "monitor_items" and (v is None or any(x not in MONITOR_ITEMS for x in v) or len(set(v)) != len(v)):
+            raise ValueError(f"monitor_items must be a list from: {', '.join(MONITOR_ITEMS)}")
         changes[k] = v
     if any(k in PRESET_FIELDS for k in changes) and "preset" not in changes:
         changes["preset"] = ""  # editing the custom setup leaves the preset (roadmap Decision 8)
@@ -10280,19 +10341,26 @@ _CHOICES = {"provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
             "thorough_provider": ("local",) + CLOUD_IDS,
             "quick_provider": ("local",) + CLOUD_IDS, "preset": ("",) + PRESET_IDS,
             "pack_source_kind": ("", "folder", "address", "github"),
-            "log_level_app": LOG_LEVELS, "log_level_models": LOG_LEVELS}
+            "log_level_app": LOG_LEVELS, "log_level_models": LOG_LEVELS,
+            "chat_mode_default": ("auto", "quick", "thorough"),
+            "chat_thinking_view": ("compact", "expanded", "hidden"), "chat_activity_view": ("compact", "expanded", "hidden"),
+            "chat_text_size": ("small", "normal", "large"), "chat_density": ("roomy", "compact")}
 
 
 class ChatRun:
     """One chat on the server: its agent session, the stored messages and the events of the current turn."""
 
-    def __init__(self, chat_id: str):
+    def __init__(self, chat_id: str, private: bool = False):
         self.id = chat_id
+        self.private = private  # never saved, never listed, no content in the logs (owner, 2026-12-04)
         self.session = ChatSession()
         self.messages: list[dict] = []
         self.events: list[dict] = []  # events of the current turn, numbered from 0
         self.busy = False
         self.cond = threading.Condition()
+        self.title = ""
+        self.pinned = False
+        self.created = time.time()
 
     def push(self, ev: dict) -> None:
         with self.cond:
@@ -10301,39 +10369,331 @@ class ChatRun:
             self.cond.notify_all()
 
 
+CHAT_ID_RE = re.compile(r"[0-9a-f]{12}")
+CHAT_EXPORT_FORMATS = ("md", "pdf", "docx", "html", "txt")
+CHAT_ACTIONS = ("rename", "pin", "delete", "branch", "export", "window")
+CHAT_EXPORT_NAMES = {"md": "Markdown", "pdf": "PDF", "docx": "Word", "html": "HTML", "txt": "Text"}
+
+
+def chat_title(messages: list[dict]) -> str:
+    """A chat's default title: its first question."""
+    for m in messages:
+        if m.get("who") == "me" and str(m.get("text") or "").strip():
+            return _cut(" ".join(str(m["text"]).split()), 80)
+    return "New chat"
+
+
+def _bot_text(m: dict) -> str:
+    """A saved answer as plain text: what search and export read."""
+    d = m.get("data") or {}
+    parts = [d.get("title") or "", d.get("intro") or "", d.get("value") or ""]
+    for st in d.get("steps") or []:
+        parts += [st.get("title") or "", st.get("text") or ""]
+    return "\n".join(x for x in parts if x) or str(m.get("text") or "")
+
+
+def _cite(page: dict | None) -> str:
+    return f" ({page['file']}, p.{page['page']})" if page else ""
+
+
+def chat_markdown(title: str, messages: list[dict], when: float | None = None) -> str:
+    """A chat as Markdown: questions, answers with their steps and page citations, and each answer's numbers."""
+    out = [f"# {title}", "", f"_Exported from SmolAgent {datetime.fromtimestamp(when or time.time()):%Y-%m-%d %H:%M}_", ""]
+    for m in messages:
+        if m.get("who") == "me":
+            out += [f"**You:** {m.get('text') or ''}", ""]
+            continue
+        if m.get("who") != "bot":
+            continue
+        d = m.get("data") or {}
+        out.append(f"**SmolAgent** · {m.get('header') or ''}" + (" · _stopped_" if m.get("stopped") else ""))
+        out.append("")
+        if d.get("title") and d.get("title") != "Answer":
+            out += [f"## {d['title']}", ""]
+        if d.get("intro"):
+            out += [d["intro"], ""]
+        if d.get("value"):
+            out += [f"**{d['value']}**", ""]
+        for i, st in enumerate(d.get("steps") or [], 1):
+            out.append(f"{i}. **{st.get('title') or ''}** {st.get('text') or ''}{_cite(st.get('page'))}".rstrip())
+            for chip in st.get("chips") or []:
+                out.append(f"   - {chip}")
+        if d.get("steps"):
+            out.append("")
+        kit = d.get("kit") or {}
+        if kit.get("tools"):
+            out += ["Tools: " + ", ".join(t["name"] for t in kit["tools"]), ""]
+        if kit.get("fasteners"):
+            out += ["Fasteners: " + "; ".join(f"{f['qty']} × {f['type']}" + (f" ({f['note']})" if f.get("note") else "")
+                                             for f in kit["fasteners"]), ""]
+        if d.get("sources"):
+            out += ["Sources: " + ", ".join(f"{x['file']} p.{x['page']}" for x in d["sources"]), ""]
+        st = m.get("stats") or {}
+        if st.get("model"):
+            bits = [st["model"]] + [f"{v} {k}" for k, v in (("s total", st.get("total_s")),
+                                                              ("tool calls", st.get("tool_calls"))) if v is not None]
+            out += [f"_{' · '.join(str(b) for b in bits)}_", ""]
+    return "\n".join(out).rstrip() + "\n"
+
+
+def _md_html(md_text: str) -> str:
+    """The small Markdown chat_markdown writes, as HTML (headings, bold, italics, numbered and bullet lists)."""
+    html, lst = [], None
+    for line in md_text.splitlines():
+        t = _lh(line)
+        t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+        t = re.sub(r"(?<![\w*])_(.+?)_(?!\w)", r"<i>\1</i>", t)
+        m_ol, m_ul = re.match(r"^\d+\. (.*)", t), re.match(r"^\s+- (.*)", t)
+        want = "ol" if m_ol else "ul" if m_ul else None
+        if lst and want != lst and not (lst == "ol" and m_ul):
+            html.append(f"</{lst}>")
+            lst = None
+        if m_ol:
+            if lst != "ol":
+                html.append("<ol>")
+                lst = "ol"
+            html.append(f"<li>{m_ol.group(1)}</li>")
+        elif m_ul:
+            html.append(f"<div class='chip'>– {m_ul.group(1)}</div>")
+        elif t.startswith("## "):
+            html.append(f"<h2>{t[3:]}</h2>")
+        elif t.startswith("# "):
+            html.append(f"<h1>{t[2:]}</h1>")
+        elif t.strip():
+            html.append(f"<p>{t}</p>")
+    if lst:
+        html.append(f"</{lst}>")
+    return "".join(html)
+
+
+def export_chat(title: str, messages: list[dict], fmt: str) -> bytes:
+    md_text = chat_markdown(title, messages)
+    if fmt == "md":
+        return md_text.encode("utf-8")
+    if fmt == "txt":
+        return re.sub(r"\*\*|(?<![\w])_|_(?!\w)", "", md_text).encode("utf-8")
+    body = _md_html(md_text)
+    css = ("body{font-family:sans-serif;font-size:10pt;line-height:1.4}h1{font-size:16pt}h2{font-size:12pt;"
+           "margin:6pt 0 2pt}p{margin:0 0 5pt 0}ol{margin:0 0 6pt 0}.chip{color:#5b616b;margin-left:18pt}")
+    if fmt == "html":
+        return (f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>{_lh(title)}</title>"
+                f"<style>{css}body{{max-width:820px;margin:24px auto}}</style></head><body>{body}</body></html>").encode()
+    if fmt == "pdf":
+        import pymupdf as fitz
+
+        story = fitz.Story(html=body, user_css=css)
+        buf = io.BytesIO()
+        writer = fitz.DocumentWriter(buf)
+        page = fitz.paper_rect("a4")
+        more = True
+        while more:
+            dev = writer.begin_page(page)
+            more, _ = story.place(page + (48, 48, -48, -48))
+            story.draw(dev)
+            writer.end_page()
+        writer.close()
+        return buf.getvalue()
+    if fmt == "docx":
+        import docx
+
+        d = docx.Document()
+        for line in md_text.splitlines():
+            plain = re.sub(r"\*\*|(?<![\w])_|_(?!\w)", "", line)
+            if line.startswith("# "):
+                d.add_heading(plain[2:], level=1)
+            elif line.startswith("## "):
+                d.add_heading(plain[3:], level=2)
+            elif re.match(r"^\d+\. ", line):
+                d.add_paragraph(re.sub(r"^\d+\. ", "", plain), style="List Number")
+            elif re.match(r"^\s+- ", line):
+                d.add_paragraph(plain.strip()[2:], style="List Bullet 2")
+            elif line.strip():
+                par = d.add_paragraph()
+                for i, chunk in enumerate(re.split(r"\*\*", line)):  # **bold** runs
+                    run = par.add_run(re.sub(r"(?<![\w])_|_(?!\w)", "", chunk))
+                    run.bold = i % 2 == 1
+        buf = io.BytesIO()
+        d.save(buf)
+        return buf.getvalue()
+    raise ValueError(f"format must be one of: {', '.join(CHAT_EXPORT_FORMATS)}")
+
+
 class Chats:
-    """Chats kept in memory and saved to data_dir()/chats/<id>.json after every answer."""
+    """Chats kept in memory and saved to <chats folder>/<id>.json after every answer (private chats never are).
+    The folder is Settings → Chat → Storage (default data_dir()/chats)."""
 
     def __init__(self, core: "Core"):
         self.core = core
-        self.dir = data_dir() / "chats"
-        self.dir.mkdir(parents=True, exist_ok=True)
         self.runs: dict[str, ChatRun] = {}
         self.lock = threading.Lock()
+        self._pruned = 0.0
+        self.prune()
 
-    def get(self, chat_id: str | None) -> ChatRun:
+    @property
+    def dir(self) -> Path:
+        s = self.core.get_settings()
+        d = Path(s.chats_folder) if s.chats_folder else data_dir() / "chats"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _file(self, chat_id: str) -> Path:
+        return self.dir / f"{chat_id}.json"
+
+    def _load(self, chat_id: str) -> dict | None:
+        try:
+            return json.loads(self._file(chat_id).read_text("utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def get(self, chat_id: str | None, private: bool = False) -> ChatRun:
         with self.lock:
             if chat_id and chat_id in self.runs:
                 return self.runs[chat_id]
-            if chat_id and re.fullmatch(r"[0-9a-f]{12}", chat_id) and (self.dir / f"{chat_id}.json").exists():
+            if chat_id and CHAT_ID_RE.fullmatch(chat_id) and self._file(chat_id).exists():
                 run = ChatRun(chat_id)
-                try:
-                    run.messages = json.loads((self.dir / f"{chat_id}.json").read_text("utf-8")).get("messages", [])
-                except (OSError, json.JSONDecodeError):
-                    run.messages = []
+                raw = self._load(chat_id) or {}
+                run.messages = raw.get("messages", []) if isinstance(raw.get("messages"), list) else []
+                run.title, run.pinned = str(raw.get("title") or ""), bool(raw.get("pinned"))
+                run.created = raw.get("created") or self._file(chat_id).stat().st_mtime
+                self._restore(run)
             else:
-                run = ChatRun(secrets.token_hex(6))
+                run = ChatRun(secrets.token_hex(6), private=private)
             self.runs[run.id] = run
             return run
+
+    @staticmethod
+    def _restore(run: ChatRun) -> None:
+        """A reopened chat remembers its questions and answers in short form, so a follow-up knows what came before."""
+        q = None
+        for m in run.messages:
+            if m.get("who") == "me":
+                q = str(m.get("text") or "")
+            elif m.get("who") == "bot" and q is not None:
+                d = m.get("data") or {}
+                run.session.history.append((q[-300:], f"{d.get('title') or 'Answer'}: {(d.get('intro') or '')[:200]}"))
+                q = None
 
     def latest(self) -> str | None:
         files = sorted(self.dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         return files[0].stem if files else None
 
     def save(self, run: ChatRun) -> None:
+        if run.private:
+            return
         tmp = self.dir / f"{run.id}.json.tmp"
-        tmp.write_text(json.dumps({"id": run.id, "messages": run.messages}), "utf-8")
-        os.replace(tmp, self.dir / f"{run.id}.json")
+        tmp.write_text(json.dumps({"id": run.id, "title": run.title, "pinned": run.pinned, "created": run.created,
+                                   "updated": time.time(), "messages": run.messages}), "utf-8")
+        os.replace(tmp, self._file(run.id))
+
+    def meta(self, run: ChatRun) -> dict:
+        return {"id": run.id, "title": run.title or chat_title(run.messages), "pinned": run.pinned,
+                "private": run.private, "busy": run.busy}
+
+    def list(self, query: str = "", limit: int = 300) -> list[dict]:
+        """Saved chats, pinned first, then the latest first. A query matches any word of any question or answer."""
+        self.prune()
+        words = [w for w in query.lower().split() if w]
+        out = []
+        for f in self.dir.glob("*.json"):
+            if not CHAT_ID_RE.fullmatch(f.stem):
+                continue
+            run = self.runs.get(f.stem)
+            raw = {"messages": run.messages, "title": run.title, "pinned": run.pinned} if run else self._load(f.stem)
+            if not isinstance(raw, dict):
+                continue
+            msgs = raw.get("messages") if isinstance(raw.get("messages"), list) else []
+            title = str(raw.get("title") or "") or chat_title(msgs)
+            if words:
+                hay = (title + "\n" + "\n".join(str(m.get("text") or "") if m.get("who") == "me" else _bot_text(m)
+                                                for m in msgs)).lower()
+                if not all(w in hay for w in words):
+                    continue
+            try:
+                updated = f.stat().st_mtime
+            except OSError:
+                continue
+            out.append({"id": f.stem, "title": title, "pinned": bool(raw.get("pinned")), "updated": updated,
+                        "questions": sum(1 for m in msgs if m.get("who") == "me")})
+        out.sort(key=lambda r: (not r["pinned"], -r["updated"]))
+        for r in out:
+            r["updated"] = round(r["updated"])
+        return out[:limit]
+
+    def rename(self, run: ChatRun, title: str) -> None:
+        run.title = _cut(" ".join(str(title).split()), 120)
+        self.save(run)
+
+    def pin(self, run: ChatRun, pinned: bool) -> None:
+        run.pinned = bool(pinned)
+        self.save(run)
+
+    def delete(self, chat_id: str) -> bool:
+        with self.lock:
+            run = self.runs.get(chat_id)
+            if run is not None and run.busy:
+                raise ValueError("the chat is answering; stop it first")
+            self.runs.pop(chat_id, None)
+        f = self._file(chat_id)
+        if f.exists():
+            f.unlink()
+            return True
+        return run is not None
+
+    def branch(self, run: ChatRun, upto: int) -> ChatRun:
+        """A new chat holding this one's messages up to and including message `upto` (an answer)."""
+        if not 0 <= upto < len(run.messages):
+            raise ValueError("no such message")
+        new = self.get(None, private=run.private)
+        new.messages = json.loads(json.dumps(run.messages[:upto + 1]))
+        new.title = _cut(f"{run.title or chat_title(run.messages)} (branch)", 120)
+        self._restore(new)
+        self.save(new)
+        return new
+
+    def prune(self) -> int:
+        """Settings → Chat → auto-delete: chats not opened for chat_keep_days are deleted; pinned ones stay.
+        Runs at most once an hour."""
+        days = self.core.get_settings().chat_keep_days
+        if not days or time.time() - self._pruned < 3600:
+            return 0
+        self._pruned = time.time()
+        cut, n = time.time() - days * 86400, 0
+        for f in self.dir.glob("*.json"):
+            try:
+                if f.stat().st_mtime >= cut or f.stem in self.runs:
+                    continue
+                raw = self._load(f.stem)
+                if isinstance(raw, dict) and raw.get("pinned"):
+                    continue
+                f.unlink()
+                n += 1
+            except OSError:
+                continue
+        if n:
+            TELEMETRY.app("chat", f"Deleted {n} chat(s) older than {days} days")
+        return n
+
+    def move(self, folder: str) -> dict:
+        """Settings → Chat → Storage: copy every chat to `folder`, switch, then delete the old copies."""
+        old = self.dir
+        new = Path(folder).expanduser()
+        if not folder or not new.is_absolute():
+            raise ValueError("pick a folder")
+        if new.resolve() == old.resolve():
+            return {"moved": 0, "folder": str(new)}
+        new.mkdir(parents=True, exist_ok=True)
+        files = [f for f in old.glob("*.json") if CHAT_ID_RE.fullmatch(f.stem)]
+        for f in files:
+            shutil.copy2(f, new / f.name)
+        for f in files:
+            if not (new / f.name).exists() or (new / f.name).stat().st_size != f.stat().st_size:
+                raise OSError(f"copy of {f.name} didn't verify; nothing was moved")
+        self.core.update_settings(lambda st: replace(st, chats_folder=str(new)))
+        for f in files:
+            with contextlib.suppress(OSError):
+                f.unlink()
+        TELEMETRY.app("chat", f"Moved {len(files)} chat(s) to {new}")
+        return {"moved": len(files), "folder": str(new)}
 
     def ask(self, run: ChatRun, question: str, mode: str, attachments: list[dict] | None = None,
             refs: list[dict] | None = None, keep_going: bool = False) -> None:
@@ -10358,7 +10718,9 @@ class Chats:
 
         def work() -> None:
             searched: list[str] = []
-            _log_ctx.set({"chat": run.id, "purpose": "answer"})  # every App and Models record of this turn
+            # every App and Models record of this turn; a private chat's records carry no content
+            _log_ctx.set({"chat": run.id, "purpose": "answer", **({"private": True} if run.private else {})})
+            tools: list[dict] = []  # the turn's tool activity, saved with the answer (Stage 3 owner review)
             TELEMETRY.app("chat", f"Question ({mode}, {len(question)} characters"
                           + (f", {len(attachments)} attachment(s)" if attachments else "")
                           + (f", {len(refs)} pointer(s)" if refs else "") + ")", mode=mode)
@@ -10372,7 +10734,15 @@ class Chats:
                     elif ev.kind == "who":
                         run.push({"kind": "who", "header": ev.text, "model": (ev.data or {}).get("model")})
                     elif ev.kind in ("tool", "meter"):
-                        run.push({"kind": ev.kind, **(ev.data or {})})
+                        d = ev.data or {}
+                        run.push({"kind": ev.kind, **d})
+                        if ev.kind == "tool" and d.get("phase") == "start":
+                            tools.append({"id": d.get("id"), "label": d.get("label") or d.get("name")})
+                        elif ev.kind == "tool":
+                            for t in reversed(tools):
+                                if t.get("id") == d.get("id") and "ok" not in t:
+                                    t.update(ok=d.get("ok"), summary=d.get("summary"), seconds=d.get("seconds"))
+                                    break
                     elif ev.kind == "step":
                         plain = re.sub(r"^\[[^\]]+\] ", "", ev.text)  # "[model] searched …" in a two-model check
                         if plain.startswith("searched ") and plain[len("searched "):].strip('"') not in searched:
@@ -10386,6 +10756,8 @@ class Chats:
                                "stats": {**(live.get("stats") or {}), "total_s": round(time.monotonic() - started, 1)}}
                         if live.get("thinking"):
                             msg["thinking"] = live["thinking"]  # D4: kept in the chat file, never sent back
+                        if tools:
+                            msg["tools"] = [{k: v for k, v in t.items() if k != "id"} for t in tools]
                         if live.get("stopped"):
                             msg["stopped"] = True
                         if live.get("budget_hit"):
@@ -10457,6 +10829,7 @@ class Server:
         self.setup_task: dict = {}  # {items: [{name, pct, status, error}], finished, error}
         self.pick_folder: Callable[[], str | None] | None = None  # set by main(): the Windows folder picker
         self.save_file: Callable[[str, str], str | None] | None = None  # set by main(): Save As (folder, name)
+        self.notify: Callable[[], None] | None = None  # set by main(): flash the taskbar button (answer ready)
         self.exported: set[str] = set()  # log exports made this run: the only files /api/logs/open opens
         TELEMETRY.add_secret(self.token)
 
@@ -10700,6 +11073,77 @@ class Server:
         TELEMETRY.app("logs", f"Exported {len(rows):,} events to {LOG_EXPORT_NAMES[fmt]}", path=str(target))
         return {"path": str(target), "name": target.name, "rows": len(rows), "bytes": len(data)}, 200
 
+    def chat_action(self, action: str, body: dict) -> tuple[dict, int]:
+        """The Chat menu and the answer buttons: rename, pin, delete, branch, export, open in a window."""
+        cid = str(body.get("chat") or "")
+        if not CHAT_ID_RE.fullmatch(cid):
+            return {"error": "no such chat"}, 404
+        if action == "delete":
+            try:
+                gone = self.chats.delete(cid)
+            except ValueError as e:
+                return {"error": str(e)}, 409
+            if gone:
+                TELEMETRY.app("chat", "Chat deleted")
+            return {"deleted": gone}, 200
+        run = self.chats.runs.get(cid) or (self.chats.get(cid) if self.chats._file(cid).exists() else None)
+        if run is None:
+            return {"error": "no such chat"}, 404
+        if action == "rename":
+            self.chats.rename(run, str(body.get("title") or ""))
+            return self.chats.meta(run), 200
+        if action == "pin":
+            self.chats.pin(run, bool(body.get("pinned", True)))
+            return self.chats.meta(run), 200
+        if action == "branch":
+            upto = body.get("upto")
+            if not isinstance(upto, int) or isinstance(upto, bool):
+                return {"error": "upto must be a message number"}, 400
+            try:
+                new = self.chats.branch(run, upto)
+            except ValueError as e:
+                return {"error": str(e)}, 400
+            TELEMETRY.app("chat", f"Branched a chat at message {upto}")
+            return {"chat": new.id, **self.chats.meta(new)}, 200
+        if action == "window":
+            link = f"http://127.0.0.1:{self.port}/?t={self.token}&panel=window&chat={cid}"
+            if self.open_window is None:
+                return {"opened": False, "url": link}, 200
+            self.open_window(link, f"SmolAgent · {_cut(run.title or chat_title(run.messages), 60)}")
+            return {"opened": True}, 200
+        if action == "export":
+            fmt = str(body.get("format") or "")
+            if fmt not in CHAT_EXPORT_FORMATS:
+                return {"error": f"format must be one of: {', '.join(CHAT_EXPORT_FORMATS)}"}, 400
+            title = run.title or chat_title(run.messages)
+            try:
+                data = export_chat(title, run.messages, fmt)
+            except Exception as e:
+                TELEMETRY.error("chat", f"Chat export to {CHAT_EXPORT_NAMES[fmt]} failed: {_one_line(e)}", e)
+                return {"error": f"Couldn't export: {_one_line(e)}"}, 500
+            name = (re.sub(r"[^\w\- ]+", "", title).strip()[:60] or "chat").replace(" ", "_") + f".{fmt}"
+            out_dir = self.chats.dir / "exports"
+            target: Path | None = None
+            if self.save_file is not None and not body.get("no_dialog"):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                picked = self.save_file(str(out_dir), name)
+                if not picked:
+                    return {"cancelled": True}, 200
+                target = Path(picked)
+                if target.suffix.lower() != f".{fmt}":
+                    target = target.with_name(target.name + f".{fmt}")
+            if target is None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                target = out_dir / name
+            try:
+                target.write_bytes(data)
+            except OSError as e:
+                return {"error": f"Couldn't save {target}: {_one_line(e)}"}, 500
+            self.exported.add(str(target))
+            TELEMETRY.app("chat", f"Exported a chat to {CHAT_EXPORT_NAMES[fmt]}", path=str(target))
+            return {"path": str(target), "name": target.name, "bytes": len(data)}, 200
+        return {"error": "unknown action"}, 404
+
     def logs_open(self, body: dict) -> tuple[dict, int]:
         what = body.get("what")
         s = self.core.get_settings()
@@ -10856,7 +11300,10 @@ class Server:
                         if not cid:
                             return self._json({"id": None, "messages": [], "busy": False})
                         run = server.chats.get(cid)
-                        return self._json({"id": run.id, "messages": run.messages, "busy": run.busy})
+                        return self._json({**server.chats.meta(run), "messages": run.messages})
+                    if url.path == "/api/chats":  # the Chat menu: recent chats and search
+                        return self._json({"chats": server.chats.list((q.get("q") or [""])[0][:200]),
+                                           "folder": str(server.chats.dir)})
                     return self._json({"error": "not found"}, 404)
                 name = "index.html" if url.path in ("/", "/index.html") else url.path.lstrip("/")
                 if name.startswith("ui/"):
@@ -11014,7 +11461,26 @@ class Server:
                     server.open_window(link, f"{Path(file).stem} p.{page}")
                     return self._json({"opened": True})
                 if url.path == "/api/chat/new":
-                    return self._json({"chat": server.chats.get(None).id})
+                    private = isinstance(body, dict) and bool(body.get("private"))
+                    run = server.chats.get(None, private=private)
+                    return self._json({"chat": run.id, "private": run.private})
+                if url.path.startswith("/api/chat/") and url.path[len("/api/chat/"):] in CHAT_ACTIONS:
+                    if not isinstance(body, dict):
+                        return self._json({"error": "expected an object"}, 400)
+                    res, code = server.chat_action(url.path[len("/api/chat/"):], body)
+                    return self._json(res, code)
+                if url.path == "/api/notify":  # Settings → Chat → notify: a long answer finished, app not in front
+                    if server.notify is not None:
+                        try:
+                            server.notify()
+                        except Exception as e:  # noqa: BLE001 - a notification must never break anything
+                            TELEMETRY.warning("chat", f"Couldn't flash the taskbar: {_one_line(e)}")
+                    return self._json({"ok": True})
+                if url.path == "/api/chats/location":
+                    try:
+                        return self._json(server.chats.move(str((body or {}).get("folder") or "")))
+                    except (ValueError, OSError) as e:
+                        return self._json({"error": _one_line(e)}, 400)
                 if not isinstance(body, dict):
                     return self._json({"error": "expected an object"}, 400)
                 if url.path.startswith("/api/logs/"):
@@ -11881,6 +12347,26 @@ def _run_app(args: argparse.Namespace) -> int:
             return got if isinstance(got, str) else got[0]
 
         server.save_file = _save_file
+
+        def _notify() -> None:
+            """Flash the main window's taskbar button until it comes to the front (Windows)."""
+            if sys.platform != "win32":
+                return
+            import ctypes
+            from ctypes import wintypes
+
+            import webview
+
+            hwnd = int(webview.windows[0].native.Handle.ToInt64())
+
+            class FLASHWINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.UINT), ("hwnd", wintypes.HWND), ("dwFlags", wintypes.DWORD),
+                            ("uCount", wintypes.UINT), ("dwTimeout", wintypes.DWORD)]
+
+            fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x3 | 0xC, 0, 0)  # FLASHW_ALL | FLASHW_TIMERNOFG
+            ctypes.windll.user32.FlashWindowEx(ctypes.byref(fi))
+
+        server.notify = _notify
     _background_startup(core, server.start_index)
     try:
         _show(url, args.no_window, 1400, 900)

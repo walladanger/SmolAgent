@@ -510,6 +510,40 @@ smolagents and LiteLLM are gone; no check-set case and no stress-test number wor
 - Keep going: the same model carries on with a fresh budget of the same size; the step-card pass and the chat
   summary still use the original question.
 
+**Owner review (2026-12-04, from annotated screenshots).**
+- Live bubble made compact. One header line: the role, the model and chips for tool calls against the budget (with
+  a small bar), tokens written, tokens a second and context, plus Stop. **Thinking** is one strip whose last line
+  scrolls as the model thinks; click it to open the full text (up to 45 % of the window, resizable). **Activity**
+  is one strip showing the last three actions, rolling up like film credits, with the oldest fading out at the
+  top (45 px); click it to see every call. Neither restarts while tokens stream: the bubble is updated in place,
+  piece by piece. Finished answers keep both strips, collapsed; the tool list is saved with the answer.
+- The "Answering…" pill is gone. A working indicator sits at the bottom of the live answer: four orange dots spin
+  on a tilting axis, unravel into a line, get typed out one by one, then gather and spin again. Next to it is
+  what the model is doing (Thinking, Searching, Reading, Writing) and the time.
+- The context bar at the bottom rises live while the answer is written; the meter events carry the model's held
+  context and the tokens written.
+- **Monitor pill** (top right, with a chevron): donuts with the live number inside. Default: VRAM per used GPU
+  (the owner didn't pick; VRAM shows whether a model fits). GPU load, CPU and RAM can be added. The pill gets
+  wider with each donut. Its panel shows each GPU (load donut, VRAM bar, temperature, power, clock, 90 s
+  sparklines), CPU and RAM, the models in memory, what the app is doing, engine status and notices. A gear opens
+  Settings → Monitor. Data: `/api/perf/live`, once a second.
+- **Chat menu** under the Chat tab (Ctrl+K); New chat leaves the top bar. It has New chat (Ctrl+N), New private
+  chat (Ctrl+Shift+N: never saved, never listed, and the logs keep timings and counts only), search across
+  questions and answers, Recent chats with pinned ones first (pin, rename, delete, open in a side panel). For this
+  chat: rename, pin, export (Markdown, PDF, Word, HTML, text), open in a side panel, open in a new window, delete.
+  Chat settings is at the bottom. Every answer gets **Copy** and **Branch**: Branch starts a new chat with
+  everything up to that answer.
+- **Side panels**: any chat can open in its own resizable panel beside the chat and the diagram viewer, and
+  several can be open at once. A panel's citations open in the main viewer.
+- Composer: Diagrams is now a round button on the left with a new schematic icon, and it toggles the viewer. The
+  message box is taller, and the context bar is twice as thick.
+- **Settings → Chat**: default mode; max tool calls (model default, 5–100, or no limit) and max time per answer
+  (these feed D3 until the model panels of Stage 10); web search (Web extras for now); open cited diagrams
+  automatically; Thinking and Activity compact, expanded or hidden; the footer numbers; text size and spacing;
+  notify when done (taskbar flash and window title, a chime, only after N seconds); the chats folder (Change…
+  moves the chats); and delete old chats (pinned ones kept). **Settings → Monitor**: which donuts the pill shows,
+  with a preview.
+
 ## Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand  [ ]
 
 1. Default answer = streamed Markdown with citations; the model may explain, ask back or disagree.
@@ -844,4 +878,5 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 7 | 3acfc4c..ef0a0ff | Knowledge store P1 and P2 built. P1: schema v1 (`open_store`, WAL, FTS5, sqlite-vec, content-addressed media), Library on the store (sections, labels, fitments, one transaction per manual), search = exact codes + FTS5 bm25 + vectors with RRF and kind/tier/vehicle filters, import extras (renders, 300-dpi figure crops, legends, page meta, specs verbatim with `checked`, tables, procedures and steps with cross-references, codes), page services with no PDF opened, `index.db` migration without re-OCR, tools `open`/`get_spec`/`get_table`, Library folder Move/Back up with network and OneDrive guard, sqlite-vec bundled + selftest step, `--store-bench`. P2: Revline pack import (typed tables, `pack_rows`, keyword index, fault-code chunks with engine/model fitments), exact `export_pack`, live link (folder / address / GitHub release, token in Credential Manager) checked at start-up, `lookup_dtc`/`lookup_diag`, Library → Diagnostic data. Suite 489 passed; real pack imports with counts equal to index.json. |
 | 2026-12-04 | 2 | 8aa39e0, 63bc969, (this commit) | Stage 2 part 1: own loop is the app's only agent path. BACKENDS (Ollama native /api/chat, OpenAI, Anthropic with signed-thinking replay, Gemini with thought signatures; 429/5xx retry; Models log per request), LOOP (`AgentTool` registry with v0.3 aliases, `OwnLoop` with D3 budgets, completion check, repeat nudge, pruning, spill + `read_more`, text tool-call fallback, parallel tools with per-tool timeouts, Stop), Core switched to the loop (format pass for step cards, review/consensus paths), smolagents and LiteLLM removed (requirements, spec, notices). Suite 508 passed, selftest OK. Next: Strands challenger adapter and bake-off scorecard. |
 | 2026-12-04 | 2 | 42db2fb | Strands challenger adapter (`StrandsLoop`): same tools (v0.3 aliases via a hook), budgets with 50/80 % reminders on tool results then tools off and a write-up, repeat nudge, completion check, pruning, spill + `read_more`, per-tool timeouts, Stop through `cancel_signal`, usage/TTFT, Models log from Strands hooks. Ollama via `ThinkingOllama` (adds `think`; `num_ctx`/`keep_alive` in options), cloud via Strands' OpenAI/Anthropic/Gemini providers, `AppModel` bridge for the app's backends. `AGENT_LOOPS` registry, `Settings.harness`, Settings → Agent loop. Bundled in the exe (requirements, spec, notices); selftest adds strands-roundtrip. 14 new tests; suite 522 passed. |
-| 2026-12-04 | 3 | 76076bb, (this commit) | Live answers: Core forwards the loop's text, thinking, tool start/end (label, short result, time) and a budget meter; Stop through `/api/stop` and Esc (backends abandon a silent request and cut a live stream; 0.5 s tool grace), stopped answers kept and marked; Keep going (`keep_going`) with a fresh budget; answer footer (model, where, total, first token, tokens/s, tool calls, load). UI: live bubble repainted alone once a frame, Markdown with citation links, Thinking panel, tool timeline, meter, Stop, footer, Keep going. 16 new tests; Windows CI caught Stop waiting on a blocked read mid-stream, fixed with `_StopLines`. Suite 537 passed. Bake-off scorecard deferred until the owner's PC is connected (check set from his manuals). |
+| 2026-12-04 | 3 | 76076bb, f3b4627 | Live answers: Core forwards the loop's text, thinking, tool start/end (label, short result, time) and a budget meter; Stop through `/api/stop` and Esc (backends abandon a silent request and cut a live stream; 0.5 s tool grace), stopped answers kept and marked; Keep going (`keep_going`) with a fresh budget; answer footer (model, where, total, first token, tokens/s, tool calls, load). UI: live bubble repainted alone once a frame, Markdown with citation links, Thinking panel, tool timeline, meter, Stop, footer, Keep going. 16 new tests; Windows CI caught Stop waiting on a blocked read mid-stream, fixed with `_StopLines`. Suite 537 passed. Bake-off scorecard deferred until the owner's PC is connected (check set from his manuals). |
+| 2026-12-04 | 3 | (this commit) | Owner review of Stage 3 (annotated screenshots): compact live bubble (Thinking strip with a live ticker, Activity credits roll of 3, metric chips, working dots), live context bar, monitor pill with donuts and its panel, Chat menu (new, private, search, recent, pin, rename, delete, export in 5 formats, side panel, new window), Copy and Branch on answers, side panels, Diagrams as a round button, taller message box, thicker context bar, Settings → Chat and → Monitor. New: `Chats` with list/search/pin/rename/delete/branch/move/prune, `export_chat`, private-chat log redaction, `/api/chats`, `/api/chat/{rename,pin,delete,branch,export,window}`, `/api/chats/location`, `/api/notify`. 10 new tests; suite 547 passed. |
