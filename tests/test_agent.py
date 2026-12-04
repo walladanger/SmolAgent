@@ -1,3 +1,5 @@
+import json
+import threading
 import re
 
 import pytest
@@ -48,26 +50,45 @@ def test_search_no_matches(tmp_home, embedder):
     assert out == 'No matches for "anything".'
 
 
+def _answer(loop, model, q="how to remove caliper"):
+    evs = list(loop.run(model, [{"role": "user", "content": q}]))
+    return evs[-1]
+
+
 def test_agent_flow_with_scripted_model(lib_with_sample):
-    ans = build_agent(lib_with_sample, ScriptedModel()).run("how to remove caliper")
-    assert find_citations(str(ans), lib_with_sample.page_counts()) == [("sample.pdf", 1)]
+    ans = _answer(build_agent(lib_with_sample, ScriptedModel()), ScriptedModel())
+    assert ans.kind == "answer" and find_citations(ans.text, lib_with_sample.page_counts()) == [("sample.pdf", 1)]
 
 
 def test_agent_config(lib_with_sample):
-    ag = build_agent(lib_with_sample, ScriptedModel())
-    assert ag.max_steps == 6 and ag.instructions == SYSTEM_PROMPT
-    assert {"search_manuals", "read_page", "list_manuals"} <= set(ag.tools)
+    ag = build_agent(lib_with_sample)
+    assert ag.system == SYSTEM_PROMPT and ag.check is not None and isinstance(ag, app.OwnLoop)
+    assert {"search", "read_page", "list_sources", "open"} <= set(ag.tools)
+    assert {"search_manuals", "list_manuals"} <= set(ag.alias)  # v0.3 names still work
+    assert build_agent(lib_with_sample, structured=True).system == SYSTEM_PROMPT + app.STRUCTURED_PROMPT
+
+
+def test_completion_check_wants_opened_pages(lib_with_sample):
+    check = app.answer_check(lib_with_sample, structured=False)
+    ctx = app.LoopContext(stop=threading.Event())
+    assert "open these pages" in check("Undo the bolts (sample.pdf, p.1).", ctx)[0]
+    ctx.read.add(("sample.pdf", 1))
+    assert check("Undo the bolts (sample.pdf, p.1).", ctx) == []
+    assert check("Undo the bolts.", ctx) == ["cite the manual pages you used, as (File.pdf, p.N)"]
+    sc = app.answer_check(lib_with_sample, structured=True)
+    blob = json.dumps({"kind": "look", "steps": [{"title": "x", "text": "y", "page": {"file": "sample.pdf", "page": 2}}]})
+    assert "sample.pdf p.2" in sc(blob, ctx)[0] and sc("not json yet", ctx) == []
 
 
 def test_build_model_engine_uses_engine_url():
     m = build_model(Settings(provider="engine", thorough_model="qwen3:8b"), "thorough", "http://127.0.0.1:11435")
-    assert m.model_id == "ollama_chat/qwen3:8b" and "11435" in str(m.api_base)
+    assert m.model == "qwen3:8b" and isinstance(m.backend, app.OllamaBackend) and "11435" in m.backend.base
 
 
 def test_build_model_ollama_url():
     m = build_model(Settings(provider="ollama", thorough_model="llama3.1", ollama_url="http://localhost:11434"),
                     "thorough")
-    assert m.model_id == "ollama_chat/llama3.1" and "11434" in str(m.api_base)
+    assert m.model == "llama3.1" and m.backend.base == "http://localhost:11434"
 
 
 @pytest.mark.parametrize("provider", ["engine", "ollama"])
@@ -75,13 +96,13 @@ def test_local_role_model_kwargs(provider):
     s = Settings(provider=provider, thorough_model="big:1", quick_model="small:1", quick_think=False)
     url = "http://127.0.0.1:11435"
     m = build_model(s, "thorough", url)
-    assert m.model_id == "ollama_chat/big:1"
-    assert m.kwargs["num_ctx"] == s.num_ctx and m.kwargs["keep_alive"] == -1
-    assert m.kwargs["reasoning_effort"] == "high"
+    assert m.model == "big:1" and m.role == "thorough"
+    assert m.backend.num_ctx == s.num_ctx and m.backend.keep_alive == -1
+    assert m.think is True
     q = build_model(s, "quick", url)
-    assert q.model_id == "ollama_chat/small:1" and q.kwargs["reasoning_effort"] == "none"
-    n = build_model(s, "thorough", url, can_think=False)
-    assert "reasoning_effort" not in n.kwargs and n.kwargs["keep_alive"] == -1
+    assert q.model == "small:1" and q.think is False
+    n = build_model(s, "thorough", url, can_think=False, vision=True)
+    assert n.think is None and n.vision is True  # no think switch for a model that can't think
 
 
 def test_cloud_role_model(monkeypatch):
@@ -89,8 +110,8 @@ def test_cloud_role_model(monkeypatch):
     monkeypatch.setattr(app.keyring, "get_password", lambda s, u: store.get((s, u)))
     s = Settings(thorough_provider="anthropic", thorough_model="claude-x")
     m = build_model(s, "thorough")
-    assert m.model_id == "anthropic/claude-x" and m.api_key == "sk"
-    assert "reasoning_effort" not in m.kwargs and "num_ctx" not in m.kwargs
+    assert m.model == "claude-x" and isinstance(m.backend, app.AnthropicBackend) and m.backend.key == "sk"
+    assert m.think is None and m.vision is True
     store.clear()
     with pytest.raises(CloudError) as e:
         build_model(s, "thorough")
@@ -237,42 +258,33 @@ def _spy_on_11434():
     return srv
 
 
-def test_engine_mode_model_lookups_go_to_the_engine(fake_ollama_url, lib_with_sample, monkeypatch):
-    monkeypatch.setenv("OLLAMA_API_BASE", "")
-    monkeypatch.delenv("OLLAMA_API_BASE")  # unset, and restored after the test
+def test_engine_mode_model_requests_go_to_the_engine(fake_ollama_url, lib_with_sample):
     _Spy.hits = []
     spy = _spy_on_11434()
     try:
         from app import Models
         list(Models(fake_ollama_url).pull("tiny:1b"))
         model = build_model(Settings(provider="engine", thorough_model="tiny:1b"), "thorough", fake_ollama_url)
-        answer = build_agent(lib_with_sample, model).run("How do I remove the caliper?")
-        assert "sample.pdf" in str(answer)
+        ans = _answer(build_agent(lib_with_sample), model, "How do I remove the caliper?")
+        assert ans.kind == "answer" and "sample.pdf" in ans.text
         reqs = requests.get(fake_ollama_url + "/_requests", timeout=5).json()["requests"]
         assert "POST /api/chat" in reqs
-        assert reqs.count("POST /api/show") >= 1, reqs  # LiteLLM's model-info lookups reach the engine
-        assert _Spy.hits == []
-        assert os.environ["OLLAMA_API_BASE"] == fake_ollama_url
+        assert _Spy.hits == []  # nothing reaches the user's own Ollama on 11434
     finally:
         if spy is not None:
             spy.shutdown()
             spy.server_close()
 
 
-def test_build_model_ollama_sets_api_base_env(monkeypatch):
-    monkeypatch.setenv("OLLAMA_API_BASE", "")
-    build_model(Settings(provider="ollama", ollama_url="http://10.0.0.5:11434"), "thorough")
-    assert os.environ["OLLAMA_API_BASE"] == "http://10.0.0.5:11434"
-
-
-# ---- M4: LiteLLM uses its bundled cost map (no network fetch at import) ----
-def test_litellm_local_cost_map_env():
-    assert os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") == "True"
-
-
 # ---- final fix wave (v0.2): M5 ----
 def test_cloud_role_model_has_a_request_timeout(monkeypatch):
     monkeypatch.setattr(app.keyring, "get_password", lambda s, u: "sk")
+    seen = []
     for provider in ("anthropic", "openai", "gemini"):
         m = build_model(Settings(quick_provider=provider, quick_model="m"), "quick")
-        assert m.kwargs["timeout"] == 120, provider
+        m.backend._post = lambda url, **kw: seen.append(kw["timeout"]) or (_ for _ in ()).throw(
+            requests.ConnectionError("x"))
+        m.backend._sleep = lambda s: None
+        with pytest.raises(app.BackendError):
+            m.complete("hi")
+    assert set(seen) == {app.CLOUD_TIMEOUT_S}

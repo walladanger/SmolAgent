@@ -203,7 +203,7 @@ def _engine_core(sample_home, monkeypatch, urls):
     monkeypatch.setattr(core, "_capabilities", lambda base, model, timeout=2: ["completion", "tools"])
     monkeypatch.setattr(app.RoleSlots, "ensure", lambda self, want, *a, **k: app.Ensure(want, None, False))
 
-    def fake_build(s, role_name, engine_url=None, can_think=True):
+    def fake_build(s, role_name, engine_url=None, can_think=True, vision=False):
         built.append(engine_url)
         return ScriptedModel(answer=CITES)
     monkeypatch.setattr(app, "build_model", fake_build)
@@ -228,11 +228,13 @@ def test_engine_restart_on_new_port_rebuilds_model_and_keeps_memory(sample_home,
     core, built, state = _engine_core(sample_home, monkeypatch, ["http://127.0.0.1:11435"])
     sess = core.new_session()
     list(core.ask("a", sess))
-    agent, steps = sess.agent, len(sess.agent.memory.steps)
+    before = list(sess.messages)
     core.engine.url = "http://127.0.0.1:11437"
     assert list(core.ask("b", sess))[-1].kind == "answer"
     assert built == ["http://127.0.0.1:11435", "http://127.0.0.1:11437"]
-    assert sess.agent is agent and agent.model is core._role_models['thorough'][1] and len(agent.memory.steps) > steps
+    # same conversation, new model: the history carries over to the rebuilt model
+    assert sess.messages[:len(before)] == before and len(sess.messages) > len(before)
+    assert sess.model is core._role_models['thorough'][1]
 
 
 def test_build_model_exception_is_standard_error(sample_home, monkeypatch):
@@ -931,16 +933,14 @@ def _cloud_core(sample_home, monkeypatch, exc):
 
 
 def test_rejected_cloud_key_at_question_time_is_explained(sample_home, monkeypatch):
-    import litellm
-    err = litellm.AuthenticationError(message="AnthropicException - invalid x-api-key", llm_provider="anthropic",
-                                      model="claude-x")
+    err = app.BackendError("HTTP 401: invalid x-api-key", status_code=401)
     core = _cloud_core(sample_home, monkeypatch, err)
     evs = list(core.ask("why?", core.new_session()))
     assert evs[-1] == Event("error", "Anthropic (Claude) rejected the API key. "
                                      "Paste a new one under Settings → Cloud and press Test.")
 
 
-def test_cloud_401_without_litellm_type_is_explained_and_other_errors_unchanged(sample_home, monkeypatch):
+def test_cloud_401_from_any_exception_is_explained_and_other_errors_unchanged(sample_home, monkeypatch):
     class Unauthorized(Exception):
         status_code = 401
     core = _cloud_core(sample_home, monkeypatch, Unauthorized("401 Unauthorized"))

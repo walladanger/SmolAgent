@@ -71,7 +71,7 @@ def test_core_warm_up_never_raises(tmp_home, monkeypatch):
     core = app.Core()
     monkeypatch.setattr(core.library, "warm", lambda: (_ for _ in ()).throw(RuntimeError("disk gone")))
     times = core.warm_up()
-    assert "litellm" in times and "search" in times
+    assert "search" in times and "litellm" not in times  # no LiteLLM import to warm any more
     core.library.close()
 
 

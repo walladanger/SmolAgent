@@ -22,10 +22,6 @@ _T0 = time.perf_counter()  # module import start: startup timings in app.log are
 
 import numpy as np  # noqa: E402
 
-# Before smolagents/LiteLLM are imported: use LiteLLM's bundled model cost map instead of fetching it
-# from the internet at import time.
-os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-
 # ===== CONFIG =====
 
 # Tool-capable on the Ollama library; 8B at default quantisation fits 8-12 GB VRAM.
@@ -3077,8 +3073,19 @@ class PackSource:
 # ===== AGENT =====
 import keyring  # noqa: E402
 import requests  # noqa: E402
-from smolagents import LiteLLMModel, Model, Tool, ToolCallingAgent  # noqa: E402
-from smolagents.monitoring import LogLevel  # noqa: E402
+
+
+class Tool:
+    """A store tool: name, description, inputs (v0.3 shape) and forward(**args) -> str. The agent loop wraps it
+    as an AgentTool (store_tools)."""
+    name = ""
+    description = ""
+    inputs: dict = {}
+    output_type = "string"
+
+    def __init__(self) -> None:
+        pass
+
 
 SYSTEM_PROMPT = """You are a repair-manual assistant. Answer only from the user's PDF manuals using your tools.
 1. Decide if the question is a DIAGNOSIS (symptom/fault code) or a HOW-TO (a job to do).
@@ -3292,13 +3299,6 @@ class ListManualsTool(Tool):
         return "\n".join(f"{f} ({n} pages)" for f, n in pc.items()) or "No manuals indexed."
 
 
-def _point_litellm_at(base: str | None) -> None:
-    """LiteLLM's Ollama model-info lookups (POST /api/show) ignore api_base and fall back to
-    $OLLAMA_API_BASE, else localhost:11434 (the user's own Ollama). Aim that fallback at our base too."""
-    if base:
-        os.environ["OLLAMA_API_BASE"] = base
-
-
 @dataclass(frozen=True)
 class CloudProvider:
     label: str
@@ -3326,7 +3326,7 @@ CLOUD_TIMEOUT_S = 120  # seconds per cloud request: a stuck provider ends in an 
 
 
 def _exc_chain(e: BaseException, limit: int = 12) -> Iterator[BaseException]:
-    """`e`, then the exceptions it was raised from or during (smolagents and LiteLLM both wrap errors)."""
+    """`e`, then the exceptions it was raised from or during."""
     seen: set[int] = set()
     x: BaseException | None = e
     while x is not None and id(x) not in seen and len(seen) < limit:
@@ -3336,7 +3336,7 @@ def _exc_chain(e: BaseException, limit: int = 12) -> Iterator[BaseException]:
 
 
 def is_auth_error(e: BaseException) -> bool:
-    """True when a provider rejected the API key (LiteLLM AuthenticationError, or any HTTP 401)."""
+    """True when a provider rejected the API key (any HTTP 401 in the error chain)."""
     return any(getattr(x, "status_code", None) == 401 or type(x).__name__ == "AuthenticationError"
                for x in _exc_chain(e))
 
@@ -3409,9 +3409,11 @@ def list_cloud_models(provider: str, key: str, get: Callable = requests.get, tim
     return sorted(set(ids))
 
 
-def build_model(s: Settings, role_name: str, engine_url: str | None = None, can_think: bool = True) -> Model:
-    """LiteLLM model for one role. Local roles always carry keep_alive=-1 and num_ctx; reasoning_effort is
-    sent only when `can_think` (the model reports the "thinking" capability). Cloud roles send neither."""
+def build_model(s: Settings, role_name: str, engine_url: str | None = None, can_think: bool = True,
+                vision: bool = False) -> "ChatModel":
+    """The chat model for one role (Stage 2: a Backend, no LiteLLM). Local roles go to the engine's (or the user's
+    Ollama's) native /api/chat with num_ctx and keep_alive -1 on every request; the think switch is sent only when
+    `can_think` (the model reports the "thinking" capability). Cloud roles send no think switch (ruling R2)."""
     provider, model, think = role(s, role_name)
     if provider in CLOUD_PROVIDERS:
         key = cloud_key(provider)
@@ -3419,112 +3421,19 @@ def build_model(s: Settings, role_name: str, engine_url: str | None = None, can_
             raise CloudError(f"No {CLOUD_PROVIDERS[provider].label} API key set. Add an API key in Settings.")
         return _cloud_model(provider, model, key, role_name)
     base = engine_url if s.provider == "engine" else s.ollama_url
-    _point_litellm_at(base)
-    kw: dict = {"num_ctx": s.num_ctx, "keep_alive": -1}
-    if can_think:
-        kw["reasoning_effort"] = "high" if think else "none"
-    return LoggedLiteLLMModel(model_id=f"ollama_chat/{model}", api_base=base, log_provider="local", log_model=model,
-                              log_role=role_name, **kw)
+    return ChatModel(OllamaBackend(base, num_ctx=s.num_ctx), model, role=role_name,
+                     think=(bool(think) if can_think else None), vision=vision)
 
 
-def _cloud_model(provider: str, model: str, key: str, role_name: str = "", **extra) -> Model:
-    """The cloud path of build_model (also run by --selftest): a LiteLLM model for a cloud provider id,
-    with a request timeout and no reasoning_effort (ruling R2)."""
-    return LoggedLiteLLMModel(model_id=CLOUD_PROVIDERS[provider].prefix + model, api_key=key,
-                              timeout=CLOUD_TIMEOUT_S, log_provider=provider, log_model=model, log_role=role_name,
-                              **extra)
-
-
-def _log_messages(messages) -> list[dict]:
-    """Chat messages as the Models log keeps them: role, text, tool calls; images as a short description."""
-    out = []
-    for m in messages or []:
-        is_d = isinstance(m, dict)
-        role_ = m.get("role") if is_d else getattr(m, "role", "")
-        content = m.get("content") if is_d else getattr(m, "content", None)
-        parts: list[str] = []
-        if isinstance(content, str):
-            parts.append(content)
-        elif isinstance(content, list):
-            for p in content:
-                if isinstance(p, dict) and p.get("type") == "text":
-                    parts.append(str(p.get("text") or ""))
-                elif isinstance(p, dict) and p.get("type") in ("image", "image_url"):
-                    parts.append(str(log_clean(p.get("image") or p.get("image_url"))))
-                else:
-                    parts.append(str(log_clean(p)))
-        entry: dict = {"role": str(getattr(role_, "value", role_)), "content": "\n".join(parts)}
-        calls = m.get("tool_calls") if is_d else getattr(m, "tool_calls", None)
-        if calls:
-            entry["tool_calls"] = log_clean(calls)
-        out.append(entry)
-    return out
-
-
-def _log_tool_calls(calls, limit: int | None) -> list[dict]:
-    out = []
-    for c in calls or []:
-        fn = getattr(c, "function", None) or (c.get("function") if isinstance(c, dict) else None) or {}
-        name = getattr(fn, "name", None) or (fn.get("name") if isinstance(fn, dict) else "") or ""
-        args = getattr(fn, "arguments", None) if not isinstance(fn, dict) else fn.get("arguments")
-        args = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, default=str)
-        out.append({"name": name, "arguments": _cut(args or "", limit) if limit else args})
-    return out
-
-
-class LoggedLiteLLMModel(LiteLLMModel):
-    """A LiteLLMModel that writes every request to the Models log (roadmap v0.4 Stage 1). The Stage 2 backends
-    replace it and write the same record. Errors level: failed requests. Normal: model, role, options, tokens,
-    times, tool calls and a reply preview. Detailed: the messages sent, the whole reply and the thinking.
-    Everything: the provider's raw response too."""
-
-    def __init__(self, *args, log_provider: str = "local", log_model: str = "", log_role: str = "", **kw):
-        super().__init__(*args, **kw)
-        self.log_provider, self.log_model, self.log_role = log_provider, log_model, log_role
-
-    def generate(self, messages, stop_sequences=None, response_format=None, tools_to_call_from=None, **kw):
-        if not TELEMETRY.on("models", "error"):
-            return super().generate(messages, stop_sequences, response_format, tools_to_call_from, **kw)
-        name = self.log_model or str(self.model_id)
-        rec: dict = {"model": name, "provider": self.log_provider, "role": self.log_role or None,
-                     "options": {k: v for k, v in self.kwargs.items()
-                                 if k in ("num_ctx", "keep_alive", "reasoning_effort", "timeout")},
-                     "tools": [getattr(t, "name", str(t)) for t in tools_to_call_from or []],
-                     "structured": bool(response_format)}
-        detail = TELEMETRY.on("models", "detail")
-        if detail:
-            rec["messages"] = _log_messages(messages)
-        t0 = time.perf_counter()
-        try:
-            msg = super().generate(messages, stop_sequences, response_format, tools_to_call_from, **kw)
-        except Exception as e:
-            TELEMETRY.error("request", f"{name} failed: {_one_line(e)}", e, stream="models",
-                            seconds=round(time.perf_counter() - t0, 3), **rec)
-            raise
-        secs = time.perf_counter() - t0
-        usage = getattr(msg, "token_usage", None)
-        tin, tout = (getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
-        content = msg.content if isinstance(msg.content, str) else json.dumps(log_clean(msg.content))
-        rec.update(seconds=round(secs, 3), tokens_in=tin, tokens_out=tout,
-                   tok_s=round(tout / secs, 1) if tout and secs > 0 else None,
-                   tool_calls=_log_tool_calls(msg.tool_calls, None if detail else 500))
-        if detail:
-            raw_msg = getattr(getattr(msg, "raw", None), "choices", [None])[0]
-            thinking = getattr(getattr(raw_msg, "message", None), "reasoning_content", None)
-            rec.update(reply=content or "", thinking=thinking or None)
-        else:
-            rec["reply_preview"] = _cut(content or "", LOG_PREVIEW)
-        if TELEMETRY.on("models", "trace"):
-            rec["raw"] = log_clean(getattr(msg, "raw", None))
-        calls = ", ".join(c["name"] for c in rec["tool_calls"])
-        TELEMETRY.model("request", f"{name}: {tout if tout is not None else '?'} tokens in {secs:.1f} s"
-                        + (f", called {calls}" if calls else ""), **rec)
-        return msg
+def _cloud_model(provider: str, model: str, key: str, role_name: str = "", base: str | None = None) -> "ChatModel":
+    """The cloud path of build_model: the provider's own streaming API, every cloud model sees images."""
+    return ChatModel(make_backend(provider, base=base, key=key), model, role=role_name, think=None, vision=True)
 
 
 # ---- structured answers (HTML UI, roadmap Stage 3) ----
 STRUCTURED_PROMPT = """
-OUTPUT FORMAT (required): call final_answer with ONE JSON object (no prose around it):
+OUTPUT FORMAT (required): when you have read the pages, reply with ONE JSON object and nothing else (no prose,
+no tool call):
 {"kind": "howto" | "diag" | "look",
  "title": "short title", "intro": "one or two sentences", "value": "only for look: the value, e.g. 120 Nm",
  "steps": [{"title": "Undo both guide pins", "text": "what to do, from the page",
@@ -3535,7 +3444,7 @@ OUTPUT FORMAT (required): call final_answer with ONE JSON object (no prose aroun
  "kit": {"tools": [{"name": "Torque wrench 5 to 50 Nm", "steps": [4, 7]}],
          "fasteners": [{"qty": 2, "type": "Guide pin", "note": "30 Nm", "step": 4,
                         "page": {"file": "<file>", "page": <page>}}]}}
-Rules: every step cites a page you opened with read_page. Torques, sizes and counts only from pages you read.
+Rules: every step cites a page you opened (read_page or open). Torques, sizes and counts only from pages you read.
 "detail" lines must come from the pages; leave out any you cannot support. Steps are numbered from 1 in the
 order given; kit "steps" and "step" use those numbers. HOW-TO: steps in work order. DIAGNOSIS: steps are the
 likely causes, most likely first, each with "checks". LOOK-UP: kind "look", one step with the page."""
@@ -3544,7 +3453,7 @@ ANSWER_KINDS = ("howto", "diag", "look", "check")
 
 
 def _json_blob(raw) -> dict | None:
-    """The JSON object a model put in final_answer: a dict already, or text that holds one (fences ok)."""
+    """The JSON object a model answered with: a dict already, or text that holds one (fences ok)."""
     if isinstance(raw, dict):
         return raw
     text = str(raw or "").strip()
@@ -3649,14 +3558,59 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
             "kit": {"tools": tools, "fasteners": fasteners}, "sources": sources, "structured": True}
 
 
-def build_agent(library: "Library", model: Model, structured: bool = False) -> ToolCallingAgent:
-    tools = [SearchManualsTool(library), ReadPageTool(library), ListManualsTool(library)]
-    if hasattr(library, "open_evidence"):  # the knowledge store's tools
-        tools += [OpenEvidenceTool(library), GetSpecTool(library), GetTableTool(library), LookupDtcTool(library),
-                  LookupDiagTool(library)]
+def build_agent(library: "Library", model: "ChatModel | None" = None, structured: bool = False) -> "OwnLoop":
+    """The agent for an answer: the own loop (Stage 2, D1') with the store tools, the system prompt (plus the
+    step-card format for the HTML UI) and the completion check (R4: cite only pages you opened)."""
     prompt = SYSTEM_PROMPT + (STRUCTURED_PROMPT if structured else "")
-    return ToolCallingAgent(tools=tools, model=model, max_steps=8 if structured else 6, instructions=prompt,
-                             verbosity_level=LogLevel.OFF)  # a desktop app: no console output
+    return OwnLoop(store_tools(library), system=prompt, check=answer_check(library, structured))
+
+
+def answer_check(library: "Library", structured: bool) -> Callable[[str, "LoopContext"], list[str]]:
+    """The completion check run when the model stops calling tools: every cited page was opened, and a plain
+    answer that used pages cites them."""
+    def check(answer: str, ctx: "LoopContext") -> list[str]:
+        counts = library.page_counts()
+        if not counts:
+            return []
+        if structured:
+            blob = _json_blob(answer)
+            if blob is None:
+                return []  # not JSON yet: the format pass turns it into step cards
+            cites = []
+            for st in blob.get("steps") or []:
+                ref = _page_ref(st.get("page") if isinstance(st, dict) else None, counts)
+                if ref and (ref["file"], ref["page"]) not in cites:
+                    cites.append((ref["file"], ref["page"]))
+        else:
+            cites = find_citations(answer, counts)
+        problems = []
+        unopened = [c for c in cites if c not in ctx.read]
+        if unopened:
+            problems.append("open these pages before citing them, or drop the citation: "
+                            + ", ".join(f"{f} p.{p}" for f, p in unopened[:6]))
+        if not structured and not cites and ctx.read:
+            problems.append("cite the manual pages you used, as (File.pdf, p.N)")
+        return problems
+    return check
+
+
+ANSWER_SCHEMA = {
+    "type": "object", "required": ["kind", "title", "intro", "steps"],
+    "properties": {
+        "kind": {"type": "string", "enum": ["howto", "diag", "look", "check"]},
+        "title": {"type": "string"}, "intro": {"type": "string"}, "value": {"type": "string"},
+        "steps": {"type": "array", "items": {
+            "type": "object", "required": ["title", "text"],
+            "properties": {"title": {"type": "string"}, "text": {"type": "string"},
+                           "page": {"type": "object", "properties": {"file": {"type": "string"},
+                                                                     "page": {"type": "integer"}}},
+                           "part": {"type": "string"}, "chips": {"type": "array", "items": {"type": "string"}},
+                           "level": {"type": "string"}, "checks": {"type": "array", "items": {"type": "string"}}}}}}}
+FORMAT_PROMPT = """Turn this answer into the step-card JSON object. Keep every value, page and step exactly as the
+answer has it; add nothing. Pages are {{"file": "<exact file name>", "page": <number>}}.
+Question: {question}
+Answer:
+{answer}"""
 
 
 _PAGE_REF = r"(?:pages?|pp?)\.?\s*(\d+)(?:\s*[-–—]\s*\d+)?"  # p.12 / p 12 / pp. 12-13 / page 12 (first page)
@@ -4186,7 +4140,7 @@ class GeminiBackend(Backend):
                     replay={"gemini": [p for p in parts_out if not (p.get("thought") and not p.get("thoughtSignature"))]})
 
 
-@dataclass
+@dataclass(eq=False)
 class ChatModel:
     """A model to talk to: a Backend plus the model name, its role, the think switch and whether it sees images.
     Every request is written to the Models log (Stage 1 fields, plus time to first token)."""
@@ -4249,7 +4203,7 @@ class ChatModel:
             TELEMETRY.model("request", f"{self.model}: {tout if tout is not None else '?'} tokens in "
                             f"{time.perf_counter() - t0:.1f} s" + (f", called {names}" if names else ""), **rec)
 
-    def complete(self, prompt: str, system: str = "", fmt: dict | None = None, think: bool | None = False,
+    def complete(self, prompt: str, system: str = "", fmt: dict | None = None, think: bool | None = None,
                  purpose: str = "") -> str:
         """One plain request (no tools): the reply's text."""
         msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
@@ -5536,26 +5490,21 @@ class RoleSlots:
 # ===== CORE =====
 from dataclasses import field, replace  # noqa: E402
 
-from smolagents.memory import ActionStep, FinalAnswerStep, ToolCall  # noqa: E402
 import contextvars  # noqa: E402
 
 
-def log_agent_item(item) -> None:
+def log_loop_event(ev: "LoopEvent") -> None:
     """Tool calls and their results from an agent run, into the Models log."""
-    if isinstance(item, ToolCall):
-        if TELEMETRY.on("models"):
-            args = item.arguments if isinstance(item.arguments, dict) else {"input": item.arguments}
-            TELEMETRY.model("tool", f"Tool call: {item.name}", tool=item.name, arguments=args)
-    elif isinstance(item, ActionStep):
-        if item.error is not None:
-            TELEMETRY.emit("models", "warning", "tool", f"Step {item.step_number}: {_one_line(item.error)}",
-                           {"step": item.step_number})
-        if item.observations and TELEMETRY.on("models"):
-            full = TELEMETRY.on("models", "detail")
-            obs = str(item.observations)
-            TELEMETRY.model("tool", f"Tool result, step {item.step_number} ({len(obs):,} characters)",
-                            step=item.step_number, tools=[c.name for c in item.tool_calls or []],
-                            result=obs if full else _cut(obs, LOG_PREVIEW))
+    if ev.kind == "tool_start" and TELEMETRY.on("models"):
+        TELEMETRY.model("tool", f"Tool call: {ev.text}", tool=ev.text, arguments=ev.data.get("arguments"))
+    elif ev.kind == "tool_end" and TELEMETRY.on("models"):
+        TELEMETRY.emit("models", "info" if ev.data.get("ok") else "warning", "tool",
+                       f"Tool result: {ev.text} ({ev.data.get('seconds', 0):.2f} s)",
+                       {"tool": ev.text, "seconds": ev.data.get("seconds"), "ok": ev.data.get("ok"),
+                        "result": _cut(ev.data.get("preview") or "", LOG_PREVIEW)})
+    elif ev.kind == "notice" and TELEMETRY.on("models"):
+        TELEMETRY.model("loop", ev.text)
+
 
 MAX_THUMBNAILS = 6
 PAGE_ZOOM = 1.5
@@ -6741,10 +6690,9 @@ def review_prompt(question: str, data: dict, texts: dict) -> str:
     return REVIEW_PROMPT.format(question=question[:500], steps=steps, pages=pages)
 
 
-def _model_text(m: Model, prompt: str) -> str:
-    """One plain (no tools) call to a smolagents model."""
-    msg = m.generate([{"role": "user", "content": [{"type": "text", "text": prompt}]}])
-    return getattr(msg, "content", "") or ""
+def _model_text(m: "ChatModel", prompt: str) -> str:
+    """One plain (no tools) request to a model: the reply's text."""
+    return m.complete(prompt, think=None)
 
 
 CTX_SUMMARISE_AT = 0.85
@@ -6753,34 +6701,41 @@ answers given (with page numbers and values), and anything the user said about t
 {turns}"""
 
 
-def last_tokens(agent) -> int:
-    """Prompt + reply tokens of the agent's last model call (Ollama's prompt_eval_count + eval_count)."""
-    for step in reversed(getattr(getattr(agent, "memory", None), "steps", []) or []):
-        tu = getattr(step, "token_usage", None)
-        if tu is not None:
-            return int(tu.input_tokens or 0) + int(tu.output_tokens or 0)
-    return 0
-
-
 class ChatSession:
-    """One conversation: holds one agent (and so its memory) for the model it was built with."""
+    """One conversation: the real message list (Stage 2 step 8: tool results compacted after each turn, thinking
+    never kept) for the main model, and one for the second model of a two-model check."""
 
     def __init__(self) -> None:
-        self.agent: ToolCallingAgent | None = None
-        self.model: Model | None = None
-        self.structured = False  # the agent was built for the HTML UI's JSON answers
-        self.agent_b: ToolCallingAgent | None = None  # the second model's agent (two-model consensus)
+        self.messages: list[dict] = []
+        self.messages_b: list[dict] = []
+        self.model: "ChatModel | None" = None
+        self.structured = False
         self.ctx_used = 0  # prompt + reply tokens of the last model call (roadmap Stage 12)
         self.history: list[tuple[str, str]] = []  # (question, answer summary) per turn, for summarising
         self.summary = ""  # earlier turns, summarised when the context filled up
+        self.stop = threading.Event()  # Stop (Stage 3): ends the current answer's loop
+
+
+LOOP_BUDGET_LOCAL = 25  # D3 defaults until the model panels (Stage 10) carry the sliders
+LOOP_BUDGET_CLOUD = 50
+
+
+def loop_budget(model: "ChatModel") -> "Budget":
+    return Budget(max_tool_calls=LOOP_BUDGET_LOCAL if model.provider == "local" else LOOP_BUDGET_CLOUD)
+
+
+def _jpeg_bytes(im) -> bytes:
+    buf = io.BytesIO()
+    im.convert("RGB").save(buf, "JPEG", quality=88)
+    return buf.getvalue()
 
 
 class Core:
     """The only thing the UI talks to. Construction never starts the engine or touches the network."""
 
-    def __init__(self, home: Path | None = None, model: Model | None = None, engine: "Engine | None" = None,
+    def __init__(self, home: Path | None = None, model: "ChatModel | None" = None, engine: "Engine | None" = None,
                  detect: Callable[[], list[GpuInfo]] = detect_gpus,
-                 models_by_role: dict[str, Model] | None = None):
+                 models_by_role: dict[str, "ChatModel"] | None = None):
         self.home = Path(home) if home is not None else data_dir()
         self.settings = load_settings()
         self.library_notice = ""  # why the library folder in Settings couldn't be used (shown on the Library screen)
@@ -6795,9 +6750,9 @@ class Core:
         self.preload_thread: threading.Thread | None = None  # the last background preload (tests join it)
         self.unload_thread: threading.Thread | None = None  # the last background unload (tests join it)
         # test seam, kept across set_settings(): `model` stands in for both roles, models_by_role per role
-        self._injected: dict[str, Model] = {r: model for r in ROLES} if model is not None else {}
+        self._injected: dict[str, "ChatModel"] = {r: model for r in ROLES} if model is not None else {}
         self._injected.update(models_by_role or {})
-        self._role_models: dict[str, tuple[tuple, Model]] = {}  # role -> (cache key, model)
+        self._role_models: dict[str, tuple[tuple, "ChatModel"]] = {}  # role -> (cache key, model)
         self._caps: dict[str, list[str]] = {}  # model name -> /api/show capabilities (successes only)
         self.load_times: dict[str, float] = {}  # role -> seconds its last load took
         self.both_fit: bool | None = None  # None = unknown (before a preload, or after settings changed)
@@ -7477,16 +7432,9 @@ class Core:
         return t
 
     def warm_up(self) -> dict[str, float]:
-        """Pay the first question's one-time costs in the background at startup: import LiteLLM (seconds,
-        more in the frozen exe), build the search cache and load the embedding model. Never raises;
-        returns {step: seconds} for the startup log."""
+        """Pay the first question's one-time costs in the background at startup: open the search indexes and
+        load the embedding model. Never raises; returns {step: seconds} for the startup log."""
         times: dict[str, float] = {}
-        t = time.perf_counter()
-        try:
-            import litellm  # noqa: F401  (build_model -> LiteLLMModel imports it on the first question)
-        except Exception as e:
-            print(f"warm-up: litellm import failed: {_one_line(e)}", file=sys.stderr)
-        times["litellm"] = time.perf_counter() - t
         t = time.perf_counter()
         try:
             times["chunks"] = float(self.library.warm())
@@ -7509,18 +7457,19 @@ class Core:
     def new_session(self) -> ChatSession:
         return ChatSession()
 
-    def _model_for(self, role_name: str, base: str | None, can_think: bool, model_name: str | None = None) -> Model:
-        """The chat model for a role, cached by (role, provider, backend url, model, think, can_think)."""
+    def _model_for(self, role_name: str, base: str | None, can_think: bool, model_name: str | None = None,
+                   vision: bool = False) -> "ChatModel":
+        """The chat model for a role, cached by (role, provider, backend url, model, think, can_think, vision)."""
         s = self.settings
         if model_name is not None:
             s = replace(s, **{f"{role_name}_model": model_name})
         provider, model, think = role(s, role_name)
-        key = (role_name, provider, base, model, think, can_think)
+        key = (role_name, provider, base, model, think, can_think, vision, s.num_ctx)
         with self._lock:
             hit = self._role_models.get(role_name)
             if hit is not None and hit[0] == key:
                 return hit[1]
-            m = build_model(s, role_name, base, can_think)
+            m = build_model(s, role_name, base, can_think, vision)
             self._role_models[role_name] = (key, m)
             return m
 
@@ -7531,7 +7480,7 @@ class Core:
             return f"{head} · {CLOUD_PROVIDERS[provider].label} · {model}"
         return f"{head} · {model} · thinking {'on' if think and can_think else 'off'}"
 
-    def _prepare(self, role_name: str) -> tuple[Model, str]:
+    def _prepare(self, role_name: str) -> tuple["ChatModel", str]:
         """(model, answer header) for a role, with its model loaded. Raises EngineError / CloudError /
         ModelError / requests errors; ask() turns them into one error event."""
         s = self.settings
@@ -7544,8 +7493,7 @@ class Core:
             return self._model_for(role_name, None, False), self._header(role_name, False)
         if self._injected.get(role_name) is not None:
             return self._injected[role_name], self._header(role_name, False)
-        # Never build a local model without a reachable backend: LiteLLM would fall back to the
-        # user's own Ollama on port 11434.
+        # Never build a local model without a reachable backend.
         base = self._base_url()
         if base is None:
             raise EngineError(self.status().text)
@@ -7583,10 +7531,12 @@ class Core:
             used = other
             used_caps = self._capabilities(base, ens.model, 10)
             used_think = used_caps is not None and "thinking" in used_caps
-            chat = self._model_for(used, base, used_think, ens.model)
+            chat = self._model_for(used, base, used_think, ens.model,
+                                   vision=used_caps is not None and "vision" in used_caps)
             return chat, (f"{role_name.capitalize()} model isn't loaded; answered with {used.capitalize()} "
                           f"({ens.model}), thinking {'on' if o_think and used_think else 'off'}.")
-        return self._model_for(role_name, base, can_think), self._header(role_name, can_think)
+        return (self._model_for(role_name, base, can_think, vision=caps is not None and "vision" in caps),
+                self._header(role_name, can_think))
 
     def _task_for(self, question: str, attachments: list[dict] | None, refs: list[dict] | None):
         """(task text, PIL images) for a question with attachments and pointed-at things (Stage 10)."""
@@ -7676,9 +7626,9 @@ class Core:
         if session.ctx_used >= CTX_SUMMARISE_AT * self.settings.num_ctx and session.history:
             yield Event("step", "context nearly full: summarised the earlier turns to make room")
             session.summary = self._summarise(session)
-            session.agent = session.agent_b = None  # fresh memories, seeded with the summary below
+            session.messages, session.messages_b = [], []  # fresh history, seeded with the summary below
             session.ctx_used = 0
-        if session.summary and session.agent is None:
+        if session.summary and not session.messages:
             question = f"Earlier in this chat (summary):\n{session.summary}\n\nNew question: {question}"
         images: list = []
         if attachments or refs:
@@ -7721,36 +7671,18 @@ class Core:
                 yield Event("error", self._answer_error(role_name, e))
                 return
         try:
-            if session.agent is None or session.structured != structured:
-                session.agent = build_agent(self.library, model, structured)
-                session.structured = structured
-            elif session.model is not model:
-                session.agent.model = model  # keeps the conversation memory
-            session.model = model
-            answer = None
-            read: set[tuple[str, int]] = set()
+            session.model, session.structured = model, structured
             counts = self.library.page_counts()
-            for item in session.agent.run(question, stream=True, reset=False, images=images or None):
-                log_agent_item(item)
-                if isinstance(item, ToolCall):
-                    text = self._step_text(item)
-                    if text:
-                        yield Event("step", text)
-                    args = item.arguments if isinstance(item.arguments, dict) else {}
-                    got = self._opened_page(item.name, args, counts)
-                    if got:
-                        read.add(got)
-                elif isinstance(item, FinalAnswerStep):
-                    answer = item.output
-            if answer is None:
-                raise RuntimeError("the model gave no answer")
-            session.ctx_used = last_tokens(session.agent)
+            msgs = list(session.messages) + [{"role": "user", "content": question,
+                                              "images": [_jpeg_bytes(im) for im in images]}]
+            answer, read, usage = yield from self._run_loop(model, msgs, structured)
+            session.messages = compact_history(msgs)
+            session.ctx_used = (usage.get("tokens_in") or 0) + (usage.get("tokens_out") or 0)
             if structured:
-                data = parse_answer(answer, counts, read)
+                data = parse_answer(self._structured(model, question, answer), counts, read)
                 session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
                 yield Event("answer", data["intro"] or data["title"], [], header, data)
                 return
-            answer = str(answer)
             yield Event("answer", answer, self._pages_for(answer), header)
         except Exception as e:
             yield Event("error", self._answer_error(role_name, e))
@@ -7762,6 +7694,47 @@ class Core:
         if provider in CLOUD_IDS and is_auth_error(e):
             return cloud_key_rejected_text(provider)
         return f"Couldn't get an answer from the model: {_one_line(e)}. Check Settings → Test connection."
+
+    def _run_loop(self, model: "ChatModel", msgs: list[dict], structured: bool, label: str = "",
+                  stop: threading.Event | None = None):
+        """Run the agent loop for one answer: yields step Events, returns (answer, pages read, last usage).
+        `msgs` (history + the new question) is extended with the turn's messages."""
+        loop = build_agent(self.library, model, structured)
+        answer, read, usage = None, set(), {}
+        tag = f"[{label}] " if label else ""
+        for ev in loop.run(model, msgs, loop_budget(model), stop=stop):
+            log_loop_event(ev)
+            if ev.kind == "tool_start":
+                text = self._step_text(ev.text, ev.data.get("arguments") or {})
+                if text:
+                    yield Event("step", tag + text)
+            elif ev.kind == "notice":
+                yield Event("step", tag + ev.text)
+            elif ev.kind == "budget":
+                yield Event("step", tag + "tool budget reached: writing up what was found")
+            elif ev.kind == "usage":
+                usage = ev.data
+            elif ev.kind == "error":
+                raise ev.data.get("exception") or RuntimeError(ev.text)
+            elif ev.kind == "answer":
+                answer, read = ev.text, set(ev.data.get("read") or ())
+        if answer is None:
+            raise RuntimeError("the model gave no answer")
+        return answer, read, usage
+
+    def _structured(self, model: "ChatModel", question: str, answer: str) -> str:
+        """The step-card JSON for an answer (D2): the answer itself when it already is that JSON, else one
+        format pass with the answer schema (Ollama format, provider JSON schema)."""
+        blob = _json_blob(answer)
+        if blob is not None and (blob.get("steps") or blob.get("kind")):
+            return answer
+        try:
+            got = model.complete(FORMAT_PROMPT.format(question=question[:500], answer=answer[:12000]),
+                                 fmt=ANSWER_SCHEMA, think=False, purpose="format")
+        except Exception as e:  # noqa: BLE001 - the plain answer still shows
+            TELEMETRY.app("answer", f"Step-card format pass failed: {_one_line(e)}", lvl="warning")
+            return answer
+        return got if _json_blob(got) is not None else answer
 
     def _opened_page(self, name: str, args: dict, counts: dict[str, int]) -> tuple[str, int] | None:
         """The (file, page) a tool call opened: read_page, or open with a page evidence id (pg:..)."""
@@ -7777,21 +7750,21 @@ class Core:
         return None
 
     @staticmethod
-    def _step_text(call: "ToolCall") -> str | None:
-        args = call.arguments if isinstance(call.arguments, dict) else {}
-        if call.name == "search_manuals":
+    def _step_text(name: str, args: dict) -> str | None:
+        args = args if isinstance(args, dict) else {}
+        if name in ("search", "search_manuals"):
             return f'searched "{args.get("query", "")}"'
-        if call.name == "read_page":
+        if name == "read_page":
             return f'read {args.get("file", "")} p.{args.get("page", "")}'
-        if call.name == "open":
+        if name == "open":
             return f'opened {args.get("evidence_id", "")}'
-        if call.name == "get_spec":
+        if name == "get_spec":
             return f'looked up specs for "{args.get("query", "")}"'
-        if call.name == "get_table":
+        if name == "get_table":
             return f'read table {args.get("evidence_id", "")}'
-        if call.name == "lookup_dtc":
+        if name == "lookup_dtc":
             return f'looked up fault code {args.get("code", "")}'
-        if call.name == "lookup_diag":
+        if name == "lookup_diag":
             return f'looked up {args.get("kind", "")} names for "{args.get("query", "")}"'
         return None
 
@@ -7836,7 +7809,7 @@ class Core:
         return web_extras(data, car, s.web_tips, s.web_exp, search or WebSearch(web_key()), ask,
                           data_dir() / "web_cache")
 
-    def _prepare_check(self) -> tuple[Model, str]:
+    def _prepare_check(self) -> tuple["ChatModel", str]:
         """The second model of the two-model check (Settings → check_model), loaded on demand."""
         name = self.settings.check_model
         if self._injected.get("check") is not None:
@@ -7858,56 +7831,45 @@ class Core:
             key = ("check", base, name, can_think)
             hit = self._role_models.get("check")
             if hit is None or hit[0] != key:
-                self._role_models["check"] = (key, build_model(s, "thorough", base, can_think))
-                if isinstance(self._role_models["check"][1], LoggedLiteLLMModel):
-                    self._role_models["check"][1].log_role = "check"
+                m = build_model(s, "thorough", base, can_think, vision=caps is not None and "vision" in caps)
+                m.role = "check"
+                self._role_models["check"] = (key, m)
             m = self._role_models["check"][1]
         self._pin(base, _tagged(name), s.provider)
         return m, name
 
-    def _run_agent(self, agent: "ToolCallingAgent", question: str, label: str, out: "queue.Queue") -> None:
-        """Run one agent to its final answer, putting ("step", text) / ("done", answer, read) / ("error", e)."""
-        counts = self.library.page_counts()
-        read: set[tuple[str, int]] = set()
+    def _run_agent(self, model: "ChatModel", msgs: list[dict], label: str, out: "queue.Queue") -> None:
+        """Run one model's loop to its answer, putting ("step", text) / ("done", label, answer, read) / ("error", ..)."""
         _log_ctx.set({**_log_ctx.get(), "member": label})  # this thread's own context copy: every record names it
         try:
-            answer = None
-            for item in agent.run(question, stream=True, reset=False):
-                log_agent_item(item)
-                if isinstance(item, ToolCall):
-                    text = self._step_text(item)
-                    if text:
-                        out.put(("step", f"[{label}] {text}"))
-                    args = item.arguments if isinstance(item.arguments, dict) else {}
-                    got = self._opened_page(item.name, args, counts)
-                    if got:
-                        read.add(got)
-                elif isinstance(item, FinalAnswerStep):
-                    answer = item.output
-            if answer is None:
-                raise RuntimeError("the model gave no answer")
+            gen = self._run_loop(model, msgs, True, label)
+            while True:
+                try:
+                    ev = next(gen)
+                except StopIteration as done:
+                    answer, read, usage = done.value
+                    break
+                out.put(("step", ev.text))
+            self._last_usage = max(getattr(self, "_last_usage", 0),
+                                   (usage.get("tokens_in") or 0) + (usage.get("tokens_out") or 0))
             out.put(("done", label, answer, read))
         except Exception as e:  # noqa: BLE001 - reported as this model's error
             out.put(("error", label, e))
 
-    def _two_answers(self, question: str, session: "ChatSession", a: Model, b: Model,
+    def _two_answers(self, question: str, session: "ChatSession", a: "ChatModel", b: "ChatModel",
                      labels: tuple[str, str]) -> Iterator[Event | tuple]:
         """Both models research and answer the same question in parallel. Yields step Events, then
         ("answers", {label: (raw answer, read pages)}) once both are done."""
         import queue as _queue
 
-        for attr, m in (("agent", a), ("agent_b", b)):
-            ag = getattr(session, attr, None)
-            if ag is None or not session.structured:
-                setattr(session, attr, build_agent(self.library, m, True))
-            elif ag.model is not m:
-                ag.model = m
-        session.structured = True
-        session.model = a
+        session.structured, session.model = True, a
+        self._last_usage = 0
+        msgs_a = list(session.messages) + [{"role": "user", "content": question}]
+        msgs_b = list(session.messages_b) + [{"role": "user", "content": question}]
         q: _queue.Queue = _queue.Queue()
         threads = [threading.Thread(target=contextvars.copy_context().run,  # keeps the chat id in the log
-                                    args=(self._run_agent, ag, question, lab, q), daemon=True)
-                   for ag, lab in ((session.agent, labels[0]), (session.agent_b, labels[1]))]
+                                    args=(self._run_agent, m, ms, lab, q), daemon=True)
+                   for m, ms, lab in ((a, msgs_a, labels[0]), (b, msgs_b, labels[1]))]
         for t in threads:
             t.start()
         got: dict[str, tuple] = {}
@@ -7919,6 +7881,7 @@ class Core:
                 got[item[1]] = (item[2], item[3])
             else:
                 got[item[1]] = (item[2], None)
+        session.messages, session.messages_b = compact_history(msgs_a), compact_history(msgs_b)
         yield ("answers", got)
 
     def _ask_checked(self, question: str, session: "ChatSession", mode: str) -> Iterator[Event]:
@@ -7952,13 +7915,14 @@ class Core:
                     ok, raw, read = (labels[1], rb, read_b) if read_a is None else (labels[0], ra, read_a)
                     bad = labels[0] if read_a is None else labels[1]
                     err = ra if read_a is None else rb
-                    data = parse_answer(raw, counts, read)
+                    data = parse_answer(self._structured(a if ok == labels[0] else b, question, raw), counts, read)
                     data["agreement"] = {"mode": "consensus", "models": list(labels), "agreed": [],
                                          "resolved": [], "unresolved": [],
                                          "notes": [f"{bad} failed ({_one_line(err)}); this answer is from {ok} only."]}
                     yield Event("answer", data["intro"] or data["title"], [], f"Consensus · {ok} only", data)
                     return
-                da, db = parse_answer(ra, counts, read_a), parse_answer(rb, counts, read_b)
+                da = parse_answer(self._structured(a, question, ra), counts, read_a)
+                db = parse_answer(self._structured(b, question, rb), counts, read_b)
                 yield Event("step", "comparing the two answers")
                 data = None
                 for ev in self._debate(question, da, db, a, b, labels, read_a, read_b):
@@ -7966,22 +7930,19 @@ class Core:
                         yield ev
                     else:
                         data = ev
-                session.ctx_used = max(last_tokens(session.agent), last_tokens(session.agent_b))
+                session.ctx_used = self._last_usage
                 session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
                 yield Event("answer", data["intro"] or data["title"], [], f"Consensus · {a_name} + {b_name}", data)
                 return
             # review: model A answers; model B checks every value against the cited pages
-            if session.agent is None or not session.structured:
-                session.agent = build_agent(self.library, a, True)
-                session.structured = True
-            elif session.agent.model is not a:
-                session.agent.model = a
-            session.model = a
+            session.structured, session.model = True, a
+            self._last_usage = 0
+            msgs = list(session.messages) + [{"role": "user", "content": question}]
             import queue as _queue
 
             q: _queue.Queue = _queue.Queue()
             t = threading.Thread(target=contextvars.copy_context().run,
-                                 args=(self._run_agent, session.agent, question, a_name, q), daemon=True)
+                                 args=(self._run_agent, a, msgs, a_name, q), daemon=True)
             t.start()
             while True:
                 item = q.get()
@@ -7992,11 +7953,12 @@ class Core:
                     raise item[2]
                 raw, read = item[2], item[3]
                 break
-            data = parse_answer(raw, counts, read)
+            session.messages = compact_history(msgs)
+            data = parse_answer(self._structured(a, question, raw), counts, read)
             yield Event("step", f"[{b_name}] checking the answer against the pages")
             with TELEMETRY.context(purpose="review", member=b_name):
                 data = self._review(question, data, b, b_name)
-            session.ctx_used = last_tokens(session.agent)
+            session.ctx_used = self._last_usage
             session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
             yield Event("answer", data["intro"] or data["title"], [], f"{header} · checked by {b_name}", data)
         except Exception as e:
@@ -8015,7 +7977,7 @@ class Core:
                 continue
         return out
 
-    def _debate(self, question: str, da: dict, db: dict, a: Model, b: Model, labels: tuple[str, str],
+    def _debate(self, question: str, da: dict, db: dict, a: "ChatModel", b: "ChatModel", labels: tuple[str, str],
                 read_a: set, read_b: set) -> Iterator["Event | dict"]:
         """Diff two structured answers and settle every value that differs (roadmap Stage 9, steps 2-4).
         Yields step Events, then the merged answer dict with an `agreement` block."""
@@ -8085,7 +8047,7 @@ class Core:
                                "notes": [f"{labels[1]} also listed: {s['title']}" for s in db.get("steps", [])[len(da.get("steps", [])):]][:3]}
         yield merged
 
-    def _review(self, question: str, data: dict, b: Model, b_name: str) -> dict:
+    def _review(self, question: str, data: dict, b: "ChatModel", b_name: str) -> dict:
         """Review mode: the second model checks each value against the cited page; a correction is applied
         only when it quotes the page."""
         refs = [s["page"] for s in data.get("steps", []) if s.get("page")]
@@ -9052,38 +9014,41 @@ def perf_agent_run(library: "Library") -> dict:
     file, n = max(counts.items(), key=lambda kv: kv[1])
     pages = [p for p in (1, 2, 3) if p <= n]
     tool_ms: dict[str, list[float]] = {}
-    from smolagents import ChatMessage, ChatMessageToolCall, Model
-    from smolagents.models import ChatMessageToolCallFunction
+    script = [("search", {"query": "brake caliper guide bolt"})]
+    script += [("read_page", {"file": file, "page": p}) for p in pages]
 
-    script = [("search_manuals", {"query": "brake caliper guide bolt"})]
-    script += [("read_page", {"file": file, "page": p}) for p in pages] + [("final_answer", {"answer": "done"})]
-
-    class Scripted(Model):  # a fixed tool sequence, no inference
+    class Scripted(Backend):  # a fixed tool sequence, no inference
         def __init__(self) -> None:
-            super().__init__(model_id="perf-scripted")
+            super().__init__()
             self.i = 0
 
-        def generate(self, messages, stop_sequences=None, response_format=None, tools_to_call_from=None, **kw):
-            name, args = script[min(self.i, len(script) - 1)]
-            self.i += 1
-            return ChatMessage(role="assistant", content="", tool_calls=[ChatMessageToolCall(
-                id=f"p{self.i}", type="function", function=ChatMessageToolCallFunction(name=name, arguments=args))])
+        def _stream(self, model, messages, tools, think, fmt, options, stop):
+            if self.i < len(script):
+                name, args = script[self.i]
+                self.i += 1
+                yield Delta("tool_calls", tool_calls=[{"id": f"p{self.i}", "name": name, "arguments": args}])
+            else:
+                yield Delta("content", "done")
+            yield Delta("done")
 
-    agent = build_agent(library, Scripted())
-    for name, tool in agent.tools.items():
-        orig = tool.forward
+    loop = OwnLoop(store_tools(library))
+    for tool in loop.tools.values():
+        orig = tool.run
 
-        def timed(*a, _o=orig, _n=name, **kw):
+        def timed(args, ctx, _o=orig, _n=tool.name):
             t0 = time.perf_counter()
             try:
-                return _o(*a, **kw)
+                return _o(args, ctx)
             finally:
                 tool_ms.setdefault(_n, []).append((time.perf_counter() - t0) * 1000)
 
-        tool.forward = timed
+        tool.run = timed
     t0 = time.perf_counter()
     try:
-        agent.run("perf", max_steps=len(pages) + 3)
+        for ev in loop.run(ChatModel(Scripted(), "perf-scripted"), [{"role": "user", "content": "perf"}],
+                           Budget(max_tool_calls=None)):
+            if ev.kind == "error":
+                return {"error": ev.text}
     except Exception as e:  # noqa: BLE001
         return {"error": _one_line(e)}
     total = (time.perf_counter() - t0) * 1000
@@ -9096,19 +9061,32 @@ PERF_APP_QUESTION = "How do I replace the front brake pads? Give the steps and t
 
 
 def perf_app_answer(library: "Library", s: Settings, base: str, model: str) -> dict:
-    """One structured answer through the app's real path (smolagents loop, LiteLLM, step-card JSON): wall time,
-    agent steps and whether the JSON parsed. This is the number the harness work (Stage 2) must beat."""
+    """One structured answer through the app's real path (the agent loop, the backend, step-card JSON and the
+    format pass): wall time, model requests and whether the JSON parsed. Stage 0 measured the v0.3 path here."""
     s2 = replace(s, provider="ollama", ollama_url=base, thorough_provider="local", thorough_model=model,
                  thorough_think=False)
     out = {"model": model, "ok": True, "error": "", "wall_s": None, "agent_steps": None, "json_ok": None,
            "answer_steps": None}
     t0 = time.perf_counter()
     try:
-        agent = build_agent(library, build_model(s2, "thorough", engine_url=base, can_think=False), structured=True)
-        raw = agent.run(PERF_APP_QUESTION)
-        parsed = parse_answer(raw, library.page_counts(), set())
+        model = build_model(s2, "thorough", engine_url=base, can_think=False)
+        loop = build_agent(library, model, structured=True)
+        raw, read, requests_ = "", set(), 0
+        for ev in loop.run(model, [{"role": "user", "content": PERF_APP_QUESTION}], loop_budget(model)):
+            if ev.kind == "error":
+                raise ev.data.get("exception") or RuntimeError(ev.text)
+            if ev.kind == "usage":
+                requests_ += 1
+            if ev.kind == "answer":
+                raw, read = ev.text, set(ev.data.get("read") or ())
+        blob = _json_blob(raw)
+        if blob is None or not (blob.get("steps") or blob.get("kind")):
+            raw = model.complete(FORMAT_PROMPT.format(question=PERF_APP_QUESTION, answer=raw[:12000]),
+                                 fmt=ANSWER_SCHEMA, think=False, purpose="format")
+            requests_ += 1
+        parsed = parse_answer(raw, library.page_counts(), read)
         out.update(json_ok=bool(parsed.get("structured")), answer_steps=len(parsed.get("steps") or []),
-                   agent_steps=len(getattr(agent.memory, "steps", []) or []))
+                   agent_steps=requests_)
     except Exception as e:  # noqa: BLE001 - recorded in the report
         out.update(ok=False, error=_one_line(e))
     out["wall_s"] = round(time.perf_counter() - t0, 2)
@@ -10514,7 +10492,7 @@ def _startup_log(msg: str) -> None:
     print(f"{datetime.now().isoformat(timespec='seconds')} startup +{secs:.1f}s: {msg}", flush=True)
 
 
-PREWARM_MODULES = ("litellm", "smolagents", "fastembed", "onnxruntime", "rapidocr_onnxruntime", "pymupdf", "PIL.Image",
+PREWARM_MODULES = ("fastembed", "onnxruntime", "rapidocr_onnxruntime", "pymupdf", "PIL.Image",
                    "sqlite_vec", "keyring", "webview")
 
 
@@ -10587,10 +10565,9 @@ SELFTEST_FAKE_ANSWER = "Unbolt the two caliper guide bolts (sample.pdf, p.1)."
 
 
 def _agent_roundtrip(library: "Library") -> None:
-    """Selftest step: one full agent turn the way Core.ask runs it (build_model → build_agent →
-    agent.run(stream=True)) against a fake Ollama on 127.0.0.1 (no network). The fake asks for a
-    search_manuals call, then a final_answer. It catches a frozen build that lacks litellm,
-    smolagents' prompt templates, or any other lazily loaded piece of the chat path."""
+    """Selftest step: one full agent turn the way Core.ask runs it (build_model → build_agent → the loop) against
+    a fake Ollama on 127.0.0.1 (no network). The fake streams a search call, then an answer. It catches a frozen
+    build that lacks any lazily loaded piece of the chat path."""
     import http.server
 
     chats: list[str] = []  # the tool each /api/chat reply asked for, in order
@@ -10609,14 +10586,15 @@ def _agent_roundtrip(library: "Library") -> None:
             if n:
                 self.rfile.read(n)
             path = self.path.split("?")[0]
-            if path == "/api/chat":  # tool calls in Ollama's own shape: first search, then answer
+            if path == "/api/chat":  # Ollama's own stream shape: first a search call, then the answer
                 if not chats:
-                    call = {"name": "search_manuals", "arguments": {"query": "remove brake caliper"}}
+                    msg = {"role": "assistant", "content": "", "tool_calls": [
+                        {"function": {"name": "search_manuals", "arguments": {"query": "remove brake caliper"}}}]}
+                    chats.append("search_manuals")
                 else:
-                    call = {"name": "final_answer", "arguments": {"answer": SELFTEST_FAKE_ANSWER}}
-                chats.append(call["name"])
-                self._send({"model": "selftest", "created_at": "2026-01-01T00:00:00Z",
-                            "message": {"role": "assistant", "content": "", "tool_calls": [{"function": call}]},
+                    msg = {"role": "assistant", "content": SELFTEST_FAKE_ANSWER}
+                    chats.append("answer")
+                self._send({"model": "selftest", "created_at": "2026-01-01T00:00:00Z", "message": msg,
                             "done": True, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
             elif path == "/api/show":
                 self._send({"capabilities": ["completion", "tools"], "model_info": {}})
@@ -10631,21 +10609,22 @@ def _agent_roundtrip(library: "Library") -> None:
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
     threading.Thread(target=server.serve_forever, name="fake-ollama", daemon=True).start()
-    saved = {k: os.environ.get(k) for k in ("OLLAMA_API_BASE", "NO_PROXY", "no_proxy")}
+    saved = {k: os.environ.get(k) for k in ("NO_PROXY", "no_proxy")}
     try:
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
         url = f"http://127.0.0.1:{server.server_address[1]}"
         model = build_model(Settings(provider="ollama", ollama_url=url, thorough_model="selftest"), "thorough")
-        agent = build_agent(library, model)
-        searched, answer = False, None
-        for item in agent.run(ENGINE_SELFTEST_QUESTION, stream=True):
-            if isinstance(item, ToolCall) and item.name == "search_manuals":
+        loop = OwnLoop(store_tools(library))  # no completion check: the fake answer cites an unread page
+        searched, answer, observed = False, None, ""
+        for ev in loop.run(model, [{"role": "user", "content": ENGINE_SELFTEST_QUESTION}]):
+            if ev.kind == "tool_start" and ev.text == "search_manuals":
                 searched = True
-            elif isinstance(item, FinalAnswerStep):
-                answer = item.output
-        observed = " ".join(  # only the search step's output: the final answer also cites the page
-            getattr(s, "observations", None) or "" for s in agent.memory.steps
-            if any(tc.name == "search_manuals" for tc in (getattr(s, "tool_calls", None) or [])))
+            elif ev.kind == "tool_end" and ev.text == "search_manuals":
+                observed = ev.data.get("preview") or ""
+            elif ev.kind == "error":
+                raise AssertionError(f"agent round-trip: {ev.text}")
+            elif ev.kind == "answer":
+                answer = ev.text
         assert searched and "(sample.pdf, p.1)" in observed, \
             f"agent round-trip: search_manuals didn't run or found nothing (chat replies: {chats})"
         assert answer == SELFTEST_FAKE_ANSWER, f"agent round-trip: expected the fake answer, got {answer!r}"
@@ -10662,37 +10641,24 @@ def _agent_roundtrip(library: "Library") -> None:
 SELFTEST_UNREACHABLE = "http://127.0.0.1:9"  # the discard port: nothing listens there
 
 
-def _import_failure(e: BaseException) -> str | None:
-    """The import problem behind `e` (an ImportError, or LiteLLM's wrapped "No module named ..."), else None."""
-    for x in _exc_chain(e):
-        if isinstance(x, ImportError) or "No module named" in str(x):
-            return f"{type(x).__name__}: {_one_line(x)}"
-    return None
-
-
 def _cloud_imports_check() -> None:
-    """Selftest step: one LiteLLM completion per cloud provider through build_model's cloud path, aimed at
-    a closed loopback port (no network, no real key). Each must fail with a connection / API error; an
-    import error means the frozen build lacks a lazily imported piece of that provider's code."""
-    import litellm
-    from smolagents import ChatMessage
-
+    """Selftest step: one request per cloud provider through build_model's cloud path, aimed at a closed loopback
+    port (no network, no real key). Each must fail with a connection error, not a missing piece of the build."""
     saved = {k: os.environ.get(k) for k in ("NO_PROXY", "no_proxy")}
-    quiet = litellm.suppress_debug_info
     try:
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # never route the loopback via a proxy
-        litellm.suppress_debug_info = True  # no "Give Feedback / Get Help" banner per expected failure
         for provider in CLOUD_IDS:
-            model = _cloud_model(provider, "selftest", "sk-selftest", api_base=SELFTEST_UNREACHABLE, num_retries=0)
+            model = _cloud_model(provider, "selftest", "sk-selftest", base=SELFTEST_UNREACHABLE)
+            model.backend._sleep = lambda s: None  # no backoff waits in a selftest
             try:
-                model.generate([ChatMessage(role="user", content=[{"type": "text", "text": "ping"}])])
-            except Exception as e:
-                missing = _import_failure(e)
-                assert missing is None, f"cloud-imports: the {provider} path can't import: {missing}"
+                model.complete("ping")
+            except BackendError:
+                pass
+            except ImportError as e:
+                raise AssertionError(f"cloud-imports: the {provider} path can't import: {_one_line(e)}") from e
             else:
                 raise AssertionError(f"cloud-imports: {provider} answered from {SELFTEST_UNREACHABLE}")
     finally:
-        litellm.suppress_debug_info = quiet
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -10901,8 +10867,8 @@ def _background_startup(core: Core, index: Callable[[str], object]) -> None:
 
     def warm_job() -> None:
         w = core.warm_up()
-        _startup_log(f"first-question warm-up done: litellm {w.get('litellm', 0):.1f}s, "
-                     f"search cache + embedder {w.get('search', 0):.1f}s ({int(w.get('chunks', 0))} chunks)")
+        _startup_log(f"first-question warm-up done: "
+                     f"search indexes + embedder {w.get('search', 0):.1f}s ({int(w.get('chunks', 0))} chunks)")
 
     def ollama_job() -> None:
         try:

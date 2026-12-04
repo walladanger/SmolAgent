@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 import requests
-from smolagents.monitoring import TokenUsage
+from conftest import TokenUsage  # noqa: E402
 
 import app
 from conftest import ScriptedModel
@@ -49,11 +49,13 @@ def test_summarises_when_the_context_is_nearly_full(tmp_home, lib_with_sample):
     session = app.ChatSession()
     session.ctx_used = int(0.9 * 4096)
     session.history = [("front pads?", "Pads: replace both sides"), ("caliper bolts?", "Torque: 200 Nm")]
-    old_agent = object()
-    session.agent = old_agent
+    old = [{"role": "user", "content": "front pads?"}, {"role": "assistant", "content": "Pads: replace both sides"}]
+    session.messages = list(old)
     evs = list(core.ask("and the guide pins?", session, structured=True))
     assert evs[0].kind == "step" and "summarised" in evs[0].text
-    assert session.agent is not old_agent and session.summary
+    # the old history is dropped; the new one starts from the summary
+    assert session.summary and session.messages[0]["content"].startswith("Earlier in this chat (summary)")
+    assert session.messages[:2] != old
     assert "Earlier in this chat (summary)" in "".join(m.seen) and "caliper bolts?" in "".join(m.seen)
     assert any(e.kind == "answer" for e in evs)
 
@@ -111,6 +113,8 @@ def test_token_count_comes_from_ollama(tmp_home, lib_with_sample, fake_ollama_ur
     s = app.replace(app.Settings(), provider="ollama", ollama_url=fake_ollama_url, thorough_model="qwen3:8b",
                     quick_model="qwen3:8b", roles_set=True)
     model = app.build_model(s, "quick", fake_ollama_url, can_think=False)
-    agent = app.build_agent(lib_with_sample, model)
-    agent.run("torque?")
-    assert app.last_tokens(agent) == 15  # the fake's prompt_eval_count 10 + eval_count 5
+    evs = list(app.build_agent(lib_with_sample).run(model, [{"role": "user", "content": "torque?"}]))
+    use = [e.data for e in evs if e.kind == "usage"]
+    assert use and use[0]["tokens_in"] + use[0]["tokens_out"] == 15  # the fake's prompt_eval_count 10 + eval_count 5
+    stats = next(e.data for e in evs if e.kind == "stats")
+    assert stats["tokens_in"] + stats["tokens_out"] == 15 * stats["requests"]

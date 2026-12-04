@@ -222,7 +222,7 @@ def test_internals_with_library(fake, lib_with_sample):
     assert res["render_ms_median"] >= 0 and res["figure_ms_median"] >= 0
     assert res["ingest_owner_pages_per_s"] > 0 and res["embed_chunks_per_s"] > 0
     ar = res["agent_run"]
-    assert set(ar["tools_ms"]) >= {"search_manuals", "read_page"} and ar["loop_overhead_ms"] >= 0
+    assert set(ar["tools_ms"]) >= {"search", "read_page"} and ar["loop_overhead_ms"] >= 0
 
 
 def test_app_answer_through_the_agent(fake, lib_with_sample):

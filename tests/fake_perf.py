@@ -100,7 +100,7 @@ class FakePerf:
 
             def _chat(self, b: dict):
                 m = b.get("model", "")
-                if b.get("stream") is False:  # the app's own agent path (LiteLLM, non-streamed): answer at once
+                if b.get("stream") is False:  # a non-streamed request: answer at once
                     answer = json.dumps({"kind": "how", "title": "Front brake pads", "intro": "Replace both sides.",
                                          "steps": [{"title": "Lift", "text": "Lift the car (sample.pdf, p.1)."}]})
                     return self._json({"model": m, "done": True, "done_reason": "stop", "message": {

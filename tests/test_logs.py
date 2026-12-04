@@ -314,43 +314,45 @@ def test_clean_keeps_numbers_and_describes_images():
 
 
 # ---- what reports into it ----
-def test_model_requests_go_to_the_models_log(tel, tmp_path, monkeypatch):
-    from smolagents.models import ChatMessage, TokenUsage
+class _Reply(app.Backend):
+    """A backend that streams one fixed reply (or raises)."""
 
+    def __init__(self, text="", exc=None):
+        super().__init__()
+        self.text, self.exc = text, exc
+
+    def _stream(self, model, messages, tools, think, fmt, options, stop):
+        if self.exc:
+            raise self.exc
+        yield app.Delta("content", self.text)
+        yield app.Delta("done", usage={"tokens_in": 900, "tokens_out": 45}, timings={"ttft_s": 0.25, "total_s": 1.5})
+
+
+def test_model_requests_go_to_the_models_log(tel, tmp_path, monkeypatch):
     folder = _start(tel, tmp_path, models="normal")
-    monkeypatch.setattr(app.LiteLLMModel, "generate", lambda self, *a, **k: ChatMessage(
-        role="assistant", content="Torque the bolts to 20 Nm. " * 60, token_usage=TokenUsage(900, 45)))
-    m = app.LoggedLiteLLMModel(model_id="ollama_chat/qwen3:8b", api_base="http://x", log_model="qwen3:8b",
-                               log_role="quick", num_ctx=8192)
+    m = app.ChatModel(_Reply("Torque the bolts to 20 Nm. " * 60), "qwen3:8b", role="quick", options={"num_ctx": 8192})
     with tel.context(chat="c1", purpose="answer"):
-        m.generate([{"role": "user", "content": [{"type": "text", "text": "torque?"}]}])
+        m.complete("torque?")
     r = _lines(folder, "models")[-1]
     d = r["data"]
     assert r["cat"] == "request" and d["model"] == "qwen3:8b" and d["role"] == "quick" and d["chat"] == "c1"
     assert d["tokens_in"] == 900 and d["tokens_out"] == 45 and d["options"]["num_ctx"] == 8192
+    assert d["ttft_s"] == 0.25  # Stage 2 backends add time to first token
     assert "messages" not in d and len(d["reply_preview"]) < 700  # Normal: a preview, no prompt
     tel.levels["models"] = "detailed"
-    m.generate([{"role": "user", "content": [{"type": "text", "text": "torque?"}]}])
+    m.complete("torque?")
     d = _lines(folder, "models")[-1]["data"]
     assert d["messages"] == [{"role": "user", "content": "torque?"}] and d["reply"].count("20 Nm") == 60
-
-    def fail(self, *a, **k):
-        raise ConnectionError(f"refused; key {KEY}")
-
-    monkeypatch.setattr(app.LiteLLMModel, "generate", fail)
+    bad = app.ChatModel(_Reply(exc=ConnectionError(f"refused; key {KEY}")), "qwen3:8b")
     with pytest.raises(ConnectionError):
-        m.generate([{"role": "user", "content": "x"}])
+        bad.complete("x")
     r = _lines(folder, "models")[-1]
     assert r["lvl"] == "error" and "Traceback" in r["data"]["traceback"] and KEY not in json.dumps(r)
 
 
 def test_no_log_level_means_no_overhead(tel, tmp_path, monkeypatch):
-    from smolagents.models import ChatMessage
-
     folder = _start(tel, tmp_path, models="off")
-    monkeypatch.setattr(app.LiteLLMModel, "generate", lambda self, *a, **k: ChatMessage(role="assistant", content="ok"))
-    m = app.LoggedLiteLLMModel(model_id="ollama_chat/x", api_base="http://x")
-    assert m.generate([]).content == "ok"
+    assert app.ChatModel(_Reply("ok"), "x").complete("q") == "ok"
     assert (folder / "models.jsonl").read_text() == ""
 
 

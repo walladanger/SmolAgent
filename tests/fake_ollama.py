@@ -97,12 +97,11 @@ class Handler(BaseHTTPRequestHandler):
                 out["load_duration"] = MODELS[name].get("load_ns", 1_000_000_000)
             return self._json(out)
         if self.path == "/api/chat":
-            # Always answer with a final_answer tool call, the way Ollama reports tool calls.
+            # Always answer straight away in plain content: the app's own loop ends on a reply with no tool calls.
             self._body()
             return self._json({
                 "model": "fake", "created_at": "2026-01-01T00:00:00Z", "done": True, "done_reason": "stop",
-                "message": {"role": "assistant", "content": "", "tool_calls": [
-                    {"function": {"name": "final_answer", "arguments": {"answer": CHAT_ANSWER}}}]},
+                "message": {"role": "assistant", "content": CHAT_ANSWER},
                 "prompt_eval_count": 10, "eval_count": 5})
         if self.path == "/api/show":
             name = self._name()

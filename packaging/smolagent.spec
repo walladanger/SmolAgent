@@ -8,9 +8,7 @@ ROOT = Path(SPECPATH).parent  # SPECPATH = packaging/
 WIN = sys.platform == "win32"
 
 datas = []
-# smolagents: its prompt templates (smolagents/prompts/*.yaml, a data-only folder with no __init__.py) are
-# loaded at agent creation via importlib.resources; static analysis can't see them.
-for pkg in ("rapidocr_onnxruntime", "fastembed", "smolagents", "docx"):  # docx: the blank Word template
+for pkg in ("rapidocr_onnxruntime", "fastembed", "docx"):  # docx: the blank Word template
     datas += collect_data_files(pkg)
 datas += [
     (str(ROOT / "packaging" / "models"), "models"),
@@ -19,15 +17,13 @@ datas += [
 ]
 
 hiddenimports = []
-for pkg in ("smolagents", "keyring.backends"):
+for pkg in ("keyring.backends",):
     hiddenimports += collect_submodules(pkg)
 hiddenimports += ["webview", "docx", "openpyxl"]  # docx, openpyxl: Settings → Logs exports (imported on use)
 binaries = []
-# litellm imports most of its submodules lazily/dynamically, and tiktoken finds its encodings through the
-# tiktoken_ext namespace plugin; PyInstaller's static analysis sees neither, so collect them whole.
-# (tokenizers and jinja2 are already picked up by PyInstaller's hooks/analysis: the frozen --selftest passes.)
 # sqlite_vec loads its vec0 extension (a DLL next to its __init__) with SQLite's load_extension: collect it.
-for pkg in ("litellm", "tiktoken", "tiktoken_ext", "sqlite_vec"):
+# (Stage 2 removed smolagents and LiteLLM: every model call goes through app.py's own backends.)
+for pkg in ("sqlite_vec",):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

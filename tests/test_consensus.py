@@ -3,7 +3,7 @@ import json
 
 import pymupdf as fitz
 import pytest
-from smolagents import ChatMessage
+from conftest import ChatMessage  # noqa: E402
 
 import app
 from conftest import ScriptedModel, _call

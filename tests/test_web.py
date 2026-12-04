@@ -7,7 +7,7 @@ import requests
 
 import app
 from conftest import ScriptedModel
-from smolagents import ChatMessage
+from conftest import ChatMessage  # noqa: E402
 
 DATA = {"kind": "howto", "title": "Front brake pads, replacing", "sources": [{"file": "sample.pdf", "page": 1}],
         "steps": [{"title": "Undo the guide pins", "text": "Undo both guide pins.", "chips": ["30 Nm on refit"], "detail": []},

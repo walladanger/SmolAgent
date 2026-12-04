@@ -67,8 +67,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Direct dependencies and their licenses (their transitive dependencies carry
 their own licenses, mostly MIT, BSD and Apache-2.0):
 
-  smolagents                 Apache-2.0
-  litellm                    MIT
   fastembed                  Apache-2.0
   onnxruntime                MIT
   rapidocr-onnxruntime       Apache-2.0

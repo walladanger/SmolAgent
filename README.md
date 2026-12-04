@@ -1,7 +1,7 @@
 # SmolAgent
 
 Local desktop app that answers car-repair questions from your own PDF workshop manuals (text and OCR'd
-diagrams) with Hugging Face smolagents. It runs its own hidden Ollama engine, so nothing leaves your PC unless
+diagrams) with its own agent loop and a knowledge-store database. It runs its own hidden Ollama engine, so nothing leaves your PC unless
 you pick a cloud model for a role or turn on the web extras.
 
 ## Install

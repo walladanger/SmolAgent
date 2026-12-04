@@ -61,10 +61,15 @@ def test_search_tool_shows_tier_and_evidence_id(lib):
 
 
 def test_agent_has_store_tools_and_aliases_still_work(lib):
-    ag = app.build_agent(lib, ScriptedModel())
-    assert {"search_manuals", "read_page", "list_manuals", "open", "get_spec", "get_table"} <= set(ag.tools)
-    m = ScriptedModel(answer="Loosen guide bolts (sample.pdf, p.1)")  # v0.3 tool names still answer
-    assert "sample.pdf, p.1" in str(app.build_agent(lib, m).run("how to remove caliper"))
+    ag = app.build_agent(lib)
+    assert {"search", "read_page", "list_sources", "open", "get_spec", "get_table"} <= set(ag.tools)
+    assert {"search_manuals", "list_manuals"} <= set(ag.alias)
+    m = ScriptedModel(answer="Loosen guide bolts (sample.pdf, p.1)")
+    m.script = [("search_manuals", {"query": "caliper"}), ("read_page", {"file": "sample.pdf", "page": 1}),
+                ("final_answer", {"answer": "Loosen guide bolts (sample.pdf, p.1)"})]  # v0.3 tool names still answer
+    evs = list(ag.run(m, [{"role": "user", "content": "how to remove caliper"}]))
+    assert [e.text for e in evs if e.kind == "tool_start"] == ["search_manuals", "read_page"]
+    assert evs[-1].kind == "answer" and "sample.pdf, p.1" in evs[-1].text
 
 
 def test_open_counts_as_reading_the_page(tmp_path, monkeypatch, embedder, _sample_pdf):
