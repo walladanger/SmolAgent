@@ -893,3 +893,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 3 | (this commit) | Monitor donuts second pass: example style with labels, default CPU/RAM/GPU load/VRAM per card, all percentages, green→red gradient, exponential glow above 25 %, in-place updates; state icon (red idle, orange loaded, green working with eased speed and glow) replaces the status dot. |
 | 2026-12-04 | 3 | (this commit) | Monitor glow third pass: reach capped after 40 % of the strength, then a solid same-colour band thickens the ring (≤ 2.5 px out, 1 px in). |
 | 2026-12-04 | 3 | (this commit) | Owner: leave the donut glow out for now. Glow and solid-band code removed (V4.12/V4.13 had it); colour gradient, labels, percentages and smooth updates stay. |
+| 2026-12-04 | 3 | (this commit) | Donut colour: green holds longer, red comes later (hue = 120 × (1 − (p/100)^1.9)). |

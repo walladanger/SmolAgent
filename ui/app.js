@@ -303,7 +303,10 @@ const askBox=(title,text,value,ok='OK')=>new Promise(res=>{const d=$('#askD');if
 // ---- the monitor pill (top right) and its panel: donuts with the number inside, verbose detail below ----
 const MON={hist:[],last:null,since:0,active:false};
 // Donut colour: green at 0, sliding smoothly through yellow and orange to red at 100 (owner, 2026-12-04).
-const heatH=p=>120*(1-Math.max(0,Math.min(100,p||0))/100);
+// The colour moves along a curve, not a straight line: green holds through the low and middle range and the turn
+// to red comes late (owner, 2026-12-04: "increase the length the green shows"). HEAT_CURVE = 1 would be linear.
+const HEAT_CURVE=1.9;
+const heatH=p=>120*(1-Math.pow(Math.max(0,Math.min(100,p||0))/100,HEAT_CURVE));
 const heat=p=>`hsl(${heatH(p).toFixed(1)} 72% ${(43-5*Math.sin(Math.PI*Math.max(0,Math.min(100,p||0))/100)).toFixed(1)}%)`;
 // A donut in the style of the owner's example: grey track, a solid band, the percentage inside (RAM and VRAM
 // too: used of the total; the GB are in the tooltip). o.cap puts a label under it.
