@@ -773,6 +773,368 @@ class Library:
             }
 
 
+# ===== STORE =====
+# The knowledge store (roadmap v0.4 Stage 7, spec docs/superpowers/specs/2026-12-01-knowledge-store-design.md):
+# one SQLite file (carlib.db, WAL) holds every kind of car knowledge, and a content-addressed media folder holds
+# the renders, figure crops and (later) video. Everything is extracted at import; question time only reads.
+
+STORE_SCHEMA_VERSION = 1
+STORE_FILE = "carlib.db"
+SOURCE_TIERS = ("manual", "owner_data", "calculation", "datasheet", "technical_reference", "forum", "assumption")
+
+_STORE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS media(
+    sha256 TEXT PRIMARY KEY, root TEXT NOT NULL CHECK(root IN ('local','bulk')), ext TEXT NOT NULL, mime TEXT,
+    kind TEXT, bytes INTEGER, width INTEGER, height INTEGER, duration_ms INTEGER, added_at TEXT);
+CREATE TABLE IF NOT EXISTS owners(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, channel TEXT, url TEXT, tier TEXT NOT NULL DEFAULT 'technical_reference',
+    note TEXT);
+CREATE TABLE IF NOT EXISTS consents(
+    id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES owners(id), granted_at TEXT NOT NULL,
+    scope TEXT NOT NULL, evidence_sha256 TEXT REFERENCES media(sha256), recorded_at TEXT, revoked_at TEXT, note TEXT);
+CREATE TABLE IF NOT EXISTS sources(
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('manual','video','diag_pack','note')),
+    key TEXT NOT NULL UNIQUE,            -- manuals: the PDF's path relative to the library folder ("sub/b.pdf")
+    title TEXT, owner_id INTEGER REFERENCES owners(id), tier TEXT NOT NULL DEFAULT 'manual',
+    origin TEXT,                         -- file path or URL it was imported from
+    sha256 TEXT, mtime REAL, pages INTEGER, consent_id INTEGER REFERENCES consents(id), published_at TEXT,
+    added_at TEXT, indexed_at TEXT, status TEXT NOT NULL DEFAULT 'ok', meta_json TEXT);
+CREATE INDEX IF NOT EXISTS sources_sha ON sources(sha256);
+CREATE TABLE IF NOT EXISTS fitments(
+    id INTEGER PRIMARY KEY, target TEXT NOT NULL, target_id INTEGER NOT NULL, make TEXT, model TEXT,
+    model_code TEXT, year_from INTEGER, year_to INTEGER, engine TEXT, gearbox TEXT, market TEXT);
+CREATE INDEX IF NOT EXISTS fitments_target ON fitments(target, target_id);
+
+CREATE TABLE IF NOT EXISTS pages(
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE, page INTEGER NOT NULL,
+    label TEXT, text TEXT NOT NULL, diagram_text TEXT NOT NULL, has_images INTEGER NOT NULL,
+    render_sha TEXT REFERENCES media(sha256), title TEXT, meta_json TEXT, lines_json TEXT,
+    PRIMARY KEY(source_id, page));
+CREATE TABLE IF NOT EXISTS sections(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    parent_id INTEGER, level INTEGER NOT NULL, title TEXT NOT NULL, page_from INTEGER, page_to INTEGER);
+CREATE INDEX IF NOT EXISTS sections_source ON sections(source_id, page_from);
+CREATE TABLE IF NOT EXISTS figures(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    page INTEGER NOT NULL, idx INTEGER NOT NULL, x REAL, y REAL, w REAL, h REAL, code TEXT,
+    crop_sha TEXT REFERENCES media(sha256), title TEXT);
+CREATE INDEX IF NOT EXISTS figures_page ON figures(source_id, page);
+CREATE TABLE IF NOT EXISTS legend_items(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    page INTEGER NOT NULL, figure_id INTEGER REFERENCES figures(id) ON DELETE CASCADE, item TEXT NOT NULL,
+    part TEXT NOT NULL, part_code TEXT, lines TEXT, notes_json TEXT, torque_nm REAL);
+CREATE INDEX IF NOT EXISTS legend_page ON legend_items(source_id, page);
+CREATE TABLE IF NOT EXISTS specs(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    page INTEGER NOT NULL, section_id INTEGER, figure_id INTEGER, item TEXT, part TEXT, part_code TEXT,
+    value TEXT NOT NULL, value_num REAL, unit TEXT, notes TEXT,
+    method TEXT CHECK(method IN ('legend','table','text')), checked INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS specs_source ON specs(source_id, page);
+CREATE TABLE IF NOT EXISTS tables_(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    page INTEGER NOT NULL, idx INTEGER NOT NULL, x REAL, y REAL, w REAL, h REAL, rows_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS procedures(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    section_id INTEGER, title TEXT NOT NULL, page_from INTEGER, page_to INTEGER);
+CREATE TABLE IF NOT EXISTS steps(
+    id INTEGER PRIMARY KEY, procedure_id INTEGER NOT NULL REFERENCES procedures(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL, text TEXT NOT NULL, page INTEGER, figure_id INTEGER, refs_json TEXT);
+
+CREATE TABLE IF NOT EXISTS chunks(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, page INTEGER, segment_id INTEGER, section_id INTEGER, chunk_idx INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL, emb BLOB);
+CREATE INDEX IF NOT EXISTS chunks_source ON chunks(source_id, page);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    text, content='chunks', content_rowid='id', tokenize="unicode61 remove_diacritics 2");
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text); END;
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text); END;
+CREATE TABLE IF NOT EXISTS codes(
+    code TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, target_id INTEGER NOT NULL, source_id INTEGER);
+CREATE INDEX IF NOT EXISTS codes_code ON codes(code);
+CREATE INDEX IF NOT EXISTS codes_source ON codes(source_id);
+
+CREATE TABLE IF NOT EXISTS segments(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, transcript TEXT, caption TEXT,
+    keyframe_sha TEXT REFERENCES media(sha256));
+CREATE TABLE IF NOT EXISTS sentences(
+    id INTEGER PRIMARY KEY, segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, text TEXT NOT NULL, emb BLOB);
+CREATE TABLE IF NOT EXISTS scene_cuts(
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE, at_ms INTEGER NOT NULL,
+    PRIMARY KEY(source_id, at_ms));
+CREATE TABLE IF NOT EXISTS links(
+    id INTEGER PRIMARY KEY, segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+    manual_source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE, section_id INTEGER, page INTEGER,
+    score REAL, cue_ms INTEGER, end_ms INTEGER,
+    status TEXT NOT NULL DEFAULT 'auto' CHECK(status IN ('auto','confirmed','rejected')));
+
+CREATE TABLE IF NOT EXISTS dtc(source_id INTEGER, make TEXT, code TEXT NOT NULL, text TEXT);
+CREATE INDEX IF NOT EXISTS dtc_code ON dtc(code, make);
+CREATE TABLE IF NOT EXISTS obd_dtc(source_id INTEGER, code TEXT NOT NULL, text TEXT);
+CREATE TABLE IF NOT EXISTS dtc_detail(
+    id INTEGER PRIMARY KEY, source_id INTEGER, make TEXT, code TEXT NOT NULL, system TEXT, model_year TEXT,
+    engine TEXT, grp TEXT, text TEXT, monitor TEXT, criteria TEXT, threshold TEXT, enable TEXT, time TEXT,
+    mil TEXT, procedure TEXT, ref TEXT);
+CREATE INDEX IF NOT EXISTS dtc_detail_code ON dtc_detail(code, make);
+CREATE TABLE IF NOT EXISTS diag_models(source_id INTEGER, make TEXT, code TEXT, name TEXT, year_from INTEGER,
+    brand TEXT);
+CREATE TABLE IF NOT EXISTS adaptation(id INTEGER PRIMARY KEY, source_id INTEGER, make TEXT, ref TEXT, name TEXT,
+    uses TEXT);
+CREATE TABLE IF NOT EXISTS actuator(id INTEGER PRIMARY KEY, source_id INTEGER, make TEXT, ref TEXT, name TEXT,
+    uses TEXT);
+CREATE TABLE IF NOT EXISTS basic_setting(id INTEGER PRIMARY KEY, source_id INTEGER, make TEXT, ref TEXT, name TEXT,
+    uses TEXT);
+CREATE TABLE IF NOT EXISTS coding(id INTEGER PRIMARY KEY, source_id INTEGER, make TEXT, param TEXT, bit TEXT);
+CREATE TABLE IF NOT EXISTS coding_values(id INTEGER PRIMARY KEY, source_id INTEGER, make TEXT, param TEXT, bit TEXT,
+    byte TEXT, value TEXT);
+CREATE TABLE IF NOT EXISTS formulas(source_id INTEGER, make TEXT, tag TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS strings(source_id INTEGER, make TEXT, tag TEXT, text TEXT);
+CREATE INDEX IF NOT EXISTS strings_tag ON strings(tag, make);
+CREATE TABLE IF NOT EXISTS service_procs(
+    id INTEGER PRIMARY KEY, source_id INTEGER, make TEXT, slot TEXT, title TEXT, module_json TEXT, steps_json TEXT,
+    requires_json TEXT, warning TEXT, models_json TEXT, verified INTEGER, ref TEXT);
+CREATE TABLE IF NOT EXISTS pack_rows(source_id INTEGER NOT NULL, key TEXT NOT NULL, make TEXT, idx INTEGER NOT NULL,
+    json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS pack_rows_key ON pack_rows(source_id, key, idx);
+CREATE VIRTUAL TABLE IF NOT EXISTS diag_fts USING fts5(
+    kind UNINDEXED, make UNINDEXED, ref UNINDEXED, text, tokenize="unicode61 remove_diacritics 2");
+
+CREATE TABLE IF NOT EXISTS cars(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, vin TEXT, make TEXT, model TEXT, model_code TEXT, year INTEGER,
+    engine TEXT, gearbox TEXT, notes TEXT);
+CREATE TABLE IF NOT EXISTS car_events(
+    id INTEGER PRIMARY KEY, car_id INTEGER NOT NULL REFERENCES cars(id) ON DELETE CASCADE, at TEXT NOT NULL,
+    kind TEXT NOT NULL, module TEXT, payload_json TEXT, actor TEXT);
+
+CREATE TRIGGER IF NOT EXISTS sources_video_needs_consent BEFORE INSERT ON sources
+WHEN NEW.kind = 'video' AND (NEW.owner_id IS NULL OR NEW.consent_id IS NULL)
+BEGIN SELECT RAISE(ABORT, 'a video source needs an owner and a permission record'); END;
+CREATE TRIGGER IF NOT EXISTS sources_video_keeps_consent BEFORE UPDATE OF kind, owner_id, consent_id ON sources
+WHEN NEW.kind = 'video' AND (NEW.owner_id IS NULL OR NEW.consent_id IS NULL)
+BEGIN SELECT RAISE(ABORT, 'a video source needs an owner and a permission record'); END;
+"""
+
+
+class StoreLocationError(Exception):
+    """The library folder can't hold the database (a network drive or a cloud-synced folder)."""
+
+
+def _load_vec(conn: sqlite3.Connection) -> bool:
+    """Load the sqlite-vec extension into `conn`. False when it's missing or the build can't load extensions:
+    search then falls back to numpy over the stored embeddings (read in batches)."""
+    try:
+        import sqlite_vec
+
+        conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(conn)
+        finally:
+            conn.enable_load_extension(False)
+        conn.execute("SELECT vec_version()").fetchone()
+        return True
+    except Exception:
+        return False
+
+
+def vec_loaded(conn: sqlite3.Connection) -> bool:
+    try:
+        conn.execute("SELECT vec_version()").fetchone()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _vec_table_exists(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='chunks_vec'").fetchone() is not None
+
+
+def sync_vectors(conn: sqlite3.Connection, batch: int = 4096) -> int:
+    """Make chunks_vec hold exactly the chunks' embeddings (it's derived data). Needed after the store was
+    written by a build without the extension. Returns the number of vectors written. Caller holds any lock."""
+    if not vec_loaded(conn):
+        return 0
+    conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(embedding float[{EMBED_DIM}])")
+    n_vec = conn.execute("SELECT COUNT(*) FROM chunks_vec").fetchone()[0]
+    n_emb = conn.execute("SELECT COUNT(*) FROM chunks WHERE emb IS NOT NULL").fetchone()[0]
+    if n_vec == n_emb and conn.execute(
+            "SELECT COALESCE(MAX(id),0) FROM chunks WHERE emb IS NOT NULL").fetchone()[0] == conn.execute(
+            "SELECT COALESCE(MAX(rowid),0) FROM chunks_vec").fetchone()[0]:
+        return 0
+    conn.execute("BEGIN")
+    try:
+        conn.execute("DELETE FROM chunks_vec")
+        written, last = 0, 0
+        while True:
+            rows = conn.execute("SELECT id, emb FROM chunks WHERE id>? AND emb IS NOT NULL ORDER BY id LIMIT ?",
+                                (last, batch)).fetchall()
+            if not rows:
+                break
+            conn.executemany("INSERT INTO chunks_vec(rowid, embedding) VALUES(?,?)", rows)
+            written += len(rows)
+            last = rows[-1][0]
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return written
+
+
+def open_store(path: Path) -> sqlite3.Connection:
+    """Open (and create or upgrade) the knowledge store at `path`: WAL, foreign keys on, every schema-v1 table,
+    FTS5 indexes kept in step with `chunks` by triggers, and the vector table when sqlite-vec loads.
+    Reopening is a no-op. Autocommit mode: callers BEGIN/COMMIT their own transactions."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=30000")
+        has_vec = _load_vec(conn)
+        conn.executescript(_STORE_SCHEMA)
+        got = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        version = int(got.get("schema_version") or STORE_SCHEMA_VERSION)
+        if version > STORE_SCHEMA_VERSION:
+            raise StoreLocationError(f"{path} was made by a newer SmolAgent (store schema {version}); "
+                                     f"this one reads schema {STORE_SCHEMA_VERSION}.")
+        now = datetime.now(timezone.utc).isoformat()
+        for k, v in (("schema_version", str(STORE_SCHEMA_VERSION)), ("embed_model", EMBED_MODEL),
+                     ("embed_dim", str(EMBED_DIM)), ("created_at", now)):
+            conn.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", (k, v))
+        if has_vec:
+            sync_vectors(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def is_network_path(p: Path) -> bool:
+    """True when `p` is on a network share (UNC path, mapped network drive, NFS/SMB mount). SQLite must not be
+    written over SMB: its file locking there is unreliable."""
+    s = str(p)
+    if s.startswith(("\\\\", "//")):
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            drive = os.path.splitdrive(os.path.abspath(s))[0]
+            if drive:
+                return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4  # DRIVE_REMOTE
+        except Exception:
+            return False
+        return False
+    try:
+        real = os.path.realpath(s)
+        best, fstype = "", ""
+        with open("/proc/mounts", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and (real == parts[1] or real.startswith(parts[1].rstrip("/") + "/")):
+                    if len(parts[1]) > len(best):
+                        best, fstype = parts[1], parts[2]
+        return fstype in {"nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "9p", "afs"}
+    except OSError:
+        return False
+
+
+def is_synced_path(p: Path) -> bool:
+    """True when `p` sits inside a OneDrive (or similar) synced folder: the sync client rewrites the database's
+    files behind SQLite's back."""
+    real = os.path.normcase(os.path.realpath(str(p)))
+    for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        root = os.environ.get(var)
+        if root:
+            r = os.path.normcase(os.path.realpath(root))
+            if real == r or real.startswith(r.rstrip("\\/") + os.sep):
+                return True
+    return False
+
+
+def check_store_location(folder: Path) -> None:
+    """Raise StoreLocationError, before anything is created, when `folder` can't hold the database."""
+    if is_network_path(folder):
+        raise StoreLocationError(
+            f"The library folder {folder} is on a network drive. The database can't be written there safely "
+            "(file locking over a network share is unreliable). Pick a folder on this PC; videos may live on "
+            "the NAS (Video folder).")
+    if is_synced_path(folder):
+        raise StoreLocationError(
+            f"The library folder {folder} is inside OneDrive. The sync client changes the database's files "
+            "while SmolAgent has them open. Pick a folder outside OneDrive.")
+
+
+_MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "mp4": "video/mp4",
+         "pdf": "application/pdf", "txt": "text/plain", "json": "application/json"}
+
+
+class MediaStore:
+    """Content-addressed files: <root>/<sha256[:2]>/<sha256>.<ext>. Same bytes, same file. The `local` root
+    holds small hot files (renders, crops, keyframes); `bulk` holds video originals (may be a NAS folder)."""
+
+    def __init__(self, local: Path, bulk: Path | None = None) -> None:
+        self.roots = {"local": Path(local), "bulk": Path(bulk) if bulk else Path(local)}
+
+    def _target(self, root: str, sha: str, ext: str) -> Path:
+        return self.roots[root] / sha[:2] / f"{sha}.{ext}"
+
+    def _record(self, conn, sha: str, root: str, ext: str, kind: str, size: int, width=None, height=None,
+                duration_ms=None) -> None:
+        conn.execute("INSERT OR IGNORE INTO media(sha256, root, ext, mime, kind, bytes, width, height, duration_ms, "
+                     "added_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (sha, root, ext, _MIME.get(ext, "application/octet-stream"), kind, size, width, height,
+                      duration_ms, datetime.now(timezone.utc).isoformat()))
+
+    def put(self, data: bytes, ext: str, kind: str, conn: sqlite3.Connection | None = None, root: str = "local",
+            width: int | None = None, height: int | None = None) -> str:
+        """Store `data` (if not there yet) and record it in `media` when `conn` is given. Returns its sha256."""
+        ext = ext.lower().lstrip(".")
+        sha = hashlib.sha256(data).hexdigest()
+        out = self._target(root, sha, ext)
+        if not out.exists():
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, out)
+        if conn is not None:
+            self._record(conn, sha, root, ext, kind, len(data), width, height)
+        return sha
+
+    def put_file(self, path: Path, ext: str, kind: str, conn: sqlite3.Connection | None = None,
+                 root: str = "bulk", duration_ms: int | None = None) -> str:
+        """Copy a (possibly large) file in by hash, streaming. Returns its sha256."""
+        ext = ext.lower().lstrip(".")
+        sha = _sha256(Path(path))
+        out = self._target(root, sha, ext)
+        if not out.exists():
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            shutil.copyfile(path, tmp)
+            os.replace(tmp, out)
+        if conn is not None:
+            self._record(conn, sha, root, ext, kind, out.stat().st_size, duration_ms=duration_ms)
+        return sha
+
+    def path(self, sha: str, conn: sqlite3.Connection) -> Path:
+        r = conn.execute("SELECT root, ext FROM media WHERE sha256=?", (sha,)).fetchone()
+        if r is None:
+            raise KeyError(sha)
+        return self._target(r[0], sha, r[1])
+
+    def read(self, sha: str, conn: sqlite3.Connection) -> bytes:
+        return self.path(sha, conn).read_bytes()
+
+
 # ===== AGENT =====
 import keyring  # noqa: E402
 import requests  # noqa: E402
