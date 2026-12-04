@@ -3729,8 +3729,9 @@ class BackendStopped(Exception):
 
 
 def _abort_response(r) -> None:
-    """Cut a streamed response from another thread: shut its socket down (a blocked read returns at once on
-    Windows and Linux), then close it. Best effort: test fakes have no socket."""
+    """Cut a streamed response from another thread: shut its socket down and close it (on Linux a blocked read
+    returns at once; on Windows it may not, which is why reads after Stop never wait on it, see _StopLines),
+    then close the response. Best effort: test fakes have no socket."""
     raw = getattr(r, "raw", None)
     for path in (("_fp", "fp", "raw", "_sock"), ("_connection", "sock")):
         o = raw
@@ -3739,32 +3740,88 @@ def _abort_response(r) -> None:
         if o is not None and hasattr(o, "shutdown"):
             with contextlib.suppress(OSError):
                 o.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                o.close()
     with contextlib.suppress(Exception):
         r.close()
 
 
+class _ReadFailed:
+    def __init__(self, e: BaseException) -> None:
+        self.e = e
+
+
+class _StopLines:
+    """A streamed response whose iter_lines() honours Stop at once on every OS: the lines are read on a helper
+    thread and handed over through a queue, so the reader may stay blocked in the socket (Windows) while the
+    answer has already ended. Everything else is the response itself."""
+    _END = object()
+
+    def __init__(self, r, stop: threading.Event) -> None:
+        self._r, self._stop = r, stop
+
+    def __getattr__(self, name: str):
+        return getattr(self._r, name)
+
+    def iter_lines(self, *args, **kw) -> Iterator:
+        q: queue.Queue = queue.Queue()
+
+        def read() -> None:
+            try:
+                for line in self._r.iter_lines(*args, **kw):
+                    q.put(line)
+                    if self._stop.is_set():
+                        break
+            except BaseException as e:  # noqa: BLE001 - handed to the reading generator
+                q.put(_ReadFailed(e))
+            finally:
+                q.put(self._END)
+
+        threading.Thread(target=read, name="stream-read", daemon=True).start()
+        while not self._stop.is_set():
+            try:
+                item = q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is self._END:
+                return
+            if isinstance(item, _ReadFailed):
+                if self._stop.is_set():
+                    return
+                raise item.e
+            yield item
+
+
 @contextlib.contextmanager
 def _stream_guard(r, stop: threading.Event | None):
-    """`with contextlib.closing(r)` that also honours Stop (Stage 3: Stop within 1 s): a watcher cuts the stream
-    as soon as Stop is pressed, even while the server is still silent, and the read error that follows is
-    swallowed. Without a stop event it is plain closing()."""
+    """`with contextlib.closing(r)` that also honours Stop (Stage 3: Stop within 1 s): lines come through
+    _StopLines, a watcher cuts the connection as soon as Stop is pressed (so the engine stops generating), and
+    the read error that follows is swallowed. After Stop the response is closed on a helper thread, because on
+    Windows close() can wait for the blocked read. Without a stop event it is plain closing()."""
+    if stop is None:
+        with contextlib.closing(r):
+            yield r
+        return
     done = threading.Event()
-    if stop is not None:
-        def watch() -> None:
-            while not done.wait(0.05):
-                if stop.is_set():
-                    _abort_response(r)
-                    return
-        threading.Thread(target=watch, name="stream-stop", daemon=True).start()
+
+    def watch() -> None:
+        while not done.wait(0.05):
+            if stop.is_set():
+                _abort_response(r)
+                return
+    threading.Thread(target=watch, name="stream-stop", daemon=True).start()
     try:
-        yield r
+        yield _StopLines(r, stop)
     except Exception:
-        if stop is None or not stop.is_set():
+        if not stop.is_set():
             raise
     finally:
         done.set()
-        with contextlib.suppress(Exception):
-            r.close()
+        if stop.is_set():
+            threading.Thread(target=_abort_response, args=(r,), name="stream-close", daemon=True).start()
+        else:
+            with contextlib.suppress(Exception):
+                r.close()
 
 
 def _err_text(r) -> str:
@@ -3903,7 +3960,7 @@ class OllamaBackend(Backend):
                 raise
         ttft = None
         calls: list[dict] = []
-        with _stream_guard(r, stop):
+        with _stream_guard(r, stop) as r:
             for line in r.iter_lines():
                 if stop is not None and stop.is_set():
                     return
@@ -4004,7 +4061,7 @@ class OpenAIBackend(Backend):
         acc: dict[int, dict] = {}
         r = self._request(self.base + "/v1/chat/completions", body, {"Authorization": f"Bearer {self.key}"},
                           CLOUD_TIMEOUT_S, stop=stop)
-        with _stream_guard(r, stop):
+        with _stream_guard(r, stop) as r:
             for ev in _sse(r):
                 if stop is not None and stop.is_set():
                     return
@@ -4099,7 +4156,7 @@ class AnthropicBackend(Backend):
         blocks: dict[int, dict] = {}
         r = self._request(self.base + "/v1/messages", body, {"x-api-key": self.key, "anthropic-version": "2023-06-01"},
                           CLOUD_TIMEOUT_S, stop=stop)
-        with _stream_guard(r, stop):
+        with _stream_guard(r, stop) as r:
             for ev in _sse(r):
                 if stop is not None and stop.is_set():
                     return
@@ -4203,7 +4260,7 @@ class GeminiBackend(Backend):
         calls: list[dict] = []
         r = self._request(f"{self.base}/v1beta/models/{model}:streamGenerateContent?alt=sse", body,
                           {"x-goog-api-key": self.key}, CLOUD_TIMEOUT_S, stop=stop)
-        with _stream_guard(r, stop):
+        with _stream_guard(r, stop) as r:
             for ev in _sse(r):
                 if stop is not None and stop.is_set():
                     return

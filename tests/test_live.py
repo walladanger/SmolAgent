@@ -180,6 +180,62 @@ def test_backend_stop_within_one_second(monkeypatch, silent, gap, stop_at):
         eng.close()
 
 
+class _WindowsLikeResponse:
+    """A stream as Windows can behave: once blocked, the read ignores the socket being cut, and close() waits for
+    the read to finish (the buffered reader's lock). Only `release` frees both."""
+    status_code = 200
+    raw = None
+
+    def __init__(self):
+        self.release = threading.Event()
+
+    def iter_lines(self, *a, **kw):
+        yield json.dumps({"message": {"role": "assistant", "content": "t0 "}, "done": False}).encode()
+        self.release.wait()
+
+    def close(self):
+        self.release.wait()
+
+
+@pytest.mark.parametrize("cls", [app.OllamaBackend])
+def test_stop_does_not_wait_on_a_blocked_read(cls):
+    resp = _WindowsLikeResponse()
+    backend = cls("http://127.0.0.1:1", post=lambda *a, **kw: resp)
+    stop, out = threading.Event(), []
+    t = threading.Thread(target=_consume, args=(backend, stop, out), daemon=True)
+    t.start()
+    time.sleep(0.3)
+    t0 = time.perf_counter()
+    stop.set()
+    t.join(2)
+    try:
+        assert not t.is_alive() and time.perf_counter() - t0 < 1.0
+        assert [d.text for d in out if d.kind == "content"] == ["t0 "]
+    finally:
+        resp.release.set()
+
+
+def test_sse_backends_stop_on_a_blocked_read():
+    class Resp(_WindowsLikeResponse):
+        def iter_lines(self, *a, **kw):
+            yield 'data: {"choices": [{"delta": {"content": "t0 "}}]}'
+            self.release.wait()
+
+    resp = Resp()
+    backend = app.OpenAIBackend("sk-test", "http://127.0.0.1:1", post=lambda *a, **kw: resp)
+    stop, out = threading.Event(), []
+    t = threading.Thread(target=_consume, args=(backend, stop, out), daemon=True)
+    t.start()
+    time.sleep(0.3)
+    t0 = time.perf_counter()
+    stop.set()
+    t.join(2)
+    try:
+        assert not t.is_alive() and time.perf_counter() - t0 < 1.0
+    finally:
+        resp.release.set()
+
+
 def test_backend_without_stop_still_raises_read_errors():
     class Boom:
         raw = None
@@ -196,7 +252,11 @@ def test_backend_without_stop_still_raises_read_errors():
     stop = threading.Event()
     stop.set()
     with app._stream_guard(Boom(), stop) as r:  # after Stop the same error is just the end of the stream
-        list(r.iter_lines())
+        assert list(r.iter_lines()) == []
+    live = threading.Event()
+    with pytest.raises(requests.ConnectionError):  # before Stop it is still an error
+        with app._stream_guard(Boom(), live) as r:
+            list(r.iter_lines())
 
 
 # ---- budget meter and Keep going ----
