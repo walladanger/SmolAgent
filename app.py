@@ -1124,6 +1124,7 @@ EMBED_DIM = 384
 RRF_K = 60
 CANDIDATES = 30
 SNIPPET_CHARS = 400
+PAGE_RENDER_DPI = 200  # the viewer's page image, made at import
 
 
 def model_dir() -> Path | None:
@@ -1515,8 +1516,8 @@ class Library:
         return ManualImport(pages, labels, sections, chunks, extras, media_rows)
 
     def _page_extras(self, pdf_page, page: Page, media_rows: list[tuple]) -> dict:
-        """Per-page data made at import so no PDF is opened at question time (filled in by Task 4)."""
-        return {}
+        """Per-page data made at import so no PDF is opened at question time."""
+        return page_extras(pdf_page, page, self.media, media_rows, ocr_png)
 
     def _clear_source(self, conn: sqlite3.Connection, sid: int, fitments: bool) -> None:
         """Delete everything derived from source `sid` (the source row stays, so its id and evidence ids do)."""
@@ -1608,7 +1609,52 @@ class Library:
         return sid
 
     def _write_extras(self, conn, sid: int, imp: ManualImport, sec_ids: list[int], page_sec: dict) -> None:
-        """Rows from the per-page extras (filled in by Task 4)."""
+        """Rows from the per-page extras: render and meta on the page, figures, legend items, specs, tables, and
+        the procedures (one per section whose pages hold instruction lines) with their steps."""
+        sec_of = lambda pg: sec_ids[page_sec[pg]] if page_sec.get(pg, -1) >= 0 else None  # noqa: E731
+        procs: dict[object, int] = {}
+        step_idx: dict[int, int] = {}
+        for pg in sorted(imp.extras):
+            ex = imp.extras[pg]
+            if not ex:
+                continue
+            conn.execute("UPDATE pages SET render_sha=?, title=?, meta_json=?, lines_json=? WHERE source_id=? AND page=?",
+                         (ex["render"], ex["title"], json.dumps(ex["meta"]), json.dumps(ex["lines"]), sid, pg))
+            fig_ids = []
+            for i, (f, crop) in enumerate(zip(ex["figures"], ex["crops"])):
+                fig_ids.append(conn.execute(
+                    "INSERT INTO figures(source_id, page, idx, x, y, w, h, code, crop_sha, title) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (sid, pg, i, f.x, f.y, f.w, f.h, f.code, crop, ex["title"])).lastrowid)
+            first_fig = fig_ids[0] if fig_ids else None
+            for li in ex["legend"]:
+                code = (_PART_CODE_RE.search(li.name) or [None, None])[1]
+                conn.execute("INSERT INTO legend_items(source_id, page, figure_id, item, part, part_code, lines, "
+                             "notes_json, torque_nm) VALUES(?,?,?,?,?,?,?,?,?)",
+                             (sid, pg, first_fig, str(li.n), li.name, code, "\n".join(li.notes), json.dumps(li.notes),
+                              li.torque_nm))
+            for s in ex["specs"]:
+                conn.execute("INSERT INTO specs(source_id, page, section_id, figure_id, item, part, part_code, value, "
+                             "value_num, unit, notes, method, checked) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (sid, pg, sec_of(pg), first_fig if s["method"] == "legend" else None, s["item"], s["part"],
+                              s["part_code"], s["value"], s["value_num"], s["unit"], s["notes"], s["method"],
+                              s["checked"]))
+            for i, t in enumerate(ex["tables"]):
+                x0, y0, x1, y1 = t["bbox"]
+                conn.execute("INSERT INTO tables_(source_id, page, idx, x, y, w, h, rows_json) VALUES(?,?,?,?,?,?,?,?)",
+                             (sid, pg, i, x0, y0, x1 - x0, y1 - y0, json.dumps(t["rows"])))
+            if ex["steps"]:
+                key = sec_of(pg) or ("page", pg)
+                if key not in procs:
+                    title = (imp.sections[page_sec[pg]][2] if page_sec.get(pg, -1) >= 0 else "") or ex["title"] or f"p.{pg}"
+                    procs[key] = conn.execute(
+                        "INSERT INTO procedures(source_id, section_id, title, page_from, page_to) VALUES(?,?,?,?,?)",
+                        (sid, sec_of(pg), title, pg, pg)).lastrowid
+                pid = procs[key]
+                conn.execute("UPDATE procedures SET page_to=? WHERE id=?", (pg, pid))
+                for text in ex["steps"]:
+                    step_idx[pid] = step_idx.get(pid, 0) + 1
+                    conn.execute("INSERT INTO steps(procedure_id, idx, text, page, figure_id, refs_json) VALUES(?,?,?,?,?,?)",
+                                 (pid, step_idx[pid], text, pg, first_fig, json.dumps(step_refs(text))))
 
     # -- search -----------------------------------------------------------
 
@@ -2167,6 +2213,155 @@ class MediaStore:
 
     def read(self, sha: str, conn: sqlite3.Connection) -> bytes:
         return self.path(sha, conn).read_bytes()
+
+
+# ---- specs and steps found at import (P1 Task 4) ----
+SPEC_UNITS = ("Nm", "lb·ft", "lb-ft", "mm", "bar", "kPa", "°C", "ml", "L", "V", "Ω", "A")
+_NUM = r"\d+(?:[.,]\d+)?"
+_SPEC_RE = re.compile(
+    rf"(?<![\w.,])({_NUM}(?:\s*(?:\.\.\.|…|–|-|to)\s*{_NUM})?)\s*({'|'.join(re.escape(u) for u in SPEC_UNITS)})"
+    rf"(?![\w])((?:\s*\+\s*{_NUM}\s*°)*)")
+
+
+def _ws(t: str) -> str:
+    return " ".join((t or "").replace("­", "").split())
+
+
+def _spec_values(text: str) -> list[tuple[str, float | None, str]]:
+    """(value as printed, number or None for a range, unit) for every value with a unit in `text`.
+    Torque-angle tails ("30 Nm + 90°") stay part of the value."""
+    out = []
+    for m in _SPEC_RE.finditer(text or ""):
+        num, unit = m.group(1), m.group(2)
+        value = text[m.start():m.end()].strip()  # verbatim, exactly as printed
+        number = None if re.search(r"\.\.\.|…|–|-|to", num[1:]) else float(num.replace(",", "."))
+        out.append((value, number, unit))
+    return out
+
+
+def extract_specs(page_text: str, legend: list["LegendItem"], tables: list[list[list[str]]]) -> list[dict]:
+    """Values with units on a page, kept verbatim: from legend notes ("7 - Nut / 60 Nm"), from table rows,
+    and from instruction lines ("Tightening torque: 35 Nm"). checked = 1 only when the value is found in the
+    page text with whitespace normalised (the verbatim rule of extract_vw_manuals.py)."""
+    page = _ws(page_text)
+    out: list[dict] = []
+    seen_lines: set[str] = set()
+    taken: list[tuple[str, str]] = []  # (part, value) already found in the legend or a table
+
+    def add(item, part, value, number, unit, notes, method):
+        if method != "text":
+            taken.append((_ws(part), value))
+        part_code = (_PART_CODE_RE.search(part or "") or [None, None])[1]
+        out.append({"item": item, "part": part, "part_code": part_code, "value": value, "value_num": number,
+                    "unit": unit, "notes": notes, "method": method, "checked": int(_ws(value) in page)})
+
+    for li in legend or []:
+        seen_lines.add(_ws(li.name))
+        for i, note in enumerate(li.notes):
+            seen_lines.add(_ws(note))
+            for value, number, unit in _spec_values(note):
+                rest = [n for j, n in enumerate(li.notes) if j != i]
+                if _ws(note) != _ws(value):
+                    rest.insert(0, note)
+                add(str(li.n), li.name, value, number, unit, "\n".join(rest), "legend")
+    for rows in tables or []:
+        for row in rows:
+            cells = [_ws(c) for c in row if c and _ws(c)]
+            if len(cells) < 2:
+                continue
+            for c in cells[1:]:
+                for value, number, unit in _spec_values(c):
+                    add(cells[0][:80], cells[0][:80], value, number, unit, " | ".join(cells), "table")
+            seen_lines.update(cells)
+    for line in (page_text or "").splitlines():
+        t = _ws(line)
+        if not t or t in seen_lines or len(t) > 200:
+            continue
+        for value, number, unit in _spec_values(t):
+            if any(v == value and p and p in t for p, v in taken):  # a table row's text line, already read
+                continue
+            before = t[:t.find(value)].rstrip(" :–-=")
+            before = re.sub(r"^[–\-•❑q]\s+", "", before)
+            add("", before[:80], value, number, unit, t, "text")
+    return out
+
+
+_STEP_MARK = re.compile(r"^\s*[–—•-]\s+(?=\S)")
+
+
+def extract_steps(lines: list[str]) -> list[str]:
+    """Instruction lines ("– Remove bolts -1-.") as steps, verbatim without the leading dash; a line that
+    continues an unfinished step (no closing punctuation yet) is joined to it."""
+    steps: list[str] = []
+    open_step = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            open_step = False
+            continue
+        if _STEP_MARK.match(line):
+            steps.append(_STEP_MARK.sub("", line, count=1).strip())
+            open_step = not steps[-1].endswith((".", ":", "!", "?"))
+            continue
+        if open_step and steps and not _ITEM_RE.match(line):
+            prev = steps[-1]
+            steps[-1] = prev[:-1] + line if prev.endswith(("‐", "­")) else prev + " " + line
+            open_step = not steps[-1].endswith((".", ":", "!", "?"))
+        else:
+            open_step = False
+    return steps
+
+
+_LOOSE_CODE_RE = re.compile(r"[A-Z0-9]\s?\d{2}\s?[-–—]\s?[0-9OIlS]{3,5}")  # a figure code, OCR misreads included
+_REF_PAGE_RE = re.compile(r"\b(?:page|p\.)\s*(\d{1,4})\b", re.I)
+_REF_ARROW_RE = re.compile(r"⇒\s*(.{3,80}?)(?=\s+(?:and|or)\s+⇒|\s*⇒|[;\n]|\.\s+[A-Z]|\.?\s*$)")
+
+
+def step_refs(text: str) -> list[dict]:
+    """Cross-references in a step: printed pages ("see page 24") and arrow references ("⇒ Rep. gr. 46")."""
+    refs = [{"page": int(m.group(1))} for m in _REF_PAGE_RE.finditer(text or "")]
+    refs += [{"ref": _ws(m.group(1))} for m in _REF_ARROW_RE.finditer(text or "") if not _REF_PAGE_RE.match(m.group(1))]
+    return refs
+
+
+def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tuple],
+                ocr: Callable[[bytes], list[str]] | None) -> dict:
+    """Everything the page and figure services need for one page, made once at import: the viewer's render,
+    figure boxes with their codes and analysis crops, the legend, the page meta, text lines with boxes,
+    tables, specs and steps. Media files are written now; their rows go in `media_rows`."""
+    def keep(data: bytes, ext: str, kind: str, w: int, h: int) -> str:
+        sha = media.put(data, ext, kind)
+        media_rows.append((sha, "local", ext, kind, len(data), w, h))
+        return sha
+
+    jpeg, w, h = _render_jpeg_bytes(pdf_page, PAGE_RENDER_DPI)
+    render = keep(jpeg, "jpg", "render", w, h)
+    # Figure codes (N46-10100) are printed inside the image. A page whose full-page OCR (extract_pages) shows
+    # nothing code-like has none, so the slow per-figure corner OCR is skipped there.
+    if page.diagram_text and not _LOOSE_CODE_RE.search(page.diagram_text):
+        ocr = None
+    figs = figure_boxes(pdf_page, ocr)
+    legend = parse_legend(pdf_page, figs)
+    lines = _page_lines(pdf_page)
+    meta = _meta_dict(pdf_page, figs, legend, lines)
+    crops = []
+    for f in figs:
+        gray, png, _s = _figure_crop(pdf_page, f)
+        crops.append(keep(png, "png", "figure", gray.shape[1], gray.shape[0]))
+    tables = []
+    try:  # table detection is slow (~0.3 s a page): only where several lines carry values with units
+        if sum(1 for ln in page.text.splitlines() if _SPEC_RE.search(ln)) < 2:
+            raise LookupError
+        for t in pdf_page.find_tables().tables:
+            rows = [[c if c is not None else "" for c in r] for r in t.extract()]
+            if rows and any(any(c.strip() for c in r) for r in rows):
+                tables.append({"bbox": [round(v, 2) for v in t.bbox], "rows": rows})
+    except Exception:  # table detection is a nicety
+        tables = []
+    return {"render": render, "figures": figs, "crops": crops, "legend": legend, "lines": lines, "meta": meta,
+            "title": meta["title"], "tables": tables,
+            "specs": extract_specs(page.text, legend, [t["rows"] for t in tables]),
+            "steps": extract_steps(page.text.splitlines())}
 
 
 # ===== AGENT =====
@@ -3671,13 +3866,23 @@ def render_page_jpeg(library: "Library", file: str, page: int, dpi: int = 200) -
     if out.exists():
         return out
     with fitz.open(pdf) as doc:
-        pix = doc[page - 1].get_pixmap(dpi=dpi)
-    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L")
-    im = im.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=2))
+        data, _w, _h = _render_jpeg_bytes(doc[page - 1], dpi)
     tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    im.save(tmp, "JPEG", quality=85, optimize=True)
+    tmp.write_bytes(data)
     os.replace(tmp, out)
     return out
+
+
+def _render_jpeg_bytes(pdf_page, dpi: int = 200) -> tuple[bytes, int, int]:
+    """Greyscale JPEG of a PDF page at `dpi`, lightly sharpened: the viewer's page image."""
+    from PIL import Image, ImageFilter
+
+    pix = pdf_page.get_pixmap(dpi=dpi)
+    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L")
+    im = im.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=2))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=85, optimize=True)
+    return buf.getvalue(), im.width, im.height
 
 
 @dataclass
@@ -3802,36 +4007,47 @@ def page_meta(library: "Library", file: str, page: int, ocr: Callable[[bytes], l
             return json.loads(out.read_text("utf-8"))
         except (OSError, json.JSONDecodeError):
             pass
-    k = UNIT_DPI / 72
     with fitz.open(pdf) as doc:
         p = doc[page - 1]
         figs = figure_boxes(p, ocr)
-        legend = parse_legend(p, figs)
-        title = ""
-        for b in p.get_text("dict")["blocks"]:
-            for ln in b.get("lines", []):
-                spans = [s for s in ln["spans"] if s["text"].strip()]
-                if spans and max(s["size"] for s in spans) >= 12 and 70 < ln["bbox"][1] < p.rect.height * 0.92:
-                    title = "".join(s["text"] for s in spans).strip()
-                    break
-            if title:
-                break
-        meta = {
-            "w": round(p.rect.width * k), "h": round(p.rect.height * k), "title": title,
-            "figures": [{"x": round(f.x * k), "y": round(f.y * k), "w": round(f.w * k), "h": round(f.h * k),
-                         "code": f.code} for f in figs],
-            "legend": [asdict(i) for i in legend],
-            # text lines [x, y, w, h]: the viewer frames a figure together with the instructions beside it
-            "lines": [[round(ln["bbox"][0] * k), round(ln["bbox"][1] * k), round((ln["bbox"][2] - ln["bbox"][0]) * k),
-                       round((ln["bbox"][3] - ln["bbox"][1]) * k)]
-                      for b in p.get_text("dict")["blocks"] for ln in b.get("lines", [])
-                      if "".join(sp["text"] for sp in ln["spans"]).strip()],
-        }
+        meta = _meta_dict(p, figs, parse_legend(p, figs))
     tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(meta), "utf-8")
     os.replace(tmp, out)
     return meta
 
+
+
+def _page_title(p) -> str:
+    """The page's heading: the first line set in 12 pt or larger below the running header."""
+    for b in p.get_text("dict")["blocks"]:
+        for ln in b.get("lines", []):
+            spans = [s for s in ln["spans"] if s["text"].strip()]
+            if spans and max(s["size"] for s in spans) >= 12 and 70 < ln["bbox"][1] < p.rect.height * 0.92:
+                return "".join(s["text"] for s in spans).strip()
+    return ""
+
+
+def _page_lines(p) -> list[list]:
+    """Text lines as [x0, y0, x1, y1, text] in PDF points, in reading order of the text layer."""
+    return [[*[round(v, 2) for v in ln["bbox"]], "".join(sp["text"] for sp in ln["spans"])]
+            for b in p.get_text("dict")["blocks"] for ln in b.get("lines", [])
+            if "".join(sp["text"] for sp in ln["spans"]).strip()]
+
+
+def _meta_dict(p, figs: list[Figure], legend: list[LegendItem], lines: list[list] | None = None) -> dict:
+    """{w, h, title, figures, legend, lines} for one page in UNIT_DPI pixels (the page service's answer)."""
+    k = UNIT_DPI / 72
+    lines = _page_lines(p) if lines is None else lines
+    return {
+        "w": round(p.rect.width * k), "h": round(p.rect.height * k), "title": _page_title(p),
+        "figures": [{"x": round(f.x * k), "y": round(f.y * k), "w": round(f.w * k), "h": round(f.h * k),
+                     "code": f.code} for f in figs],
+        "legend": [asdict(i) for i in legend],
+        # text lines [x, y, w, h]: the viewer frames a figure together with the instructions beside it
+        "lines": [[round(x0 * k), round(y0 * k), round((x1 - x0) * k), round((y1 - y0) * k)]
+                  for x0, y0, x1, y1, _t in lines],
+    }
 
 
 def _name_score(part: str, name: str) -> float:
