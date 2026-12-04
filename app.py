@@ -686,13 +686,7 @@ class Library:
         self._db = open_store(self.store_dir / STORE_FILE)
         self._sdb, self.vec = connect_store(self.store_dir / STORE_FILE)
         self._wdb: sqlite3.Connection | None = None
-        self.migrated = 0
-        old = self.home / "index.db"
-        if old.exists():
-            try:
-                self.migrated = migrate_index_db(old, self)
-            except Exception:  # an unreadable old index only costs a re-index
-                self.migrated = 0
+        self.migrated: list[str] = []  # manuals the last index run took from v0.3's index.db (no OCR, no embedding)
 
     @property
     def db_path(self) -> Path:
@@ -766,35 +760,79 @@ class Library:
             todo.append((rel, path, digest, mtime, old is not None))
         pages_cb = progress if progress is not None and _wants_pages(progress) else None
         total = len(todo)
-        for done, (rel, path, digest, mtime, existed) in enumerate(todo):
-            on_page = None
-            if pages_cb is not None:
-                def on_page(page: int, pages: int, rel=rel, done=done) -> None:
-                    pages_cb(rel, done, total, page, pages)
-            try:
-                imp = self._read_manual(path, rel, on_page)
-                embs = self.embedder.embed_docs([c.text for c in imp.chunks])
-                self._write_manual(rel, path, digest, mtime, imp, embs, fitment)
-            except Exception as e:  # one bad file must not stop the run (KeyboardInterrupt still propagates)
-                msg = str(e) if isinstance(e, IngestError) else f"{type(e).__name__}: {e}"
-                report.skipped.append((rel, msg))
-            else:
-                (report.updated if existed else report.added).append(rel)
-                report.no_text_pages += [(rel, p.page) for p in imp.pages
-                                         if not p.text.strip() and not p.diagram_text.strip()]
-            if progress:
-                progress(rel, done + 1, total)
+        old = _open_v03_index(self.home / "index.db")  # v0.3's index: its OCR text and embeddings are reused
+        self.migrated = []
+        try:
+            for done, (rel, path, digest, mtime, existed) in enumerate(todo):
+                on_page = None
+                if pages_cb is not None:
+                    def on_page(page: int, pages: int, rel=rel, done=done) -> None:
+                        pages_cb(rel, done, total, page, pages)
+                try:
+                    reuse = _v03_rows(old, rel, digest) if old is not None else None
+                    if reuse is not None:  # same PDF as v0.3 indexed: no OCR, no embedding
+                        imp = self._read_manual(path, rel, on_page, pages=reuse[0])
+                        imp.chunks, embs = reuse[1], reuse[2]
+                    else:
+                        imp = self._read_manual(path, rel, on_page)
+                        embs = self.embedder.embed_docs([c.text for c in imp.chunks])
+                    self._write_manual(rel, path, digest, mtime, imp, embs, fitment)
+                except Exception as e:  # one bad file must not stop the run (KeyboardInterrupt still propagates)
+                    msg = str(e) if isinstance(e, IngestError) else f"{type(e).__name__}: {e}"
+                    report.skipped.append((rel, msg))
+                else:
+                    if reuse is not None:
+                        self.migrated.append(rel)
+                    (report.updated if existed else report.added).append(rel)
+                    report.no_text_pages += [(rel, p.page) for p in imp.pages
+                                             if not p.text.strip() and not p.diagram_text.strip()]
+                if progress:
+                    progress(rel, done + 1, total)
+        finally:
+            if old is not None:
+                self._retire_v03_index(old, set(on_disk))
         return report
+
+    def _retire_v03_index(self, old: sqlite3.Connection, on_disk: set[str]) -> None:
+        """Once every manual of v0.3's index.db is in the store, rename it index.db.v03 (kept as a backup) so
+        later runs don't open it."""
+        try:
+            want = {r[0] for r in old.execute("SELECT file FROM files")}
+        except sqlite3.Error:
+            want = set()
+        old.close()
+        with self._lock:
+            have = {r[0] for r in self._db.execute("SELECT key FROM sources WHERE kind='manual'")}
+        if not (want - have) & on_disk:  # every manual still there is in the store (taken over or read afresh)
+            src = self.home / "index.db"
+            try:
+                os.replace(src, src.with_name("index.db.v03"))
+                for ext in ("-wal", "-shm"):
+                    with contextlib.suppress(OSError):
+                        src.with_name("index.db" + ext).unlink()
+            except OSError:
+                pass
 
     def _write_sql(self, sql: str, args: tuple = ()) -> None:
         with self._write_lock:
             self._writer().execute(sql, args)
 
-    def _read_manual(self, path: Path, rel: str, on_page: Callable | None) -> ManualImport:
-        """Read one PDF: page text + OCR (extract_pages), bookmarks, printed labels and the per-page extras.
-        Media files are written as they are made (content-addressed, so a failed import leaves only unused
-        files); their rows are recorded with the rest in the write transaction."""
+    def _read_manual(self, path: Path, rel: str, on_page: Callable | None,
+                     pages: list[Page] | None = None) -> ManualImport:
+        """Read one PDF: page text + OCR (extract_pages, unless `pages` already holds them), bookmarks, printed
+        labels and the per-page extras. Media files are written as they are made (content-addressed, so a failed
+        import leaves only unused files); their rows are recorded with the rest in the write transaction."""
         import pymupdf as fitz
+
+        given = pages
+
+        def known_pages() -> Iterator[Page]:
+            if on_page:
+                on_page(0, len(given))
+            for i, p in enumerate(given, 1):
+                if on_page:
+                    on_page(i, len(given))
+                yield p
 
         pages: list[Page] = []
         labels: dict[int, str] = {}
@@ -805,7 +843,7 @@ class Library:
         except Exception as e:
             raise IngestError(f"cannot open {rel}: {e}") from e
         with doc:
-            for p in extract_pages(path, rel, on_page=on_page):
+            for p in (known_pages() if given is not None else extract_pages(path, rel, on_page=on_page)):
                 pages.append(p)
                 if 1 <= p.page <= doc.page_count:
                     pdf_page = doc[p.page - 1]
@@ -1147,9 +1185,39 @@ class Library:
             }
 
 
-def migrate_index_db(old: Path, lib: "Library") -> int:
-    """Task 6 fills this in. Returns the number of manuals migrated."""
-    return 0
+def _open_v03_index(path: Path) -> sqlite3.Connection | None:
+    """v0.3's index.db, if there is one to migrate from (None otherwise or when it can't be read)."""
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(path, check_same_thread=False)
+        conn.execute("SELECT file, sha256 FROM files LIMIT 1").fetchall()
+        return conn
+    except sqlite3.Error:
+        with contextlib.suppress(Exception):
+            conn.close()
+        return None
+
+
+def _v03_rows(old: sqlite3.Connection, rel: str, sha: str | None) -> tuple[list[Page], list[Chunk], np.ndarray] | None:
+    """The pages (text + OCR) and chunks (with embeddings) v0.3 indexed for this exact PDF, or None. Matched by
+    file name and sha256, so a changed PDF is read afresh."""
+    try:
+        r = old.execute("SELECT sha256 FROM files WHERE file=?", (rel,)).fetchone()
+        if r is None or not sha or r[0] != sha:
+            return None
+        pages = [Page(rel, pg, t, d, bool(h)) for pg, t, d, h in old.execute(
+            "SELECT page, text, diagram_text, has_images FROM pages WHERE file=? ORDER BY page", (rel,))]
+        rows = old.execute("SELECT page, chunk_idx, kind, text, emb FROM chunks WHERE file=? ORDER BY id",
+                           (rel,)).fetchall()
+    except sqlite3.Error:
+        return None
+    if not pages or any(len(r[4]) != EMBED_DIM * 4 for r in rows):
+        return None
+    chunks = [Chunk(rel, pg, ci, kind, text) for pg, ci, kind, text, _ in rows]
+    embs = (np.frombuffer(b"".join(r[4] for r in rows), dtype=np.float32).reshape(len(rows), EMBED_DIM)
+            if rows else np.zeros((0, EMBED_DIM), dtype=np.float32))
+    return pages, chunks, embs
 
 
 # ---- codes found in text (P1 Task 4 refines) ----
