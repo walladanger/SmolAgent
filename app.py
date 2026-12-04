@@ -1130,6 +1130,7 @@ EMBED_DIM = 384
 RRF_K = 60
 CANDIDATES = 30
 SNIPPET_CHARS = 400
+EMBED_BATCH = 32  # texts per embedding batch
 PAGE_RENDER_DPI = 200  # the viewer's page image, made at import
 
 
@@ -1168,9 +1169,15 @@ class Embedder:
             return self._model
 
     def embed_docs(self, texts: list[str]) -> np.ndarray:
+        """Unit vectors for `texts`, in order. Embedded shortest first in batches of EMBED_BATCH, so a batch is padded
+        only to its own longest text: memory stays flat on big imports (attention grows with batch x length²)."""
         if not texts:
             return np.zeros((0, EMBED_DIM), dtype=np.float32)
-        return _unit(np.array(list(self._get().embed(texts)), dtype=np.float32))
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        vecs = np.array(list(self._get().embed([texts[i] for i in order], batch_size=EMBED_BATCH)), dtype=np.float32)
+        out = np.empty_like(vecs)
+        out[np.array(order)] = vecs
+        return _unit(out)
 
     def embed_query(self, text: str) -> np.ndarray:
         return _unit(np.array(list(self._get().query_embed(text))[0], dtype=np.float32))
@@ -2034,14 +2041,18 @@ class Library:
         if not fq:
             return []
         mk = pack_make(make)
+        rows: list = []
         with self._lock:
-            try:
-                rows = self._db.execute(
-                    "SELECT kind, make, ref, text FROM diag_fts WHERE diag_fts MATCH ? AND kind=? "
-                    + ("AND make=? " if mk else "") + "ORDER BY rank LIMIT ?",
-                    (fq, kind, mk, k) if mk else (fq, kind, k)).fetchall()
-            except sqlite3.Error:
-                return []
+            for q in (fq.replace(" OR ", " "), fq):  # every word first (short names match any one word), then any
+                try:
+                    rows = self._db.execute(
+                        "SELECT kind, make, ref, text FROM diag_fts WHERE diag_fts MATCH ? AND kind=? "
+                        + ("AND make=? " if mk else "") + "ORDER BY rank LIMIT ?",
+                        (q, kind, mk, k) if mk else (q, kind, k)).fetchall()
+                except sqlite3.Error:
+                    rows = []
+                if rows:
+                    break
         return [{"kind": r[0], "make": r[1], "ref": r[2], "text": r[3],
                  "evidence_id": f"diag:{r[0]}:{r[2].split(':', 1)[1]}"} for r in rows]
 
@@ -2828,8 +2839,8 @@ def import_pack(lib: "Library", raw: bytes, index_meta: dict | None = None, orig
                 rows = data[k] if isinstance(data[k], list) else []
                 counts[k] = len(rows)
                 conn.executemany("INSERT INTO pack_rows(source_id, key, make, idx, json) VALUES(?,?,?,?,?)",
-                                 [(sid, k, make_of(k, row), i, json.dumps(row, ensure_ascii=False, separators=(",", ":")))
-                                  for i, row in enumerate(rows)])
+                                 ((sid, k, make_of(k, row), i, json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+                                  for i, row in enumerate(rows)))  # a generator: 1.2 M strings rows aren't held twice
             _pack_typed(conn, sid, data, make_of, body)
             # fault-code chunks: exact codes through the codes table, meaning through the vector index
             with_vec = vec_loaded(conn) and _vec_table_exists(conn)
@@ -2912,7 +2923,8 @@ def _pack_typed(conn, sid: int, data: dict, make_of, body) -> None:
     conn.executemany("INSERT INTO diag_fts(kind, make, ref, text) VALUES(?,?,?,?)", fts)
     for k in ("formulas", "strings"):
         conn.executemany(f"INSERT INTO {k}(source_id, make, tag, text) VALUES(?,?,?,?)",
-                         [(sid, mk, b[0], b[1]) for mk, b in rows(k) if len(b) >= 2])
+                         ((sid, make_of(k, r), body(k, r)[0], body(k, r)[1]) for r in data.get(k, [])
+                          if isinstance(r, list) and len(body(k, r)) >= 2))
     for d in data.get("dtc_detail", []):
         if not isinstance(d, dict) or not d.get("code"):
             continue

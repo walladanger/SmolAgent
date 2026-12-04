@@ -4,6 +4,12 @@
 > contract (Strands as bake-off challenger), logs panel, real-model bench, live answers, vision, more tools,
 > a knowledge store, Ollama + llama.cpp engines with GPU placement for N models, model panels, and an
 > evidence-gated council. Hard requirements R1 (2 local + 2 cloud at once) and R2 (scales with GPUs).
+>
+> **v0.4 status (2026-12-04):** Stages 0, 1 and 7 (knowledge store P1 + P2) are built on `build/v0.4`; next is
+> Stage 2. The library now lives in `carlib.db` (`# ===== STORE =====` in `app.py`, spec
+> `docs/superpowers/specs/2026-12-01-knowledge-store-design.md`): everything is extracted at import and no PDF is
+> opened at question time. A test patches `pymupdf.open` to raise; keep it passing. `index.db` is v0.3's and only
+> read once, for migration.
 
 Written 2026-11-30 by the agent that built Stages 0–5 and half of Stage 6; updated the same evening after
 Stages 6–14 (see §5). Read this file first, then

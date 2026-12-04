@@ -14,7 +14,7 @@
 - [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand
 - [ ] Stage 5: Vision: models see manual pages, figures and photos
 - [ ] Stage 6: More tools: web research, engineering maths, data analysis, vehicle notes
-- [ ] Stage 7: Knowledge store v1: a database behind the tools (P1 manuals, P2 diagnostic pack: built after Stage 1)
+- [ ] Stage 7: Knowledge store v1: a database behind the tools (P1 manuals, P2 diagnostic pack) (built on build/v0.4; waiting for the owner's run on his manuals and pack)
 - [ ] Stage 8: Model profiles and the unlocked specialist prompt
 - [ ] Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs
 - [ ] Stage 10: Model panels: one model by default, "+" to add as many as fit
@@ -23,7 +23,7 @@
 - [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
 - [ ] Stage 7b: Knowledge store P3 video (exact clip start) and P4 Revline pack export (after Stage 6)
 
-Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 0**.
+Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 2** (Stages 0, 1 and 7 built; owner checks pending).
 **Build order** (owner, 2026-12-01): Stage 0 → Stage 1 → **Stage 7 (P1, P2)** → Stages 2–6 → **Stage 7b (P3, P4)** →
 Stages 8–13. Knowledge store design: `docs/superpowers/specs/2026-12-01-knowledge-store-design.md`; plan:
 `docs/superpowers/plans/2026-12-01-knowledge-store-p1-p2.md`.
@@ -577,6 +577,31 @@ later), behind the same tools, so no harness or council code changes when the da
 **Done when.** All existing tools run on the store with no harness change; citations point at evidence
 ids that render in the GUI.
 
+**Rulings (2026-12-04, while building; the owner can overturn any of them).**
+- `Library` keeps its public methods and moves onto `<library>/carlib.db` (default `data_dir()/library`). Three
+  connections: lookups, searches and one writer, so status calls never wait for a search and readers see the
+  last committed state while a manual is re-imported. A re-import keeps the source id: evidence ids stay valid.
+- Migration from v0.3's `index.db` runs inside the first index run (background, with page progress), not when
+  the library opens: text, OCR and embeddings are reused for unchanged PDFs; renders and figures are made. Then
+  `index.db` is renamed `index.db.v03` and kept as a backup.
+- `sources.sha256` is not unique (the same PDF under two names is allowed); manuals are keyed by relative path.
+- Figure analysis crops are stored at 300 dpi (the markup code's resolution), not 2×, so ring placement is
+  unchanged. The per-figure code OCR is skipped on pages whose full-page OCR shows nothing code-like; table
+  detection (~0.3 s a page) runs only on pages with at least two values with units.
+- Page services read the store; a stand-in library or a page imported without extras falls back to the PDF.
+- Tools: the v0.3 names (`search_manuals`, `read_page`, `list_manuals`) stay model-facing until Stage 2's
+  registry (the v0.3 page check and prompts key on them); new: `open`, `get_spec`, `get_table`, `lookup_dtc`,
+  `lookup_diag`. `open(pg:..)` counts as reading the page.
+- `library_folder` changes only through Library → Move (copy, verify, switch, then delete the old copy); a folder
+  that already holds a library (a backup) is used as it is: that is Restore.
+- Every pack row of every key goes to `pack_rows` (not only untyped keys), so the export is exact (checked against
+  the real 1.49 M-row pack); typed tables are the query index. Pack source tier: technical reference.
+- Only VW-group and generic OBD-II fault codes become search chunks (26,882 for the current pack); other makes
+  are exact lookups. Embedding runs shortest-first in batches of 32: the real pack's import was killed at 6 GB
+  with the old one-call embedding; now memory stays flat.
+- Float vectors stay: 1 M synthetic chunks search in 2.0 s p50 on a 2-vCPU VM (numbers in the spec, 6.7).
+  `--store-bench N` re-measures on the owner's PC.
+
 ## Stage 8: Model profiles and the unlocked specialist prompt  [ ]
 
 1. Profiles from the engine (capabilities, context length, family, template), cloud specs, the stress test (speed, VRAM) and the check set (quality):
@@ -786,3 +811,5 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-01 | plan | ee83918 | Owner approved the knowledge-store design (P1 manuals, P2 diagnostic pack as a live link, P3 video with exact clip start and 3 s lead-in, P4 Revline export) and the build order 0 → 1 → 7 (P1–P2) → 2–6 → 7b (P3–P4) → 8–13. K1 and K2 ruled. Branch `build/v0.4` created off d3f1223. |
 | 2026-12-01 | 0 | 5bc0289 | Stage 0 built: PERF section (`StressTest`, `PerfMeter`, raw engine + direct OpenAI/Anthropic/Gemini streaming calls, app-answer path), Settings → Performance (live meter, stress test, past runs, live charts), `--stress` CLI (+ `--install` for CI), report HTML + JSON; CI step handed to the owner. 30 new tests; suite green. Waiting for the owner's baseline run. |
 | 2026-12-03 | 1 | (this commit) | Stage 1 built: LOGGING section (`Telemetry`, redaction, Python logging and crash hooks, readers, exports in md/pdf/docx/xlsx/csv/html/txt/jsonl), App events from startup, settings, engine, models, placement, indexing, chats, stress tests, server requests and UI clicks; Models records from every LiteLLM request, tool calls and results, part-finding, the council's claims, ballots and verdicts, and the stress test. Settings → Logs (levels, save location with move, retention, viewer with live tail, export). `python-docx`, `openpyxl` added (D6). 41 new tests; suite green. |
+| 2026-12-04 | 1 | 96a3788 | Stage 1 applied from the owner's zip and pushed (the PC wasn't connected; the session had push access). |
+| 2026-12-04 | 7 | 3acfc4c..(this commit) | Knowledge store P1 and P2 built. P1: schema v1 (`open_store`, WAL, FTS5, sqlite-vec, content-addressed media), Library on the store (sections, labels, fitments, one transaction per manual), search = exact codes + FTS5 bm25 + vectors with RRF and kind/tier/vehicle filters, import extras (renders, 300-dpi figure crops, legends, page meta, specs verbatim with `checked`, tables, procedures and steps with cross-references, codes), page services with no PDF opened, `index.db` migration without re-OCR, tools `open`/`get_spec`/`get_table`, Library folder Move/Back up with network and OneDrive guard, sqlite-vec bundled + selftest step, `--store-bench`. P2: Revline pack import (typed tables, `pack_rows`, keyword index, fault-code chunks with engine/model fitments), exact `export_pack`, live link (folder / address / GitHub release, token in Credential Manager) checked at start-up, `lookup_dtc`/`lookup_diag`, Library → Diagnostic data. Suite 489 passed; real pack imports with counts equal to index.json. |
