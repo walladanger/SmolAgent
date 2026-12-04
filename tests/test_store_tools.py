@@ -1,0 +1,97 @@
+"""Store tools (v0.4 Stage 7 P1, Task 7): open, get_spec, get_table next to the v0.3 tools, and evidence ids."""
+import shutil
+
+import pymupdf as fitz
+import pytest
+
+import app
+from conftest import ScriptedModel, _call
+from test_pages import legend_pdf  # noqa: F401  (fixture)
+
+
+@pytest.fixture
+def lib(tmp_path, embedder, legend_pdf, _sample_pdf):  # noqa: F811
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(legend_pdf, folder / "legend.pdf")
+    shutil.copy(_sample_pdf, folder / "sample.pdf")
+    doc = fitz.open()
+    p = doc.new_page()
+    p.insert_textbox(fitz.Rect(72, 72, 520, 400), "Torque values\n- Tighten the wheel bolts to 120 Nm.", fontsize=11)
+    doc.save(folder / "wheels.pdf")
+    doc.close()
+    lib = app.Library(tmp_path / "home", embedder)
+    lib.index_folder(folder)
+    yield lib
+    lib.close()
+
+
+def test_get_spec_returns_verbatim_with_citation(lib):
+    out = app.GetSpecTool(lib).forward(query="guide pins")
+    first = out.splitlines()[0]
+    assert first.startswith("[manual] (legend.pdf, p.1) 10 - Guide Pins: 30 Nm") and " spec:" in first
+    rows = lib.get_spec("TORX bolt")
+    assert rows[0]["value"] == "12 Nm" and rows[0]["citation"] == "(legend.pdf, p.1)" and rows[0]["checked"]
+    assert lib.get_spec("wheel bolts")[0]["value"] == "120 Nm"
+    assert app.GetSpecTool(lib).forward(query="flux capacitor").startswith('No specs found for "flux capacitor"')
+
+
+def test_open_page_and_figure_evidence(lib):
+    sid = lib.source_id("sample.pdf")
+    ev = lib.open_evidence(f"pg:{sid}:2")
+    assert ev["citation"] == "(sample.pdf, p.2)" and "RELAY 167" in ev["text"].upper() and ev["images"]
+    fig_id = lib._db.execute("SELECT id FROM figures WHERE source_id=?", (lib.source_id("legend.pdf"),)).fetchone()[0]
+    fig = lib.open_evidence(f"fig:{fig_id}")
+    assert fig["citation"] == "(legend.pdf, p.1)" and "10 - Guide Pins" in fig["text"] and "30 Nm" in fig["text"]
+    spec = lib.get_spec("guide pins")[0]["evidence_id"]
+    assert "Guide Pins: 30 Nm" in lib.open_evidence(spec)["text"]
+    step_id = lib._db.execute("SELECT id FROM steps").fetchone()[0]
+    assert "Tighten the wheel bolts to 120 Nm." in lib.open_evidence(f"step:{step_id}")["text"]
+    out = app.OpenEvidenceTool(lib).forward(evidence_id=f"pg:{sid}:1")
+    assert out.startswith("[manual] (sample.pdf, p.1)\n") and "caliper" in out
+    for bad in ("pg:999:1", "nope", "fig:x", "", "tbl:0"):
+        assert app.OpenEvidenceTool(lib).forward(evidence_id=bad).startswith("No evidence")
+    assert app.GetTableTool(lib).forward(evidence_id=f"pg:{sid}:1").startswith("get_table takes a table id")
+
+
+def test_search_tool_shows_tier_and_evidence_id(lib):
+    out = app.SearchManualsTool(lib).forward(query="caliper guide bolts")
+    sid = lib.source_id("sample.pdf")
+    assert f"[manual · pg:{sid}:1]" in out.splitlines()[0]
+
+
+def test_agent_has_store_tools_and_aliases_still_work(lib):
+    ag = app.build_agent(lib, ScriptedModel())
+    assert {"search_manuals", "read_page", "list_manuals", "open", "get_spec", "get_table"} <= set(ag.tools)
+    m = ScriptedModel(answer="Loosen guide bolts (sample.pdf, p.1)")  # v0.3 tool names still answer
+    assert "sample.pdf, p.1" in str(app.build_agent(lib, m).run("how to remove caliper"))
+
+
+def test_open_counts_as_reading_the_page(tmp_path, monkeypatch, embedder, _sample_pdf):
+    """A step citing a page the model opened with open(pg:..) passes the page check, like read_page."""
+    import json
+
+    from conftest import ScriptedModel as SM
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("SMOLAGENT_HOME", str(home))
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(_sample_pdf, folder / "sample.pdf")
+    lib = app.Library(home, embedder)
+    lib.index_folder(folder)
+    sid = lib.source_id("sample.pdf")
+    lib.close()
+    answer = {"kind": "howto", "title": "Remove the caliper", "intro": "From the manual.",
+              "steps": [{"title": "Loosen the guide bolts", "text": "Loosen the two caliper guide bolts.",
+                         "page": {"file": "sample.pdf", "page": 1}}]}
+    m = SM(json.dumps(answer))
+    m.script = [("search_manuals", {"query": "caliper"}), ("open", {"evidence_id": f"pg:{sid}:1"}),
+                ("final_answer", {"answer": json.dumps(answer)})]
+    core = app.Core(home=home, model=m)
+    evs = list(core.ask("caliper?", core.new_session(), structured=True))
+    assert evs[-1].kind == "answer", evs
+    assert f"opened pg:{sid}:1" in [e.text for e in evs if e.kind == "step"]
+    step = evs[-1].data["steps"][0]
+    assert step["page"] == {"file": "sample.pdf", "page": 1} and step["unverified"] is False
+    core.library.close()

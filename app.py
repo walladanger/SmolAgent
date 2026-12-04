@@ -1135,6 +1135,109 @@ class Library:
                 "lines": json.loads(r[3] or "[]"), "text": r[4],
                 "figures": [Figure(f[0], f[1], f[2], f[3], f[4] or "") for f in figs], "crops": crops}
 
+    def _cite(self, sid: int, page: int | None) -> tuple[str, str, str]:
+        """(file key, tier, citation) for a source and page."""
+        r = self._db.execute("SELECT key, tier, kind FROM sources WHERE id=?", (sid,)).fetchone()
+        if r is None:
+            raise KeyError(sid)
+        return r[0], r[1], f"({r[0]}, p.{page})" if page else f"({r[0]})"
+
+    def open_evidence(self, evidence_id: str) -> dict:
+        """The verbatim text behind an evidence id and the media that render it:
+        {"id", "text", "images": [media sha], "citation", "file", "page", "tier"}. Raises KeyError."""
+        kind, _, rest = (evidence_id or "").strip().partition(":")
+        with self._lock:
+            if kind == "pg":
+                sid, _, pg = rest.partition(":")
+                r = self._db.execute("SELECT text, diagram_text, render_sha FROM pages WHERE source_id=? AND page=?",
+                                     (int(sid), int(pg))).fetchone()
+                if r is None:
+                    raise KeyError(evidence_id)
+                file, tier, cite = self._cite(int(sid), int(pg))
+                text = r[0] + (f"\n[Diagram text]\n{r[1]}" if r[1].strip() else "")
+                return {"id": evidence_id, "text": text, "images": [r[2]] if r[2] else [], "citation": cite,
+                        "file": file, "page": int(pg), "tier": tier}
+            if kind == "fig":
+                r = self._db.execute("SELECT source_id, page, code, crop_sha FROM figures WHERE id=?",
+                                     (int(rest),)).fetchone()
+                if r is None:
+                    raise KeyError(evidence_id)
+                legend = self._db.execute("SELECT item, part, lines FROM legend_items WHERE source_id=? AND page=? "
+                                          "ORDER BY id", (r[0], r[1])).fetchall()
+                file, tier, cite = self._cite(r[0], r[1])
+                text = (f"Figure {r[2]}" if r[2] else "Figure") + "".join(
+                    f"\n{i} - {p}" + "".join(f"\n    {ln}" for ln in (lines or "").splitlines() if ln)
+                    for i, p, lines in legend)
+                return {"id": evidence_id, "text": text, "images": [r[3]] if r[3] else [], "citation": cite,
+                        "file": file, "page": r[1], "tier": tier}
+            if kind == "tbl":
+                r = self._db.execute("SELECT source_id, page, rows_json FROM tables_ WHERE id=?", (int(rest),)).fetchone()
+                if r is None:
+                    raise KeyError(evidence_id)
+                file, tier, cite = self._cite(r[0], r[1])
+                rows = json.loads(r[2])
+                return {"id": evidence_id, "text": "\n".join(" | ".join(c or "" for c in row) for row in rows),
+                        "rows": rows, "images": [], "citation": cite, "file": file, "page": r[1], "tier": tier}
+            if kind == "spec":
+                r = self._db.execute("SELECT source_id, page, item, part, value, notes, checked FROM specs WHERE id=?",
+                                     (int(rest),)).fetchone()
+                if r is None:
+                    raise KeyError(evidence_id)
+                file, tier, cite = self._cite(r[0], r[1])
+                head = " - ".join(x for x in (r[2], r[3]) if x)
+                text = f"{head}: {r[4]}" + (f"\n{r[5]}" if r[5] else "") + ("" if r[6] else "\n(unchecked)")
+                return {"id": evidence_id, "text": text, "images": [], "citation": cite, "file": file,
+                        "page": r[1], "tier": tier}
+            if kind == "step":
+                r = self._db.execute("SELECT p.source_id, s.page, s.text, p.title, s.idx FROM steps s JOIN procedures p "
+                                     "ON p.id=s.procedure_id WHERE s.id=?", (int(rest),)).fetchone()
+                if r is None:
+                    raise KeyError(evidence_id)
+                file, tier, cite = self._cite(r[0], r[1])
+                return {"id": evidence_id, "text": f"{r[3]}, step {r[4]}: {r[2]}", "images": [], "citation": cite,
+                        "file": file, "page": r[1], "tier": tier}
+        raise KeyError(evidence_id)
+
+    def get_spec(self, query: str, vehicle: dict | None = None, k: int = 10) -> list[dict]:
+        """Spec rows (values as printed) whose part, item, notes or section match the query's words, checked rows
+        first. Each: evidence_id, file, page, citation, part, item, value, unit, notes, checked, tier."""
+        words = [w for w in re.split(r"[\W_]+", (query or "").lower()) if len(w) > 2 or w.isdigit()]
+        codes = set(_query_codes(query))
+        if not words and not codes:
+            return []
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT sp.id, sp.source_id, sp.page, sp.item, sp.part, sp.part_code, sp.value, sp.unit, sp.notes, "
+                "sp.checked, s.key, s.tier, COALESCE(se.title, '') FROM specs sp JOIN sources s ON s.id=sp.source_id "
+                "LEFT JOIN sections se ON se.id=sp.section_id WHERE s.status='ok'").fetchall()
+            fits = {}
+            if vehicle:
+                for sid in {r[1] for r in rows}:
+                    fits[sid] = [dict(zip(FITMENT_FIELDS, f)) for f in self._db.execute(
+                        f"SELECT {', '.join(FITMENT_FIELDS)} FROM fitments WHERE target='source' AND target_id=?", (sid,))]
+        stem = lambda t: t[:-1] if t.endswith("s") and len(t) > 3 else t  # noqa: E731
+        want = {stem(w) for w in words}
+        scored = []
+        for r in rows:
+            if vehicle and not fitment_matches(fits.get(r[1], []), vehicle):
+                continue
+            part_words = {stem(w) for w in re.split(r"[\W_]+", f"{r[3]} {r[4]}".lower()) if w}
+            other = {stem(w) for w in re.split(r"[\W_]+", f"{r[8]} {r[12]} {r[7]}".lower()) if w}
+            score = 2 * len(want & part_words) + len(want & other) + (5 if r[5] and r[5] in codes else 0)
+            if score:
+                scored.append((score, r[9], -r[0], r))
+        scored.sort(key=lambda t: (-t[0], -t[1], -t[2]))
+        return [{"evidence_id": f"spec:{r[0]}", "file": r[10], "page": r[2], "citation": f"({r[10]}, p.{r[2]})",
+                 "item": r[3], "part": r[4], "value": r[6], "unit": r[7], "notes": r[8], "checked": bool(r[9]),
+                 "tier": r[11]} for _s, _c, _i, r in scored[:k]]
+
+    def tables_on(self, file: str, page: int) -> list[str]:
+        """Evidence ids of the tables found on a page."""
+        with self._lock:
+            return [f"tbl:{r[0]}" for r in self._db.execute(
+                "SELECT t.id FROM tables_ t JOIN sources s ON s.id=t.source_id WHERE s.key=? AND t.page=? ORDER BY t.idx",
+                (file, page))]
+
     def media_path(self, sha: str) -> Path:
         with self._lock:
             return self.media.path(sha, self._db)
@@ -1777,7 +1880,9 @@ SYSTEM_PROMPT = """You are a repair-manual assistant. Answer only from the user'
    HOW-TO answer: numbered steps, then tools/parts if the manual lists them.
 5. Cite every point as (File.pdf, p.N) using the exact file names from the tools.
 6. If the manuals don't cover it, say so and list what you searched for.
-7. If you add anything from general knowledge, label it "(general knowledge)"."""
+7. If you add anything from general knowledge, label it "(general knowledge)".
+8. For torques, sizes and capacities use get_spec (values exactly as printed, figure legends included), then
+   open the page it cites. open reads any evidence id the tools give you (pg:, fig:, tbl:, spec:, step:)."""
 
 
 READ_PAGE_MAX_CHARS = 6000
@@ -1787,7 +1892,7 @@ TRUNCATED_MARK = "\n[…truncated]"
 class SearchManualsTool(Tool):
     name = "search_manuals"
     description = ("Search the user's repair manuals. Returns numbered hits as: [n] (File.pdf, p.N) [text|diagram] "
-                   "snippet. Cite pages exactly as written there: (File.pdf, p.N).")
+                   "[source tier · evidence id] snippet. Cite pages exactly as written there: (File.pdf, p.N).")
     inputs = {
         "query": {"type": "string", "description": "What to look for: part names, component codes, fault codes, synonyms."},
         "k": {"type": "integer", "description": "Max number of hits (default 8).", "nullable": True},
@@ -1802,7 +1907,8 @@ class SearchManualsTool(Tool):
         hits = self.library.search(query, k=k or 8)
         if not hits:
             return f'No matches for "{query}".'
-        return "\n".join(f"[{h.rank}] ({h.file}, p.{h.page}) [{h.kind}] {h.snippet}" for h in hits)
+        return "\n".join(f"[{h.rank}] ({h.file}, p.{h.page}) [{h.kind}] [{h.tier} · {h.evidence_id}] {h.snippet}"
+                         for h in hits)
 
 
 def _resolve_file(pc: dict[str, int], name: str) -> str | None:
@@ -1845,6 +1951,68 @@ class ReadPageTool(Tool):
         if len(out) > READ_PAGE_MAX_CHARS:  # keep one huge page from flooding the model's context
             out = out[:READ_PAGE_MAX_CHARS] + TRUNCATED_MARK
         return out
+
+
+class OpenEvidenceTool(Tool):
+    name = "open"
+    description = ("Open one piece of evidence by its id from search_manuals or get_spec: a page (pg:..), a figure "
+                   "and its legend (fig:..), a table (tbl:..), a spec (spec:..) or a procedure step (step:..). "
+                   "The first line is the citation to use.")
+    inputs = {"evidence_id": {"type": "string", "description": "An evidence id such as pg:3:41 or spec:120."}}
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, evidence_id: str) -> str:
+        try:
+            ev = self.library.open_evidence(str(evidence_id))
+        except (KeyError, ValueError):
+            return f'No evidence "{evidence_id}". Use an id from search_manuals or get_spec.'
+        out = f"[{ev['tier']}] {ev['citation']}\n{ev['text']}"
+        if len(out) > READ_PAGE_MAX_CHARS:
+            out = out[:READ_PAGE_MAX_CHARS] + TRUNCATED_MARK
+        return out
+
+
+class GetSpecTool(Tool):
+    name = "get_spec"
+    description = ("Look up specification values (torques, sizes, capacities, pressures) exactly as printed in the "
+                   "manuals, including values shown only in figure legends. Each line: [tier] (File.pdf, p.N) "
+                   "part: value, notes, evidence id. Values marked unchecked weren't found in the page text: open "
+                   "the page before using them.")
+    inputs = {"query": {"type": "string", "description": "The part or job, e.g. 'brake caliper guide pin bolt'."}}
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, query: str) -> str:
+        rows = self.library.get_spec(query)
+        if not rows:
+            return f'No specs found for "{query}". Try search_manuals.'
+        return "\n".join(
+            f"[{r['tier']}] {r['citation']} {' - '.join(x for x in (r['item'], r['part']) if x)}: {r['value']}"
+            + (f" ({' / '.join(ln for ln in (r['notes'] or '').splitlines() if ln)[:160]})" if r["notes"] else "")
+            + ("" if r["checked"] else " [unchecked]") + f" {r['evidence_id']}" for r in rows)
+
+
+class GetTableTool(Tool):
+    name = "get_table"
+    description = "Read a table found in the manuals, row by row, by its evidence id (tbl:..)."
+    inputs = {"evidence_id": {"type": "string", "description": "A table's evidence id, e.g. tbl:12."}}
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, evidence_id: str) -> str:
+        if not str(evidence_id).startswith("tbl:"):
+            return "get_table takes a table id (tbl:..). Use open for other evidence."
+        return OpenEvidenceTool(self.library).forward(evidence_id)
 
 
 class ListManualsTool(Tool):
@@ -2126,6 +2294,8 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
 
 def build_agent(library: "Library", model: Model, structured: bool = False) -> ToolCallingAgent:
     tools = [SearchManualsTool(library), ReadPageTool(library), ListManualsTool(library)]
+    if hasattr(library, "open_evidence"):  # the knowledge store's tools
+        tools += [OpenEvidenceTool(library), GetSpecTool(library), GetTableTool(library)]
     prompt = SYSTEM_PROMPT + (STRUCTURED_PROMPT if structured else "")
     return ToolCallingAgent(tools=tools, model=model, max_steps=8 if structured else 6, instructions=prompt,
                              verbosity_level=LogLevel.OFF)  # a desktop app: no console output
@@ -5028,10 +5198,9 @@ class Core:
                     if text:
                         yield Event("step", text)
                     args = item.arguments if isinstance(item.arguments, dict) else {}
-                    if item.name == "read_page":
-                        ref = _page_ref(args, counts)
-                        if ref:
-                            read.add((ref["file"], ref["page"]))
+                    got = self._opened_page(item.name, args, counts)
+                    if got:
+                        read.add(got)
                 elif isinstance(item, FinalAnswerStep):
                     answer = item.output
             if answer is None:
@@ -5054,6 +5223,19 @@ class Core:
             return cloud_key_rejected_text(provider)
         return f"Couldn't get an answer from the model: {_one_line(e)}. Check Settings → Test connection."
 
+    def _opened_page(self, name: str, args: dict, counts: dict[str, int]) -> tuple[str, int] | None:
+        """The (file, page) a tool call opened: read_page, or open with a page evidence id (pg:..)."""
+        if name == "read_page":
+            ref = _page_ref(args, counts)
+            return (ref["file"], ref["page"]) if ref else None
+        if name == "open" and str(args.get("evidence_id", "")).startswith("pg:"):
+            try:
+                ev = self.library.open_evidence(str(args["evidence_id"]))
+            except (KeyError, ValueError, AttributeError):
+                return None
+            return (ev["file"], ev["page"]) if ev["file"] in counts else None
+        return None
+
     @staticmethod
     def _step_text(call: "ToolCall") -> str | None:
         args = call.arguments if isinstance(call.arguments, dict) else {}
@@ -5061,6 +5243,12 @@ class Core:
             return f'searched "{args.get("query", "")}"'
         if call.name == "read_page":
             return f'read {args.get("file", "")} p.{args.get("page", "")}'
+        if call.name == "open":
+            return f'opened {args.get("evidence_id", "")}'
+        if call.name == "get_spec":
+            return f'looked up specs for "{args.get("query", "")}"'
+        if call.name == "get_table":
+            return f'read table {args.get("evidence_id", "")}'
         return None
 
     def _pages_for(self, answer: str) -> list[tuple[str, int, Path]]:
@@ -5138,10 +5326,9 @@ class Core:
                     if text:
                         out.put(("step", f"[{label}] {text}"))
                     args = item.arguments if isinstance(item.arguments, dict) else {}
-                    if item.name == "read_page":
-                        ref = _page_ref(args, counts)
-                        if ref:
-                            read.add((ref["file"], ref["page"]))
+                    got = self._opened_page(item.name, args, counts)
+                    if got:
+                        read.add(got)
                 elif isinstance(item, FinalAnswerStep):
                     answer = item.output
             if answer is None:
