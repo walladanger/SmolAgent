@@ -441,3 +441,18 @@ def test_radiator_answer_never_shows_the_trunk(radiator_server):
         got = requests.get(base + "/api/figure-for", params={"file": "radiator.pdf", "part": part, "near": near,
                                                              "step": text}, headers=h, timeout=60).json()["found"]
         assert got is None or got["page"] in (1, 3), (part, got and got["page"])
+
+
+def test_fallback_page_is_not_the_steps_own_page(radiator_server):
+    """A step that cites no page of its own: the UI falls back to the answer's first source for the manual. That
+    page's area must not become the step's area (here the first source is the rear lid page, p.2)."""
+    import requests
+
+    srv, base = radiator_server
+    h = {app.TOKEN_HEADER: srv.token}
+    q = {"file": "radiator.pdf", "part": "Remove bolts", "near": 2, "step": "Remove bolts.", "own": 0}
+    got = requests.get(base + "/api/figure-for", params=q, headers=h, timeout=60).json()["found"]
+    assert got is None or got["page"] != 2
+    q.update(own=1)  # when p.2 really is the step's page (a rear lid job), its figure is the right one
+    got = requests.get(base + "/api/figure-for", params=q, headers=h, timeout=60).json()["found"]
+    assert got and got["page"] == 2

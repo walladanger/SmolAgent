@@ -853,7 +853,7 @@ const markFor=async(pid,st,steps,i)=>{const p=PAGES[pid];if(!p||!p.figs||!p.figs
 let SK_SEQ=0;
 const aiFigure=async(s,i,pid,it,sources)=>{const part=(s.part||s.title||'').trim();if(!part||(pid&&PAGES[pid].figs.length))return;
   const ref=s.page||sources[0];if(!ref||!ref.file)return;
-  let hit=null;try{hit=(await api(`/api/figure-for?file=${encodeURIComponent(ref.file)}&part=${encodeURIComponent(part)}&near=${ref.page||''}&step=${encodeURIComponent((s.text||'').slice(0,400))}`)).found}catch(e){return}
+  let hit=null;try{hit=(await api(`/api/figure-for?file=${encodeURIComponent(ref.file)}&part=${encodeURIComponent(part)}&near=${ref.page||''}&own=${s.page?1:0}&step=${encodeURIComponent((s.text||'').slice(0,400))}`)).found}catch(e){return}
   if(!hit){it.nofig=1;return}const src=await pageKey(hit.file,hit.page),P=PAGES[src],f=P.figs[hit.figure||0];if(!f)return;
   const [x,y,w,h,code]=f,x0=Math.max(0,x-w*.02),y0=Math.max(0,y-h*.02),x1=Math.min(P.w,x+w*1.02),y1=Math.min(P.h,y+h*1.02);
   const nm=hit.item.name?hit.item.name[0].toUpperCase()+hit.item.name.slice(1):part;

@@ -7321,6 +7321,8 @@ def area_parts(library: "Library", text: str) -> list[dict]:
         rows = library._db.execute("SELECT name, system, zone, side FROM parts WHERE zone IS NOT NULL").fetchall()
     out = []
     for name, system, zone, side in sorted(rows, key=lambda r: -len(r[0])):
+        if name in COMMON_PART_WORDS:  # "bolt", "lock" on their own are everywhere: they name no area
+            continue
         if f" {name} " in norm:
             out.append({"part": name, "system": system, "zone": zone, "side": side})
             norm = norm.replace(f" {name} ", " | ")
@@ -13232,7 +13234,8 @@ class Server:
                         try:
                             lib = server.core.library
                             step = (q.get("step") or [""])[0][:400]
-                            got = (pick_figure(lib, f, int(near) if near.isdigit() else None, part, step)
+                            own = (q.get("own") or ["1"])[0] != "0"  # own=0: `near` is only the answer's first source
+                            got = (pick_figure(lib, f, int(near) if near.isdigit() and own else None, part, step)
                                    if hasattr(lib, "catalogue_outdated") else
                                    find_figure(lib, f, part, int(near) if near.isdigit() else None))
                         except Exception as e:
