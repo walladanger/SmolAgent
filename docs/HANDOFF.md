@@ -1,3 +1,5 @@
+> **Agents: start with `docs/PRODUCTION.md`** (production guide, checker and tracker; mandatory rules in `CLAUDE.md`).
+
 # SmolAgent v0.3: handoff document for the next agent
 
 > **Next:** the v0.4 plan is in `docs/roadmap/ROADMAP-v0.4.md`: own agent loop behind an AgentLoop
