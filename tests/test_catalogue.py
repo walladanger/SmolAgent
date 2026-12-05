@@ -146,10 +146,10 @@ def test_page_svg_and_trace_stored(legend_pdf, tmp_path):
         ex = app.page_extras(doc[0], app.Page("o.pdf", 1, doc[0].get_text(), "", True), media, rows, None)
     svg = media._target("local", ex["svg"], "svg").read_text("utf-8")
     assert "<svg" in svg[:400]
-    assert "Cover Plate" in svg  # text stays text: sharp at any zoom, still searchable
+    assert "<path" in svg and "<text" not in svg  # glyph outlines: the PDF's own font at any zoom (text is in the store)
     assert len(ex["traces"]) == 1 and ex["traces"][0]
     trace = media._target("local", ex["traces"][0], "svg").read_text("utf-8")
-    assert "<svg" in trace[:400]
+    assert "<svg" in trace[:400] and 'viewBox="0 0 ' in trace[:400]  # scales into the figure's box
     assert {r[3] for r in rows} >= {"page_svg", "figure_svg"}
     assert app._MIME["svg"] == "image/svg+xml"
 
@@ -389,3 +389,21 @@ def test_search_tool_shows_the_area(lib_with_radiator):
     tools = {t.name: t for t in app.store_tools(lib_with_radiator)}
     out = tools["search"].run({"query": "radiator"}, None).text
     assert "Cooling system · engine_bay" in out
+
+
+def test_trace_keeps_one_pixel_lines():
+    import io
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("L", (900, 300), 255)
+    d = ImageDraw.Draw(img)
+    for x in range(0, 780, 60):  # 13 separate thin diagonal lines, like a scan of manual line art
+        d.line((x, 0, x + 120, 300), fill=0, width=1)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    svg = app.trace_figure(buf.getvalue())
+    import re
+    shapes = len(re.findall(r"M\s*-?[\d.]", svg))
+    assert shapes >= 13, shapes  # a trace that loses lines would show a drawing missing parts
+    assert 'viewBox="0 0 1800 600"' in svg[:400] and 'width="900" height="300"' in svg[:400]

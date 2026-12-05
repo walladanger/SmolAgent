@@ -247,6 +247,11 @@ body.pointing .chrow .cxw{display:none}
 .stage{flex:1;overflow:hidden;position:relative;background:light-dark(#c9cdd2,#0b0d10);cursor:grab;touch-action:none}
 .stage.pan{cursor:grabbing}
 .figh{cursor:zoom-in}
+.trace{display:none}
+#sheet.vz .trace{display:inline}
+.vtrace{position:absolute;left:12px;bottom:12px;z-index:5;display:flex;gap:8px;align-items:center;padding:6px 8px 6px 12px;border-radius:8px;background:rgba(28,28,28,.88);color:#fff;font-size:12px}
+.vtrace[hidden]{display:none}
+.vtrace button{font:inherit;font-weight:600;color:#1c1c1c;background:#fff;border:0;border-radius:6px;padding:3px 8px;cursor:pointer}
 .figh .figb{opacity:0;transition:opacity .15s}
 .figh:hover .figb{opacity:1}
 .figh:hover>rect{fill:rgba(255,106,19,.06);stroke:#ff6a13;stroke-width:2;stroke-dasharray:8 6}

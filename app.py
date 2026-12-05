@@ -1931,6 +1931,27 @@ class Library:
                          (str(CATALOGUE_VERSION),))
         return out
 
+    def vector_path(self, file: str, page: int, figure: int | None = None) -> Path | None:
+        """The page's vector SVG (or, with `figure`, that figure's traced SVG) on disk; None when there is none."""
+        with self._lock:
+            if figure is None:
+                r = self._db.execute("SELECT p.svg_sha FROM pages p JOIN sources s ON s.id=p.source_id "
+                                     "WHERE s.key=? AND p.page=?", (file, page)).fetchone()
+            else:
+                r = self._db.execute("SELECT f.svg_sha FROM figures f JOIN sources s ON s.id=f.source_id "
+                                     "WHERE s.key=? AND f.page=? AND f.idx=?", (file, page, figure)).fetchone()
+        if not r or not r[0]:
+            return None
+        path = self.media._target("local", r[0], "svg")
+        return path if path.exists() else None
+
+    def vector_figures(self, file: str, page: int) -> list[int]:
+        """Indexes of the page's figures that have a traced SVG."""
+        with self._lock:
+            return [i for (i,) in self._db.execute(
+                "SELECT f.idx FROM figures f JOIN sources s ON s.id=f.source_id WHERE s.key=? AND f.page=? "
+                "AND f.svg_sha IS NOT NULL ORDER BY f.idx", (file, page))]
+
     def catalogue(self, file: str | None = None, section: int | str | None = None, page: int | None = None) -> dict:
         """The manuals as a person flips through them. No arguments: every manual's table of contents
         {"manuals": [{"file", "sections": [{"id", "level", "title", "pages": [a, b], "system"}]}]}; a file: that
@@ -2011,7 +2032,7 @@ class Library:
         with fitz.open(origin) as doc:
             for pg in need:
                 if 1 <= pg <= doc.page_count:
-                    data = doc[pg - 1].get_svg_image(text_as_path=False).encode("utf-8")
+                    data = doc[pg - 1].get_svg_image(text_as_path=True).encode("utf-8")
                     if len(data) <= PAGE_SVG_MAX_BYTES:
                         conn.execute("UPDATE pages SET svg_sha=? WHERE source_id=? AND page=?",
                                      (self.media.put(data, "svg", "page_svg", conn=conn), sid, pg))
@@ -3155,16 +3176,35 @@ def _page_ranges(pages: list[int]) -> str:
 PAGE_SVG_MAX_BYTES = 6_000_000  # a page SVG larger than this (huge embedded scans) keeps only the JPEG render
 
 
+TRACE_UPSCALE = 2  # thin (1 px) lines are lost when traced at their own size; traced 2x larger they all survive
+TRACE_THRESHOLD = 200  # grey anti-aliased line edges count as ink (measured: 100 % of line pixels kept)
+
+
 def trace_figure(png: bytes) -> str | None:
-    """A figure crop traced to SVG line art (vtracer, black and white). None when vtracer is missing or fails:
+    """A figure crop traced to SVG line art (vtracer, black and white), enlarged 2x first so 1-pixel lines survive,
+    with a viewBox so it scales into the figure's box at the crop's own size. None when vtracer is missing or fails:
     the raster crop is then the only version."""
     try:
         import vtracer
+        from PIL import Image
 
-        out = vtracer.Config.bw().convert_bytes(png)
+        img = Image.open(io.BytesIO(png)).convert("L")
+        w, h = img.size
+        big = img.resize((w * TRACE_UPSCALE, h * TRACE_UPSCALE), Image.LANCZOS)
+        buf = io.BytesIO()
+        big.save(buf, "PNG")
+        cfg = vtracer.Config(clustering="bw", filter_speckle=4 * TRACE_UPSCALE, binary_threshold=TRACE_THRESHOLD,
+                             mode="spline")
+        out = cfg.convert_bytes(buf.getvalue())
     except Exception:  # noqa: BLE001  (a trace is a nicety)
         return None
-    return out if isinstance(out, str) and "<svg" in out[:400] else None
+    if not isinstance(out, str) or "<svg" not in out[:400]:
+        return None
+    bw, bh = w * TRACE_UPSCALE, h * TRACE_UPSCALE
+    out = out.replace(f'width="{bw}" height="{bh}"', f'width="{w}" height="{h}"', 1)
+    if "viewBox" not in out[:400]:  # without a viewBox the browser can't scale it into the figure's box
+        out = out.replace("<svg ", f'<svg viewBox="0 0 {bw} {bh}" ', 1)
+    return out
 
 
 def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tuple],
@@ -3195,7 +3235,7 @@ def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tu
         traces.append(keep(trace.encode("utf-8"), "svg", "figure_svg", gray.shape[1], gray.shape[0]) if trace else None)
     svg = None
     try:  # the page as vector SVG: text stays text (sharp at any zoom); embedded figures keep their own resolution
-        data = pdf_page.get_svg_image(text_as_path=False).encode("utf-8")
+        data = pdf_page.get_svg_image(text_as_path=True).encode("utf-8")  # glyph outlines: the PDF's own font
         if len(data) <= PAGE_SVG_MAX_BYTES:
             svg = keep(data, "svg", "page_svg", w, h)
     except Exception:  # the JPEG render stays the fallback
@@ -13260,12 +13300,18 @@ class Server:
                 self._send(200, path.read_bytes(), ctype)
 
             def _page(self, rest: str, q: dict) -> None:
-                from urllib.parse import unquote
+                from urllib.parse import quote, unquote
 
                 parts = rest.split("/")
                 want_meta = parts[-1] == "meta"
                 if want_meta:
                     parts = parts[:-1]
+                trace = None
+                if len(parts) == 4 and parts[2] == "trace" and parts[3].removesuffix(".svg").isdigit():
+                    trace, parts = int(parts[3].removesuffix(".svg")), parts[:2]
+                want_svg = trace is not None or (len(parts) == 2 and parts[1].endswith(".svg"))
+                if want_svg:
+                    parts = [parts[0], parts[1].removesuffix(".svg")]
                 if len(parts) != 2:
                     return self._json({"error": "use /api/page/<file>/<page>[/meta]"}, 404)
                 file, num = unquote(parts[0]), parts[1].removesuffix(".jpg")
@@ -13273,9 +13319,19 @@ class Server:
                 if file not in counts or not num.isdigit() or not 1 <= int(num) <= counts[file]:
                     return self._json({"error": "no such page"}, 404)
                 page = int(num)
+                lib = server.core.library
+                if want_svg:  # catalogue v2: the vector page, or a figure's trace
+                    path = lib.vector_path(file, page, trace) if hasattr(lib, "vector_path") else None
+                    if path is None:
+                        return self._json({"error": "no vector version of this page"}, 404)
+                    return self._send(200, path.read_bytes(), "image/svg+xml", {"ETag": '"' + path.stem + '"'})
                 try:
                     if want_meta:
-                        return self._json(page_meta(server.core.library, file, page))
+                        meta = dict(page_meta(lib, file, page))
+                        if hasattr(lib, "vector_path") and lib.vector_path(file, page) is not None:
+                            meta["svg"] = f"/api/page/{quote(file)}/{page}.svg"
+                        meta["traces"] = lib.vector_figures(file, page) if hasattr(lib, "vector_figures") else []
+                        return self._json(meta)
                     dpi = int((q.get("dpi") or ["200"])[0]) if (q.get("dpi") or ["200"])[0].isdigit() else 200
                     path = render_page_jpeg(server.core.library, file, page, dpi)
                 except Exception as e:
