@@ -18,6 +18,7 @@
 - [ ] Stage 8: Model profiles and the unlocked specialist prompt
 - [ ] Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs
 - [ ] Stage 10: Model panels: one model by default, "+" to add as many as fit
+- [ ] Stage 10b: Decision router: a small model decides where every question goes before anything runs (system tags + search filter built early, T10b.0)
 - [ ] Stage 11: The council: consensus mode for 2 to N models
 - [ ] Stage 12: Speed pass (measured by the stress test)
 - [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
@@ -140,6 +141,7 @@ source reading of Strands, DeepSeek Harness, ProofAgent, Syrin and Hive.
 | **ProofAgent Harness** | A jury that **grades another agent's transcripts** (metrics, traps); deterministic no-LLM consensus with blind Delphi re-vote and debate only on split items; LangGraph + LangChain + LiteLLM | Not a runtime. Its jury pattern is ported into the council (Stage 11) as a **research jury**; optional red-team tool alongside the check set (dev only). |
 | **Syrin** | Python agent kit; "consensus" swarm = vote on whole answer texts (majority/unanimous/weighted); Ollama via LiteLLM; last commit May 2026 | Not used. Budget objects with an exceed policy are borrowed. |
 | **Hive** (Aden) | Platform whose "queen" generates and evolves agent graphs; own dashboard; LiteLLM pinned | Rejected: self-rewriting graphs vs rules in Core. |
+| **vLLM Semantic Router v0.5 "Ariadne"** (reviewed 2026-12-05) | Routing gateway: one decision model returns probabilities for typed questions; rules, guards and judges act on them; small model first with escalation; every decision recorded; serves its own models through its own runtime (`vllm-srun`) | Not embedded: a third server beside Ollama and llama.cpp; no Ollama support or latency figures published. Its ideas are ported into the decision router (Stage 10b, D11). |
 | **smolagents** (current) | See A3–A9, A13 | Removed in Stage 2. |
 
 ## Decisions
@@ -152,6 +154,13 @@ Rulings (owner, 2026-12-01):
   the winner lacks (then it stays for that only, e.g. cloud-only).
 - **E1 Local engines. Ruling:** Ollama, llama.cpp, **or both at once**; the user picks per model.
   Both-at-once relies on the placement manager (Stage 9) to keep the two engines from fighting over VRAM.
+- **D11 Decision router. Ruling (owner, 2026-12-05):** a small decision model reads every question before the
+  agent loop and decides the car system and area, the request type, difficulty, the tools needed, thinking and
+  whether the council joins (Stage 10b). Built in the app from vLLM Semantic Router v0.5's ideas, not embedded.
+  **Runs on CPU and system RAM by default** (owner: "prefer CPU and RAM versus GPU"), with a GPU as an option in
+  Settings → Router. **Auto-loads** the model it picks from the owner's panels; the route is shown and can be
+  overridden on every answer. The car-system search filter is built first, on rules (T10b.0, owner: "just
+  build"); the router model later sets the same tags.
 
 Recommended, waiting for the owner (recommended choice first):
 
@@ -769,7 +778,7 @@ llama.cpp and with one model on each engine (R1); a simulated 6-GPU inventory pl
 
 1. Default: **one open model panel**; its **Load model** picker lists every usable model grouped as
    **Local · Ollama**, **Local · llama.cpp** and **Cloud** (providers with a saved key). One model does
-   everything: no checker, no routing.
+   everything: no checker, and the decision router (Stage 10b) only tags the question (system, needs, thinking).
 2. Under it a collapsed **"+"** panel; clicking it opens a new model panel and a new "+" appears below.
    No limit on panels (R2); each shows engine, placement (GPU n / split / CPU / cloud), a VRAM bar, and,
    when it can't start now, the reason from the placement manager. × removes a panel.
@@ -783,6 +792,63 @@ llama.cpp and with one model on each engine (R1); a simulated 6-GPU inventory pl
 
 **Done when.** The owner builds a 1-model set-up, a researcher + 3 checkers (2 local + 2 cloud), and a
 4-member council (2 local + 2 cloud) in the UI, and each answers.
+
+## Stage 10b: Decision router: a small model decides where every question goes before anything runs  [ ]
+
+**Goal.** Owner (2026-12-05), after vLLM Semantic Router v0.5 (D11): a small decision model reads every question
+before the agent loop and decides which car system and area it is about, what kind of request it is, how hard it
+is, which tools it needs, whether to think, and which model answers; the app then loads that model
+automatically. It replaces the regex router (A8, removed in T10.4) and keeps retrieval to the right system, so a
+radiator question can't come back with a trunk-lid figure.
+
+**Ported from vLLM-SR (not embedded):** one decision model answering typed questions with probabilities; plain
+rules acting on those outputs; small model first, hard cases escalated ("System One Auto"); escalation on tool
+failures; every decision recorded.
+
+**Built first (T10b.0, owner "just build", 2026-12-05).** Car-system and area tags on every manual page and a
+system filter on search, on rules, with no router model yet:
+- `CAR_SYSTEMS` (19 systems: engine, lubrication, cooling, fuel, intake, exhaust, starting_charging, ignition,
+  clutch, transmission, driveshafts, suspension, wheels, brakes, steering, body, interior, hvac, electrical,
+  diagnostics) with VW repair-group numbers and words; `CAR_AREAS` (engine bay, front, rear, trunk, underbody,
+  interior, doors, roof; used to rank, never to hide).
+- `page_tags` table (system/area, score, method `rule` · `vision` · `owner` · `router`). Rules run at import and
+  once on any store an older build wrote (`meta.tags_version`); re-tagging only replaces `rule` tags.
+- `Library.search(..., systems=)` keeps to pages tagged with one of the systems plus untagged pages; when none
+  match, it shows every system and says so (`SearchHits.relaxed`); `hidden` counts what was left out.
+- The `search` tool: `system` argument (names, labels or "all"); without it, the system the search words name,
+  else the system of the user's question (the loop passes it; follow-ups inherit it); a last line says what it
+  kept to and how many pages it left out; each hit shows its systems. Tool timeline: "8 hits · cooling".
+- Photo answers' candidate figures keep to the question's system too.
+
+**Steps (router, T10b.1–T10b.5).**
+1. **Decision schema** (structured output; every field with a probability): `system` (set, the same tags as
+   `CAR_SYSTEMS`), `area` (choice), `type` (spec look-up · how-to · where-is · diagnosis · off-manual /
+   modification · follow-up · free chat · off-topic), `difficulty` (0–1), `needs` (set: manual pages ·
+   figures / vision · web · calculation · data analysis · video clip · diagram · photo comparison), `think`,
+   `council` (an input to C8 Auto), `vehicle` (span).
+2. **Where it runs (owner: CPU and RAM preferred, GPU optional).** Settings → Router → Device: **CPU** (default)
+   · GPU n. A small model (0.6–4B class, chosen by the routing set and its CPU speed) loaded at session start,
+   kept for the session, freed on close (R5); counts in the placement plan only when put on a GPU.
+3. **Model choice (owner: auto-load).** Rules act on the decision and choose among the owner's panels only:
+   easy manual look-ups → the fastest capable panel; hard questions, diagnosis and off-manual work → the largest
+   panel with thinking on; needs vision → a vision panel; `council` yes with Consensus on Auto → the council.
+   The placement manager loads the choice automatically (swapping if allowed; with swapping off it picks among
+   loaded models and says so). Low router confidence → the default panel, never a guess.
+4. **Retrieval and tools.** The router's `system` replaces the rule-based question systems of T10b.0; only the
+   needed tools go into the schema (the Web switch still wins, D5); `think` per question (Stage 8 can override).
+5. **Escalation (small first).** To the next bigger panel when the completion check still fails after the
+   fix-up retries, when the tool-error rate passes a threshold, or when the model says it can't answer from the
+   evidence; shown in the timeline.
+6. **Route chip** on every answer (system, type, model, think, why); click to re-run with another model or
+   route; overrides logged. Settings → Router: on/off, device, router model, confidence threshold, escalation.
+7. **Logged:** every decision to the Models log (`purpose: route`) with probabilities, rule, chosen model,
+   load/queue time, router latency, escalations, overrides.
+8. **Routing set (B1):** ~100 questions labelled with system, area, type, needs and difficulty, drafted from
+   the owner's manuals and confirmed by him; marked by code; the stress test measures routing time on CPU and GPU.
+
+**Done when.** Every answer on the owner's PC goes through the router; routing set: system ≥ 95 %, type ≥ 90 %;
+routing adds ≤ 2 s on CPU once loaded; the radiator question never returns a trunk figure; an escalation is
+seen in a real run.
 
 ## Stage 11: The council: consensus mode for 2 to N models  [ ]
 
@@ -929,3 +995,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 3 | (this commit) | Donut colour: green holds longer, red comes later (hue = 120 × (1 − (p/100)^1.9)). |
 | 2026-12-04 | 4 | (this commit) | Stage 4 built: Markdown answers by default (D2), format pass to step cards (Auto/Always/Ask), step tiers (D8), job help (before/after, tools, parts, torque table, time, difficulty), code-built flow diagram linked to the cards plus optional layout/wiring spec (D9, Mermaid 11.17.2 vendored), Show as text / Make step cards, job sheet export (PDF with tables and diagram pages, Word, Markdown), background history summary past 70 %. Regex router removal moved to Stage 10. 557 tests pass. |
 | 2026-12-04 | 5 | (this commit) | Stage 5 built: view_page, view_figure, zoom, mark_part for vision models; image ids and 0–1000 coordinates; model marks drive the step ring and are drawn on the user's photo; image budget (default 4, Settings → Chat) in both loops; phone photos by QR (LAN-only link, 15 min, token); photo prompt compares with figures. 569 tests pass. |
+| 2026-12-05 | 10b | (this commit) | Owner, after vLLM Semantic Router v0.5: a decision model before everything (D11: CPU and RAM by default, GPU optional; auto-loads the model it picks). Stage 10b added. Built now (T10b.0, "just build"): car-system and area tags on every manual page (rules at import and once on older stores, `page_tags`), search keeps to the question's system with relaxation and a "left out" count, `system` argument on the search tool, follow-ups inherit the system, tool timeline shows it. Owner check: ask a radiator how-to on his manuals; the trunk-lid page must not appear, and the tool line should read "N hits · cooling". |

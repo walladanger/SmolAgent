@@ -1227,6 +1227,7 @@ class Hit:
     cue_ms: int | None = None
     attribution: str = ""
     citation: str = ""  # how to cite it: (File.pdf, p.N), (Diagnostic data: VAG fault codes), ...
+    systems: list = field(default_factory=list)  # the page's car-system tags (Stage 10b), strongest first
 
 
 @dataclass
@@ -1659,6 +1660,7 @@ class Library:
         conn.execute("DELETE FROM codes WHERE source_id=?", (sid,))
         if fitments:
             conn.execute("DELETE FROM fitments WHERE target='source' AND target_id=?", (sid,))
+        conn.execute("DELETE FROM page_tags WHERE source_id=? AND method='rule'", (sid,))
         for t in ("chunks", "legend_items", "specs", "tables_", "procedures", "figures", "sections", "pages"):
             conn.execute(f"DELETE FROM {t} WHERE source_id=?", (sid,))
 
@@ -1730,6 +1732,7 @@ class Library:
                                for c in imp.chunks]
                 self._insert_chunks(conn, sid, imp.chunks, embs, section_ids)
                 self._write_extras(conn, sid, imp, sec_ids, page_sec)
+                retag_pages(conn, sid)
                 for f in rows:
                     conn.execute("INSERT INTO fitments(target, target_id, make, model, model_code, year_from, "
                                  "year_to, engine, gearbox, market) VALUES('source',?,?,?,?,?,?,?,?,?)",
@@ -1833,16 +1836,18 @@ class Library:
         return [int(best_ids[i]) for i in order[:n]]
 
     def search(self, query: str, k: int = 8, kinds: list[str] | None = None, tiers: list[str] | None = None,
-               vehicle: dict | None = None) -> list[Hit]:
+               vehicle: dict | None = None, systems: list[str] | None = None) -> "SearchHits":
         """Hybrid search: exact codes first (P0300, G341, part numbers), then FTS5 bm25 and the vector index
-        fused with RRF; filtered by chunk kind, source tier and the vehicle's fitment; one hit per page."""
+        fused with RRF; filtered by chunk kind, source tier and the vehicle's fitment; one hit per page.
+        `systems` (car-system tags, Stage 10b) keeps to pages tagged with one of them plus untagged pages; when
+        none of those match, every system is shown and the result says it was relaxed."""
         if not query or not query.strip():
-            return []
+            return SearchHits(systems=systems)
         with self._search_lock:
             if self._sdb.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is None:
-                return []
+                return SearchHits(systems=systems)
         qv = self.embedder.embed_query(query)
-        filtered = bool(kinds or tiers or vehicle)
+        filtered = bool(kinds or tiers or vehicle or systems)
         n = 100 if filtered else CANDIDATES
         fused: dict[int, float] = {}
         with self._search_lock:
@@ -1864,7 +1869,7 @@ class Library:
             for rank, cid in enumerate(self._vec_candidates(qv, n), 1):
                 fused[cid] = fused.get(cid, 0.0) + 1.0 / (RRF_K + rank)
             if not fused:
-                return []
+                return SearchHits(systems=systems)
             ids = list(fused)
             rows = {}
             for i in range(0, len(ids), 500):
@@ -1906,8 +1911,31 @@ class Library:
                     continue
             where = (r[1], r[2], r[5]) if (r[2] is not None or r[5] is not None) else (r[1], r[10] or cid)
             best.setdefault(where, (r, sc))
-        hits = []
-        for rank, (r, sc) in enumerate(list(best.values())[:k], 1):
+        tags: dict[tuple, list[str]] = {}
+        pages = list({(r[1], r[2]) for r, _sc in best.values() if r[2] is not None})
+        with self._search_lock:
+            for i in range(0, len(pages), 400):
+                part = pages[i:i + 400]
+                cond = " OR ".join("(source_id=? AND page=?)" for _ in part)
+                for sid_, pg_, tag in self._sdb.execute(
+                        f"SELECT source_id, page, tag FROM page_tags WHERE kind='system' AND ({cond}) "
+                        "ORDER BY score DESC", [v for sp in part for v in sp]):
+                    lst = tags.setdefault((sid_, pg_), [])
+                    if tag not in lst:
+                        lst.append(tag)
+        picked = list(best.values())
+        hidden, relaxed = 0, False
+        if systems:
+            want = set(systems)
+            keep = [(r, sc) for r, sc in picked if not tags.get((r[1], r[2])) or want & set(tags[(r[1], r[2])])]
+            matched = any(want & set(tags.get((r[1], r[2]), ())) for r, _sc in keep)
+            if matched:
+                hidden = len(picked) - len(keep)
+                picked = keep
+            else:
+                relaxed = True
+        hits = SearchHits(systems=systems, hidden=hidden, relaxed=relaxed)
+        for rank, (r, sc) in enumerate(picked[:k], 1):
             _cid, sid, page, kind, text, seg, key, title, tier, owner, ref = r
             if page is not None:
                 ev, cite = f"pg:{sid}:{page}", f"({key}, p.{page})"
@@ -1917,7 +1945,8 @@ class Library:
                 ev, cite = f"seg:{seg}@0", f"({title or key})"
             hits.append(Hit(rank, key, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc,
                             evidence_id=ev, source_title=title or key, tier=tier, owner=owner or "",
-                            attribution=f"{owner}" if owner else "", citation=cite))
+                            attribution=f"{owner}" if owner else "", citation=cite,
+                            systems=list(tags.get((sid, page), []))))
         return hits
 
     # -- lookups ----------------------------------------------------------
@@ -2231,6 +2260,294 @@ def extract_codes(text: str) -> list[tuple[str, str]]:
     return list(dict.fromkeys(out))
 
 
+# ===== SYSTEMS =====
+# Car-system and area tags on manual pages (roadmap Stage 10b, first part, owner 2026-12-05): every page gets the
+# systems it is about (cooling, brakes, body...) and where on the car (engine bay, trunk...), by rules at import and
+# for every store opened by an older build. Search keeps to the question's system, so a radiator question can't come
+# back with a trunk-lid figure. The decision router (Stage 10b) will set the same tags from a small model later;
+# the vision catalogue and the owner can add tags with their own method, which a re-tag never touches.
+
+SYSTEM_TAGS_VERSION = 1
+
+# tag -> (label, VW repair groups, words). Words are matched whole, case-insensitive; a phrase counts once per page.
+CAR_SYSTEMS: dict[str, tuple[str, tuple[int, ...], tuple[str, ...]]] = {
+    "engine": ("Engine mechanical", (10, 13, 15), (
+        "cylinder head", "cylinder block", "engine block", "crankshaft", "camshaft", "timing chain", "timing belt",
+        "chain tensioner", "belt tensioner", "ribbed belt", "poly v-belt", "valve cover", "cylinder head cover",
+        "piston", "connecting rod", "balance shaft", "engine mount", "engine support", "tappet", "rocker arm",
+        "valve timing", "sealing flange", "engine mechanics", "assembly mounting")),
+    "lubrication": ("Lubrication", (17,), (
+        "oil pump", "oil filter", "oil pan", "oil sump", "oil cooler", "oil pressure", "engine oil", "oil level",
+        "oil drain plug", "oil separator", "crankcase ventilation", "lubrication")),
+    "cooling": ("Cooling", (19,), (
+        "radiator", "coolant", "coolant pump", "water pump", "thermostat", "coolant hose", "expansion tank",
+        "coolant reservoir", "radiator fan", "cooling fan", "fan shroud", "coolant temperature", "antifreeze",
+        "cooling system", "coolant circuit", "auxiliary heater pump", "coolant thermostat")),
+    "fuel": ("Fuel supply and injection", (20, 23, 24), (
+        "fuel pump", "fuel tank", "fuel filter", "fuel rail", "injector", "injection valve", "high-pressure pump",
+        "high pressure pump", "fuel pressure", "fuel line", "fuel supply", "fuel gauge sender", "fuel delivery",
+        "activated charcoal", "filler neck", "fuel system")),
+    "intake": ("Intake and turbo", (21, 22), (
+        "turbocharger", "turbo", "intercooler", "charge air", "charge pressure", "wastegate", "boost pressure",
+        "intake manifold", "air filter", "air cleaner", "throttle valve", "throttle body", "mass air flow",
+        "air mass meter", "diverter valve", "recirculating air valve", "intake air", "supercharger")),
+    "exhaust": ("Exhaust and emissions", (26,), (
+        "exhaust", "catalytic converter", "catalyst", "muffler", "silencer", "downpipe", "exhaust manifold",
+        "oxygen sensor", "lambda probe", "lambda sensor", "exhaust gas recirculation", "egr", "particulate filter",
+        "secondary air")),
+    "starting_charging": ("Starting and charging", (27,), (
+        "starter", "alternator", "generator", "battery", "voltage regulator", "battery terminal", "charging")),
+    "ignition": ("Ignition", (28,), (
+        "spark plug", "ignition coil", "glow plug", "knock sensor", "ignition system", "ignition timing")),
+    "clutch": ("Clutch", (30,), (
+        "clutch", "pressure plate", "clutch disc", "release bearing", "clutch slave cylinder",
+        "clutch master cylinder", "dual-mass flywheel", "dual mass flywheel", "flywheel")),
+    "transmission": ("Transmission", (32, 34, 35, 37, 38, 39), (
+        "gearbox", "transmission", "dsg", "dual clutch", "selector lever", "gear selector", "shift mechanism",
+        "selector mechanism", "mechatronic", "final drive", "differential", "atf", "gear oil", "transfer case",
+        "selector cable", "shift cable", "angle drive")),
+    "driveshafts": ("Drive shafts", (), (
+        "drive shaft", "driveshaft", "drive axle", "cv joint", "constant velocity joint", "outer joint",
+        "inner joint", "propshaft", "prop shaft", "joint boot")),
+    "suspension": ("Suspension", (40, 42, 43), (
+        "shock absorber", "suspension strut", "strut", "coil spring", "control arm", "wishbone", "ball joint",
+        "anti-roll bar", "stabilizer bar", "stabiliser bar", "subframe", "wheel bearing", "wheel hub",
+        "coupling rod", "trailing arm", "transverse link", "wheel alignment", "camber", "front axle", "rear axle",
+        "suspension")),
+    "wheels": ("Wheels and tyres", (44,), (
+        "wheel bolt", "tyre", "tire", "tyre pressure", "tire pressure", "rim", "spare wheel", "wheel change",
+        "tire pressure monitoring", "tyre pressure monitoring")),
+    "brakes": ("Brakes", (45, 46, 47), (
+        "brake", "brakes", "caliper", "brake pad", "brake pads", "brake disc", "brake rotor", "brake fluid",
+        "brake booster", "brake servo", "abs", "esp", "handbrake", "parking brake", "electromechanical parking brake",
+        "brake line", "brake hose", "brake carrier", "brake system", "bleeding")),
+    "steering": ("Steering", (48,), (
+        "steering", "tie rod", "track rod", "steering rack", "steering gear", "steering column", "steering wheel",
+        "power steering", "steering angle")),
+    "body": ("Body exterior", (50, 51, 53, 55, 56, 57, 63, 64, 66), (
+        "bumper", "bonnet", "hood", "fender", "wing", "lock carrier", "grille", "radiator grille", "door",
+        "tailgate", "trunk lid", "boot lid", "rear lid", "luggage compartment lid", "sunroof", "sliding sunroof",
+        "exterior mirror", "windscreen", "windshield", "window", "window regulator", "glass", "sill",
+        "wheel housing liner", "wheel housing", "underbody", "noise insulation", "sealing strip", "door lock",
+        "body", "spoiler", "trim strip", "lock", "hinge")),
+    "interior": ("Interior", (58, 68, 69, 70, 72, 74), (
+        "seat", "seats", "trim panel", "interior trim", "dash panel", "dashboard", "centre console", "center console",
+        "headliner", "roof trim", "carpet", "glove box", "glove compartment", "airbag", "seat belt",
+        "belt tensioner", "door trim", "pillar trim", "cup holder", "sun visor", "interior")),
+    "hvac": ("Heating and air conditioning", (80, 82, 87), (
+        "air conditioning", "a/c", "a/c compressor", "air conditioner compressor", "refrigerant", "refrigerant circuit",
+        "condenser", "evaporator", "heater core", "heat exchanger", "fresh air blower", "blower", "climatronic",
+        "dust and pollen filter", "pollen filter", "cabin filter", "heater", "heating", "air distribution")),
+    "electrical": ("Electrical", (90, 91, 92, 94, 96, 97), (
+        "fuse", "relay", "wiring", "wiring harness", "connector", "control unit", "headlight", "headlamp",
+        "tail light", "tail lamp", "bulb", "wiper", "washer system", "horn", "instrument cluster", "switch",
+        "can bus", "earth connection", "ground connection", "radio", "navigation", "aerial", "antenna",
+        "electrical system", "current flow diagram", "light")),
+    "diagnostics": ("Diagnostics", (1,), (
+        "fault code", "dtc", "diagnosis", "vehicle diagnostic tester", "diagnostic tester", "guided fault finding",
+        "self-diagnosis", "on board diagnosis", "obd", "readiness code", "adaptation", "coding", "measured value",
+        "measuring value block")),
+}
+
+# where on the car; used to rank, never to hide
+CAR_AREAS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "engine_bay": ("Engine bay", ("engine compartment", "engine bay", "under the bonnet", "under the hood",
+                                  "plenum chamber", "engine cover")),
+    "front": ("Front", ("front bumper", "lock carrier", "front end", "radiator grille", "headlight", "front axle",
+                        "front wheel", "front of vehicle", "front of the vehicle")),
+    "rear": ("Rear", ("rear bumper", "rear axle", "rear wheel", "tail light", "rear of vehicle", "rear of the vehicle",
+                      "rear end")),
+    "trunk": ("Trunk", ("luggage compartment", "trunk", "boot", "rear lid", "boot lid", "trunk lid", "spare wheel well")),
+    "underbody": ("Underbody", ("underbody", "underside", "noise insulation", "subframe", "vehicle lifted",
+                                "lifting platform", "from below")),
+    "interior": ("Interior", ("passenger compartment", "interior", "footwell", "dash panel", "centre console",
+                              "center console", "seat", "cabin", "headliner")),
+    "doors": ("Doors", ("front door", "rear door", "door trim", "door lock", "window regulator", "door")),
+    "roof": ("Roof", ("roof", "sunroof", "headliner", "roof trim")),
+}
+
+# words that sit inside another system's phrases and would mislead on their own ("brake" in "brake light")
+_SYSTEM_NOT = {"brakes": ("brake light", "brake lights", "brake light switch"),
+               "cooling": ("charge air cooler", "oil cooler", "egr cooler"),
+               "hvac": ("compressor wheel", "turbo compressor"),
+               "electrical": ("light alloy",),
+               "body": ("door contact switch",)}
+
+_REPAIR_GROUP_RE = re.compile(r"\b(?:rep(?:air)?\.?\s*gr(?:oup|p)?\.?|rg)\s*(\d{1,2})\b", re.I)
+_GROUP_SYSTEM = {g: tag for tag, (_l, groups, _w) in CAR_SYSTEMS.items() for g in groups}
+
+
+def _phrase_re(words: tuple[str, ...]) -> re.Pattern:
+    alts = sorted({w.lower() for w in words}, key=len, reverse=True)
+    return re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in alts) + r")(?![a-z0-9])")
+
+
+_SYSTEM_RES = {tag: _phrase_re(words) for tag, (_l, _g, words) in CAR_SYSTEMS.items()}
+_SYSTEM_NOT_RES = {tag: _phrase_re(words) for tag, words in _SYSTEM_NOT.items()}
+_AREA_RES = {tag: _phrase_re(words) for tag, (_l, words) in CAR_AREAS.items()}
+
+
+def _norm_text(text: str) -> str:
+    return re.sub(r"[_\s]+", " ", (text or "").lower())
+
+
+def _count(rx: re.Pattern, text: str, not_rx: re.Pattern | None = None) -> int:
+    if not text:
+        return 0
+    if not_rx is not None:
+        text = not_rx.sub(" ", text)
+    return len(rx.findall(text))
+
+
+def system_scores(text: str = "", titles: str = "", strong: str = "") -> dict[str, float]:
+    """Raw score per car system: words in the body text count 1 each (at most 6), in the page title 3, in the
+    manual's and section's titles 4; a VW repair group number ("Rep. Gr. 19") counts 5."""
+    text, titles, strong = _norm_text(text), _norm_text(titles), _norm_text(strong)
+    out: dict[str, float] = {}
+    for tag, rx in _SYSTEM_RES.items():
+        nx = _SYSTEM_NOT_RES.get(tag)
+        s = min(_count(rx, text, nx), 6) + 3 * min(_count(rx, titles, nx), 2) + 4 * min(_count(rx, strong, nx), 2)
+        if s:
+            out[tag] = float(s)
+    for m in _REPAIR_GROUP_RE.finditer(" ".join((strong, titles, text))):
+        tag = _GROUP_SYSTEM.get(int(m.group(1)))
+        if tag:
+            out[tag] = out.get(tag, 0.0) + 5.0
+    return out
+
+
+def _top(scores: dict[str, float], floor: float, share: float, most: int) -> dict[str, float]:
+    if not scores:
+        return {}
+    best = max(scores.values())
+    if best < floor:
+        return {}
+    keep = sorted(((t, s) for t, s in scores.items() if s >= max(floor, share * best)), key=lambda kv: -kv[1])[:most]
+    return {t: round(s / best, 3) for t, s in keep}
+
+
+def tag_page(text: str, title: str = "", strong: str = "") -> dict[str, dict[str, float]]:
+    """{"system": {tag: 0..1}, "area": {tag: 0..1}} for one manual page. `strong` is the manual's title and the
+    page's section titles; `title` the page's own heading. At most 3 systems and 2 areas; nothing when the page
+    gives too little to go on (a cover or a blank page is untagged, and untagged pages are never filtered out)."""
+    systems = _top(system_scores(text, title, strong), floor=3.0, share=0.45, most=3)
+    whole = " ".join((_norm_text(strong), _norm_text(title), _norm_text(title), _norm_text(text)))
+    areas = _top({t: float(_count(rx, whole)) for t, rx in _AREA_RES.items() if _count(rx, whole)},
+                 floor=2.0, share=0.5, most=2)
+    return {"system": systems, "area": areas}
+
+
+def query_systems(text: str) -> list[str]:
+    """The car systems a question or search is about, strongest first (at most 2); [] when it names none. A
+    word counts as strongly as a title does here: questions are short."""
+    scores = system_scores(titles=text)
+    return list(_top(scores, floor=3.0, share=0.6, most=2))
+
+
+def parse_systems(value) -> list[str] | None:
+    """A system argument from a tool call or the API: "cooling", "cooling, brakes", ["cooling"]; "all"/"any"
+    means no filter ([]); None when not given. Labels ("Heating and air conditioning") and unknown words are
+    matched loosely; nothing recognisable returns None."""
+    if value is None or value == "":
+        return None
+    items = value if isinstance(value, (list, tuple)) else re.split(r"[,;/|]", str(value))
+    out: list[str] = []
+    for raw in items:
+        w = _norm_text(str(raw)).strip()
+        if not w:
+            continue
+        if w in ("all", "any", "none", "*", "off"):
+            return []
+        key = w.replace(" ", "_")
+        if key in CAR_SYSTEMS:
+            hit = key
+        else:
+            hit = next((t for t, (label, _g, _w) in CAR_SYSTEMS.items() if label.lower() == w), None)
+            if hit is None:
+                found = query_systems(w) or list(_top(system_scores(titles=w), 1.0, 0.6, 1))
+                hit = found[0] if found else None
+        if hit and hit not in out:
+            out.append(hit)
+    return out or None
+
+
+def system_label(tag: str) -> str:
+    return CAR_SYSTEMS.get(tag, (tag.replace("_", " ").capitalize(),))[0]
+
+
+def retag_pages(conn: sqlite3.Connection, source_id: int | None = None) -> int:
+    """Write the rule tags (method 'rule') of every page of one manual, or of every manual when `source_id` is
+    None. Tags from other methods (the vision catalogue, the owner) are kept. Caller holds the transaction.
+    Returns the number of pages tagged."""
+    srcs = conn.execute("SELECT id, COALESCE(title, key), key FROM sources WHERE kind='manual'" +
+                        (" AND id=?" if source_id is not None else ""),
+                        (() if source_id is None else (source_id,))).fetchall()
+    n = 0
+    for sid, title, key in srcs:
+        conn.execute("DELETE FROM page_tags WHERE source_id=? AND method='rule'", (sid,))
+        secs = conn.execute("SELECT title, page_from, page_to FROM sections WHERE source_id=? ORDER BY level",
+                            (sid,)).fetchall()
+        manual = f"{title} {Path(key).stem}"
+        rows = []
+        for page, text, diagram, ptitle in conn.execute(
+                "SELECT page, text, diagram_text, title FROM pages WHERE source_id=? ORDER BY page", (sid,)):
+            sec = " ".join(t for t, a, b in secs if a is not None and a <= page <= (b or a))
+            tags = tag_page(f"{text}\n{diagram}", ptitle or "", f"{manual} {sec}")
+            for kind, got in tags.items():
+                rows += [(sid, page, kind, tag, score, "rule") for tag, score in got.items()]
+            n += 1 if tags["system"] or tags["area"] else 0
+        conn.executemany("INSERT INTO page_tags(source_id, page, kind, tag, score, method) VALUES(?,?,?,?,?,?)", rows)
+    return n
+
+
+def ensure_page_tags(conn: sqlite3.Connection) -> bool:
+    """Tag the pages of a store written before the tags existed (or by an older tagging rule set). True when it
+    re-tagged. Runs in its own transaction; a store opened read-only by another build is left alone."""
+    got = conn.execute("SELECT value FROM meta WHERE key='tags_version'").fetchone()
+    if got is not None and int(got[0] or 0) >= SYSTEM_TAGS_VERSION:
+        return False
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        retag_pages(conn)
+        conn.execute("INSERT OR REPLACE INTO meta VALUES('tags_version', ?)", (str(SYSTEM_TAGS_VERSION),))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return True
+
+
+class SearchHits(list):
+    """Library.search's hits (a plain list of Hit) plus what the system filter did: `systems` it kept to,
+    `hidden` hits from other systems it left out, `relaxed` when nothing matched and every system was shown."""
+    systems: list[str]
+    hidden: int
+    relaxed: bool
+
+    def __init__(self, hits=(), systems: list[str] | None = None, hidden: int = 0, relaxed: bool = False) -> None:
+        super().__init__(hits)
+        self.systems, self.hidden, self.relaxed = list(systems or []), hidden, relaxed
+
+
+def question_systems(messages: list[dict], back: int = 3) -> list[str]:
+    """The car systems of the conversation's latest user question; a follow-up that names none ("what torque for
+    that one?") takes those of the last of the `back` user messages before it that names one."""
+    seen = 0
+    for m in reversed(messages or []):
+        if m.get("role") != "user":
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+        got = query_systems(str(content or "")[:2000])
+        if got:
+            return got
+        seen += 1
+        if seen >= back:
+            break
+    return []
+
+
 # ===== STORE =====
 # The knowledge store (roadmap v0.4 Stage 7, spec docs/superpowers/specs/2026-12-01-knowledge-store-design.md):
 # one SQLite file (carlib.db, WAL) holds every kind of car knowledge, and a content-addressed media folder holds
@@ -2269,6 +2586,12 @@ CREATE TABLE IF NOT EXISTS pages(
     label TEXT, text TEXT NOT NULL, diagram_text TEXT NOT NULL, has_images INTEGER NOT NULL,
     render_sha TEXT REFERENCES media(sha256), title TEXT, meta_json TEXT, lines_json TEXT,
     PRIMARY KEY(source_id, page));
+CREATE TABLE IF NOT EXISTS page_tags(
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE, page INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('system','area')), tag TEXT NOT NULL, score REAL NOT NULL DEFAULT 1,
+    method TEXT NOT NULL DEFAULT 'rule');  -- rule (import), vision (catalogue), owner, router
+CREATE INDEX IF NOT EXISTS page_tags_page ON page_tags(source_id, page);
+CREATE INDEX IF NOT EXISTS page_tags_tag ON page_tags(kind, tag);
 CREATE TABLE IF NOT EXISTS sections(
     id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
     parent_id INTEGER, level INTEGER NOT NULL, title TEXT NOT NULL, page_from INTEGER, page_to INTEGER);
@@ -2485,6 +2808,7 @@ def open_store(path: Path) -> sqlite3.Connection:
             conn.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", (k, v))
         if has_vec:
             sync_vectors(conn)
+        ensure_page_tags(conn)
     except BaseException:
         conn.close()
         raise
@@ -3144,10 +3468,17 @@ TRUNCATED_MARK = "\n[…truncated]"
 class SearchManualsTool(Tool):
     name = "search_manuals"
     description = ("Search the user's repair manuals. Returns numbered hits as: [n] (File.pdf, p.N) [text|diagram] "
-                   "[source tier · evidence id] snippet. Cite pages exactly as written there: (File.pdf, p.N).")
+                   "[source tier · evidence id] [car systems] snippet. Cite pages exactly as written there: "
+                   "(File.pdf, p.N). Results keep to the car system the search (or the question) is about; the last "
+                   'line says which and how many other-system pages were left out. Pass system="all" to see every '
+                   "system, or name the system for a job step that belongs to another one (e.g. body for the bumper "
+                   "on a radiator job).")
     inputs = {
         "query": {"type": "string", "description": "What to look for: part names, component codes, fault codes, synonyms."},
         "k": {"type": "integer", "description": "Max number of hits (default 8).", "nullable": True},
+        "system": {"type": "string", "nullable": True, "description":
+                   "Car system(s) to keep to, comma-separated: " + ", ".join(CAR_SYSTEMS) +
+                   '; "all" for every system. Leave out to use the system the search words name.'},
     }
     output_type = "string"
 
@@ -3155,12 +3486,35 @@ class SearchManualsTool(Tool):
         super().__init__()
         self.library = library
 
-    def forward(self, query: str, k: int | None = None) -> str:
-        hits = self.library.search(query, k=k or 8)
+    def forward(self, query: str, k: int | None = None, system: str | None = None,
+                context: list[str] | None = None) -> str:
+        """`context`: the systems of the user's question (the loop passes them); used when neither `system` nor
+        the search words name one."""
+        asked = parse_systems(system)
+        if asked is not None:
+            systems, why = asked, "as asked"
+        else:
+            systems, why = query_systems(query), "from the search words"
+            if not systems and context:
+                systems, why = list(context), "from the question"
+        try:
+            hits = self.library.search(query, k=k or 8, systems=systems or None)
+        except TypeError:  # a stand-in library without the system filter
+            hits, systems = self.library.search(query, k=k or 8), []
         if not hits:
             return f'No matches for "{query}".'
-        return "\n".join(f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}] "
-                         f"{h.snippet}" for h in hits)
+        lines = [f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}]"
+                 + (f" [{', '.join(h.systems)}]" if getattr(h, "systems", None) else "") + f" {h.snippet}"
+                 for h in hits]
+        names = ", ".join(systems or [])
+        if getattr(hits, "relaxed", False):
+            lines.append(f"(No {names} pages matched, so every car system is shown.)")
+        elif systems:
+            hidden = getattr(hits, "hidden", 0)
+            lines.append(f"(Kept to car system: {names}, {why}." + (
+                f" {hidden} page{'s' if hidden != 1 else ''} from other systems left out;" if hidden else "")
+                + ' system="all" shows every system.)')
+        return "\n".join(lines)
 
 
 def _resolve_file(pc: dict[str, int], name: str) -> str | None:
@@ -4624,6 +4978,7 @@ class LoopContext:
     spills: dict[str, str] = field(default_factory=dict)
     read: set = field(default_factory=set)  # (file, page) opened during this answer
     calls: list[dict] = field(default_factory=list)  # every tool call: name, arguments, seconds, ok
+    systems: list[str] = field(default_factory=list)  # car systems of the user's question (search keeps to them)
 
 
 def tool_summary(name: str, text: str) -> str:
@@ -4632,7 +4987,8 @@ def tool_summary(name: str, text: str) -> str:
     base = name.split("__")[-1]
     if base in ("search", "search_manuals"):
         n = len(re.findall(r"(?m)^\[\d+\] ", text))
-        return f"{n} hit{'s' if n != 1 else ''}" if n else "no matches"
+        kept = re.search(r"\(Kept to car system: (.+?), (?:from|as asked)", text)
+        return (f"{n} hit{'s' if n != 1 else ''}" + (f" · {kept.group(1)}" if kept else "")) if n else "no matches"
     first = text.strip().split("\n", 1)[0]
     if first.startswith(("No ", "Unknown tool", "The tool")):
         return _cut(first, 90)
@@ -4657,6 +5013,8 @@ def store_tools(library: "Library") -> list[AgentTool]:
     def wrap(t, name: str | None = None, aliases: tuple = (), refs: Callable[[dict], list[dict]] | None = None):
         def run(args: dict, ctx: LoopContext) -> ToolResult:
             clean = {k: v for k, v in args.items() if k in t.inputs}
+            if isinstance(t, SearchManualsTool):
+                clean["context"] = list(getattr(ctx, "systems", None) or [])
             text = t.forward(**clean)
             return ToolResult(str(text), refs=refs(args) if refs else [])
         return AgentTool(name or t.name, t.description, _inputs_schema(t.inputs), run, aliases)
@@ -4783,7 +5141,7 @@ class OwnLoop:
         """`messages` is the conversation so far plus the new user message; it is extended in place with this
         turn's assistant and tool messages (the session keeps it)."""
         budget = budget or Budget()
-        ctx = LoopContext(stop=stop or threading.Event())
+        ctx = LoopContext(stop=stop or threading.Event(), systems=question_systems(messages))
         msgs = messages
         if self.system and not (msgs and msgs[0]["role"] == "system"):
             msgs.insert(0, {"role": "system", "content": self.system})
@@ -5215,7 +5573,7 @@ class StrandsLoop:
     def run(self, model: "ChatModel", messages: list[dict], budget: Budget | None = None,
             stop: threading.Event | None = None, tools_on: bool = True) -> Iterator[LoopEvent]:
         budget = budget or Budget()
-        ctx = LoopContext(stop=stop or threading.Event())
+        ctx = LoopContext(stop=stop or threading.Event(), systems=question_systems(messages))
         try:
             k = _strands_kit()
             smodel, native = strands_model(model, self.native)
@@ -9093,7 +9451,7 @@ class Core:
         if len(_tokens(q)) < 2:
             return []
         out = []
-        for h in self.library.search(q, k=12, kinds=["text", "diagram"]):
+        for h in self.library.search(q, k=12, kinds=["text", "diagram"], systems=query_systems(q) or None):
             if len(out) >= n:
                 break
             if any(o[0] == h.file and o[1] == h.page for o in out):
