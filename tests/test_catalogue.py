@@ -407,3 +407,37 @@ def test_trace_keeps_one_pixel_lines():
     shapes = len(re.findall(r"M\s*-?[\d.]", svg))
     assert shapes >= 13, shapes  # a trace that loses lines would show a drawing missing parts
     assert 'viewBox="0 0 1800 600"' in svg[:400] and 'width="900" height="300"' in svg[:400]
+
+
+# ---- Task 11: the radiator case end to end, through the server the UI calls ----
+@pytest.fixture
+def radiator_server(tmp_path, monkeypatch, embedder, radiator_manual_pdf):
+    import shutil
+
+    monkeypatch.setenv("SMOLAGENT_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(radiator_manual_pdf, folder / "radiator.pdf")
+    core = app.Core(home=tmp_path / "home")
+    core.library = app.Library(tmp_path / "home", embedder)
+    core.library.index_folder(folder)
+    srv = app.Server(core, app.ui_dir())
+    base = srv.start().split("/?")[0]
+    yield srv, base
+    srv.stop()
+    core.library.close()
+
+
+def test_radiator_answer_never_shows_the_trunk(radiator_server):
+    import requests
+
+    srv, base = radiator_server
+    h = {app.TOKEN_HEADER: srv.token}
+    # the steps of a radiator answer, as a model writes them (title as the part, page cited or not)
+    steps = [("Move lock carrier to service position", STEP_LOCK, 1), ("Remove bolts", "Remove bolts -2-.", 1),
+             ("Remove radiator", "Remove radiator -1-.", 1), ("Remove the lock", "Remove the lock.", 1),
+             ("Lock", "", 1), ("Radiator", "", ""), ("Lock carrier", "", "")]
+    for part, text, near in steps:
+        got = requests.get(base + "/api/figure-for", params={"file": "radiator.pdf", "part": part, "near": near,
+                                                             "step": text}, headers=h, timeout=60).json()["found"]
+        assert got is None or got["page"] in (1, 3), (part, got and got["page"])

@@ -221,6 +221,33 @@ the owner pushes. His other agent's finished version is on branch `Deepseek_4_ve
 - Never reference `DEMO` / `TOKEN` in code that runs while app.js loads (they are declared late): key on
   live data instead (Stage 12 crash).
 
+## 7b. Catalogue v2 (what every page and figure is, and where on the car)
+
+Spec: `docs/superpowers/specs/2026-12-04-catalogue-v2-evidence-design.md`; part 1 plan:
+`docs/superpowers/plans/2026-12-04-catalogue-v2-part1-rules.md`.
+
+- **Rules pass** `Library._catalogue_source(conn, sid)` reads only the store (so `recatalogue()` re-runs it without
+  the PDF): `repair_group()` from the page text (cross-references after ⇒ don't count) → `systems` table
+  (`SYSTEM_SEED`, VW numbering; unknown groups are flagged in `catalogue_flags`, never guessed) → `zone_for()` over
+  section titles + page title (`ZONE_WORDS`; Rep. Gr. 55 holds bonnet *and* rear lid, so titles decide) →
+  `noise_keys()`/`clean_lines()` (running header/footer: same text, same height, ≥ 30 % of pages, top/bottom 8 %
+  band) → figures get section, procedure, system, zone → `parts`/`part_mentions` (area = where most mentions are).
+- **Legends and steps → figure** by position: `LegendItem.y`, `figure_for_y()`, `step_lines_y()` (old stores keep
+  "first figure on the page" for legends until re-imported).
+- **Picker** `pick_figure()` (behind `/api/figure-for`, `step=` text optional): step → page → procedure →
+  cross-reference ("see page N") → section → nearby (bookmark-less manuals) → same system and zone. Never another
+  zone except through a cross-reference; no match → the UI says "No manual figure for this step".
+- **Vectors**: `page_extras` writes `page_svg` (glyph outlines, `text_as_path=True`: text-as-text rendered with the
+  wrong font in Chrome) and `figure_svg` traces (`trace_figure`: 2× enlarge, threshold 200: vtracer's default lost
+  ~75 % of 1-px lines). Served at `/api/page/<file>/<n>.svg` and `/api/page/<file>/<n>/trace/<i>.svg`; meta lists
+  `svg` and `traces`. Viewer: SVG page as the image; past 3× zoom the traces cover the scans and a badge switches
+  to the original.
+- **Search**: `Hit.system`/`Hit.zone`; `search(..., systems=, zones=)`; without a zone filter the areas the question
+  names (`area_parts()`) rank first. **Tool** `catalogue` (table of contents / section pages / page inventory).
+- Checking the real viewer without the owner's PC: Playwright with `/usr/bin/google-chrome` against
+  `Server(core, ui_copy)` where the UI copy adds `window.__dbg={pageKey,openV,zoomAt,S,PAGES}` before app.js's
+  closing brace (app.js is one block scope).
+
 ## 8. Pitfalls already hit (save yourself the time)
 
 1. **SSE order.** UI event handlers are async (`fromData` awaits page meta). A `done` event overtook
