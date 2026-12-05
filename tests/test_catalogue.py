@@ -3,9 +3,11 @@ picker that never shows a figure from another area of the car."""
 import sqlite3
 from pathlib import Path
 
+import pymupdf as fitz
 import pytest
 
 import app
+from test_pages import _png, legend_pdf  # noqa: F401  (fixture)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -91,3 +93,46 @@ def test_line_kinds():
 def test_short_manual_has_no_noise():
     pages = {1: [[43, 20, 300, 30, "Title"]], 2: [[43, 20, 300, 30, "Title"]]}
     assert app.noise_keys(pages) == set()  # fewer than 3 pages with the line: nothing can be called running
+
+
+# ---- Task 4: legends and steps tied to their own figure ----
+@pytest.fixture
+def two_figure_pdf(tmp_path):
+    """Two full-width figures, each with its legend below it (both lists start at 1), and a step under each."""
+    doc = fitz.open()
+    p = doc.new_page(width=595.28, height=841.89)
+    p.insert_image(fitz.Rect(43, 60, 500, 300), stream=_png(457, 240))
+    p.insert_text((43, 324), "1 - Radiator", fontsize=9)
+    p.insert_text((43, 352), "- Remove radiator -1-.", fontsize=9)
+    p.insert_image(fitz.Rect(43, 420, 500, 660), stream=_png(457, 240))
+    p.insert_text((43, 684), "1 - Fan", fontsize=9)
+    p.insert_text((43, 712), "- Unclip fan -1-.", fontsize=9)
+    path = tmp_path / "two.pdf"
+    doc.save(path)
+    return path
+
+
+def test_legend_beside_figure(legend_pdf):
+    with fitz.open(legend_pdf) as doc:
+        figs = app.figure_boxes(doc[0])
+        items = app.parse_legend(doc[0], figs)
+    assert items and all(it.y is not None and app.figure_for_y(figs, it.y) == 0 for it in items)
+
+
+def test_two_figures_each_get_their_legend(two_figure_pdf):
+    with fitz.open(two_figure_pdf) as doc:
+        figs = app.figure_boxes(doc[0])
+        items = app.parse_legend(doc[0], figs)
+    assert [(it.name, app.figure_for_y(figs, it.y)) for it in items] == [("Radiator", 0), ("Fan", 1)]
+
+
+def test_steps_find_their_figure(two_figure_pdf):
+    with fitz.open(two_figure_pdf) as doc:
+        figs = app.figure_boxes(doc[0])
+        lines = app._page_lines(doc[0])
+    ys = app.step_lines_y(["Remove radiator -1-.", "Unclip fan -1-.", "Not on the page."], lines)
+    assert [app.figure_for_y(figs, y) if y is not None else None for y in ys] == [0, 1, None]
+
+
+def test_figure_for_y_without_figures():
+    assert app.figure_for_y([], 100.0) is None

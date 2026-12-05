@@ -6715,6 +6715,7 @@ class LegendItem:
     name: str
     notes: list[str] = field(default_factory=list)
     torque_nm: float | None = None
+    y: float | None = None  # centre of the item's line in PDF points: ties it to its figure (figure_for_y)
 
 
 def figure_boxes(pdf_page, ocr: Callable[[bytes], list[str]] | None = None) -> list[Figure]:
@@ -6750,6 +6751,33 @@ def figure_boxes(pdf_page, ocr: Callable[[bytes], list[str]] | None = None) -> l
     return out
 
 
+def figure_for_y(figures: list[Figure], y: float | None) -> int | None:
+    """Index of the figure a line at height `y` belongs to: the figure whose vertical span holds it, else the
+    nearest figure ending above it (a legend or step printed under its figure), else the nearest one."""
+    if not figures or y is None:
+        return None
+    for i, f in enumerate(figures):
+        if f.y <= y <= f.y + f.h:
+            return i
+    above = [(y - (f.y + f.h), i) for i, f in enumerate(figures) if f.y + f.h <= y]
+    if above:
+        return min(above)[1]
+    return min((abs(f.y - y), i) for i, f in enumerate(figures))[1]
+
+
+def step_lines_y(steps: list[str], lines: list[list]) -> list[float | None]:
+    """The height (centre, PDF points) of the line where each step starts, matched on its first 24 characters;
+    None for a step not found on the page."""
+    starts = [(_STEP_MARK.sub("", str(ln[4]), count=1).strip(), (float(ln[1]) + float(ln[3])) / 2) for ln in lines]
+    out: list[float | None] = []
+    for st in steps:
+        key = (st or "").strip()[:24]
+        hit = next((y for text, y in starts if key and text and (text.startswith(key) or key.startswith(text[:24])
+                                                                and len(text) >= 8)), None)
+        out.append(hit)
+    return out
+
+
 def parse_legend(pdf_page, figures: list[Figure] | None = None) -> list[LegendItem]:
     """Numbered parts lists such as '1 - Cover Plate' with their checkbox notes ('❑ 12 Nm').
     Only lines left of the first figure (the legend column) start items; notes may run full width."""
@@ -6768,18 +6796,21 @@ def parse_legend(pdf_page, figures: list[Figure] | None = None) -> list[LegendIt
             rows.append([ln])
     lines = [ln for row in rows for ln in sorted(row, key=lambda t: t[1])]
     fig_left = min((f.x for f in figures or []), default=pdf_page.rect.width)
+    below = lambda y: any(f.y + f.h <= y for f in figures or [])  # noqa: E731  (a legend printed under a figure)
     items: list[LegendItem] = []
     note_open = False
-    for _, x, text in lines:
+    for y, x, text in lines:
         m = _ITEM_RE.match(text)
-        if m and x < fig_left and len(m.group(2)) <= 80:
+        if m and (x < fig_left or below(y)) and len(m.group(2)) <= 80:
             n = int(m.group(1))
-            if items and n <= items[-1].n:  # numbering restarted: a second list or a body paragraph
-                if n == 1:
+            if items and n <= items[-1].n:  # numbering restarted: another figure's list, a second list or body text
+                if n == 1 and figures and figure_for_y(figures, y) != figure_for_y(figures, items[-1].y):
+                    pass  # the next figure's legend: keep both lists
+                elif n == 1:
                     items = []
                 else:
                     continue
-            items.append(LegendItem(n, m.group(2).strip()))
+            items.append(LegendItem(n, m.group(2).strip(), y=round(y, 2)))
             note_open = False
             continue
         if not items:
