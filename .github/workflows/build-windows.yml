@@ -167,7 +167,9 @@ jobs:
         with:
           files: packaging/Output/SmolAgent-Setup-${{ steps.ver.outputs.version }}.exe
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload app bundle for engine smoke
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.engine_smoke
+        uses: actions/upload-artifact@v4
         with:
           name: app-dist  # engine-smoke downloads this
           path: dist/SmolAgent
