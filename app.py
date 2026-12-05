@@ -2772,6 +2772,49 @@ def step_refs(text: str) -> list[dict]:
     return refs
 
 
+# ---- catalogue rules (catalogue v2, part 1): what a page is and where on the car ----
+_REP_GR_RE = re.compile(r"(⇒\s*)?\b(?:Rep\.?\s*gr\.?|RG)\s*(\d{1,2})\b", re.I)
+# (pattern, zone), checked in order on each title, most specific title first: a wheel-housing or brake title is a
+# wheel job even when it says "front" or "rear"; "rear lid" is rear even though Rep. Gr. 55 also holds the bonnet.
+ZONE_WORDS: list[tuple[re.Pattern, str]] = [(re.compile(p, re.I), z) for p, z in (
+    (r"wheel\s*housing|wheel\s*bearing|brake\s*(?:caliper|disc|pad|carrier)|\bhub\b|strut|shock\s*absorber|"
+     r"wheel\s*arch|wheel\s*bolt", "wheel"),
+    (r"rear\s*lid|tailgate|\bboot\b|luggage\s*compartment|rear\s*bumper|tail\s*light|rear\s*apron|rear\s*panel",
+     "rear"),
+    (r"bonnet|lock\s*carrier|grille|front\s*bumper|headlight|front\s*end|front\s*apron|bumper\s*cover,\s*front",
+     "front"),
+    (r"dash\s*panel|\bseats?\b|door\s*trim|headliner|centre\s*console|center\s*console|instrument\s*cluster|"
+     r"glove\s*box|interior", "cabin"),
+    (r"sunroof|\broof\b", "roof"),
+    (r"underbody|exhaust|fuel\s*tank|heat\s*shield|silencer|catalytic", "underbody"),
+    (r"radiator|\bengine\b|coolant|turbo|intake\s*manifold|timing\s*(?:belt|chain)|thermostat|water\s*pump|"
+     r"cylinder\s*head|oil\s*(?:pump|filter|sump)", "engine_bay"),
+)]
+SIDE_WORDS: list[tuple[re.Pattern, str]] = [(re.compile(p, re.I), s) for p, s in (
+    (r"\bleft\b|\bLH\b", "left"), (r"\bright\b|\bRH\b", "right"))]
+
+
+def repair_group(text: str) -> int | None:
+    """This page's VW repair group ("Rep. gr. 19", "Rep. Gr.55", "RG 47"); a cross-reference ("⇒ Rep. gr. 26")
+    names another page's group and doesn't count. None when the page prints none."""
+    for m in _REP_GR_RE.finditer(text or ""):
+        if not m.group(1):
+            return int(m.group(2))
+    return None
+
+
+def zone_for(titles: list[str], default_zone: str | None) -> tuple[str | None, str | None]:
+    """(zone, side) on the car from section and page titles, most general first (the last title is the most
+    specific and is read first); the repair group's default zone when no title names an area."""
+    zone = side = None
+    for title in reversed([t for t in titles if t]):
+        if zone is None:
+            zone = next((z for rx, z in ZONE_WORDS if rx.search(title)), None)
+        if side is None:
+            side = next((sd for rx, sd in SIDE_WORDS if rx.search(title)), None)
+    return (zone or default_zone, side)
+
+
 def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tuple],
                 ocr: Callable[[bytes], list[str]] | None) -> dict:
     """Everything the page and figure services need for one page, made once at import: the viewer's render,

@@ -45,3 +45,22 @@ def test_v1_store_migrates_and_keeps_rows(tmp_path):
     conn = app.open_store(path)  # reopening a migrated store is a no-op
     assert conn.execute("SELECT COUNT(*) FROM systems").fetchone()[0] == len(app.SYSTEM_SEED)
     conn.close()
+
+
+# ---- Task 2: repair group, system, zone ----
+def test_repair_group_variants():
+    assert app.repair_group("Passat CC 2009 ➤\nCooling system - Edition 05.2013\n19 – Cooling system\nRep. gr. 19") == 19
+    assert app.repair_group("Rep. Gr.55 Bonnet, lids") == 55
+    assert app.repair_group("RG 47 Brakes") == 47
+    assert app.repair_group("Index") is None
+    assert app.repair_group("Remove heat shield ⇒ Rep. gr. 26.") is None  # a cross-reference, not this page's group
+
+
+def test_zone_from_titles_beats_group_default():
+    assert app.zone_for(["Rear lid", "Removing and installing rear lid lock"], None) == ("rear", None)
+    assert app.zone_for(["Bonnet", "Bonnet lock"], None) == ("front", None)
+    assert app.zone_for(["Lock carrier", "Service position"], "front") == ("front", None)
+    assert app.zone_for(["Radiator"], "engine_bay") == ("engine_bay", None)
+    assert app.zone_for(["Front left wheel housing liner"], None) == ("wheel", "left")
+    assert app.zone_for(["Something"], None) == (None, None)
+    assert app.zone_for(["Something"], "cabin") == ("cabin", None)
