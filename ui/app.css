@@ -645,3 +645,8 @@ body.dens-compact .msgs{gap:8px}body.dens-compact .msgs .work,body.dens-compact 
 .phq{align-self:center;background:#fff;border-radius:10px;padding:6px;line-height:0;min-height:40px}.phq svg{width:220px;height:220px}
 .phx code{font-size:11px;color:var(--mute);word-break:break-all;text-align:center}.phs{text-align:center}
 .phl{display:flex;gap:6px;flex-wrap:wrap}.phl img{width:54px;height:54px;object-fit:cover;border-radius:6px;border:1px solid var(--line)}
+
+/* Stage 6: calculations under the answer */
+.calcs{margin:10px 0 4px;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.calcs summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--mute)}
+.calcs pre{font:12px/1.45 'JetBrains Mono',monospace;white-space:pre-wrap;margin:8px 0 0;padding:8px;background:var(--bg2,rgba(0,0,0,.03));border-radius:6px}

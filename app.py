@@ -3131,7 +3131,10 @@ SYSTEM_PROMPT = """You are a repair-manual assistant. Answer only from the user'
 7. If you add anything from general knowledge, label it "(general knowledge)".
 8. For torques, sizes and capacities use get_spec (values exactly as printed, figure legends included), then
    open the page it cites. open reads any evidence id the tools give you (pg:, fig:, tbl:, spec:, step:, dtc:).
-9. For a fault code use lookup_dtc (decoded diagnostic data); the manuals still come first for procedures."""
+9. For a fault code use lookup_dtc (decoded diagnostic data); the manuals still come first for procedures.
+10. Never do arithmetic or unit conversions in your head: use calculate, and engineering for engine formulas
+    (airflow, pressure ratio, power, injectors, temperatures, gearing, compression). Show the inputs you used and
+    label results "(calculation)"; label assumed inputs as assumptions."""
 
 
 READ_PAGE_MAX_CHARS = 6000
@@ -3646,7 +3649,8 @@ def build_agent(library: "Library", model: "ChatModel | None" = None, structured
     sees = bool(model is not None and getattr(model, "vision", False))
     prompt = SYSTEM_PROMPT + (LOOK_TOOLS_PROMPT if sees else "") + (ANSWER_STYLE_PROMPT if structured else "")
     make = AGENT_LOOPS.get(harness, AGENT_LOOPS["own"])[1]
-    tools = store_tools(library) + vision_tools(library, book if book is not None else VisionBook())
+    book = book if book is not None else VisionBook()
+    tools = store_tools(library) + vision_tools(library, book) + calc_tools(book)
     return make(tools, system=prompt, check=answer_check(library, structured))
 
 
@@ -7117,6 +7121,7 @@ class VisionBook:
     def __init__(self, preset: list[dict] | None = None) -> None:
         self.images: dict[str, VisionImage] = {}
         self.marks: list[dict] = []
+        self.calcs: list[dict] = []  # Stage 6: calculate / engineering / analyze calls with inputs and outputs
         self._lock = threading.Lock()
         for d in preset or []:
             self.add(**d)
@@ -7126,6 +7131,12 @@ class VisionBook:
             img = VisionImage(id=f"image{len(self.images) + 1}", **kw)
             self.images[img.id] = img
             return img
+
+    def add_calc(self, tool: str, args: dict, text: str, result: dict | None = None) -> None:
+        with self._lock:
+            if len(self.calcs) < 60:
+                self.calcs.append({"tool": tool, "args": json.loads(json.dumps(args, default=str)), "text": text[:2000],
+                                   "result": json.loads(json.dumps(result or {}, default=str))})
 
     def get(self, ref: str) -> VisionImage | None:
         ref = re.sub(r"\s+", "", str(ref or "").lower())
@@ -7283,7 +7294,376 @@ def vision_tools(library: "Library", book: VisionBook) -> list[AgentTool]:
 
 def _marks_data(book: VisionBook) -> dict:
     """The marks a model placed (mark_part), split for the UI: rings on manual pages and rings on the user's photos."""
-    return {"marks": [m for m in book.marks if "file" in m], "photo_marks": [m for m in book.marks if "photo" in m]}
+    return {"marks": [m for m in book.marks if "file" in m], "photo_marks": [m for m in book.marks if "photo" in m],
+            "calcs": list(book.calcs)}
+
+
+# ---- calculation and engineering tools (roadmap Stage 6, D7) ----
+import ast  # noqa: E402
+import math  # noqa: E402
+
+# unit -> (dimension, factor to SI, offset). Temperatures are affine (K = v * factor + offset).
+UNITS: dict[str, tuple[str, float, float]] = {}
+
+
+def _u(dim: str, factor: float, *names: str, offset: float = 0.0) -> None:
+    for n in names:
+        UNITS[n.lower()] = (dim, factor, offset)
+
+
+_u("torque", 1.0, "nm", "n·m", "n.m", "newton-metre", "newton-meter")
+_u("torque", 1.3558179483314004, "lb-ft", "lbft", "ft-lb", "ftlb", "lbf·ft", "lbf-ft", "ft·lbf")
+_u("torque", 0.1129848290276167, "lb-in", "lbin", "in-lb", "inlb")
+_u("torque", 9.80665, "kgm", "kgf·m", "kgf-m", "mkg")
+_u("pressure", 1e5, "bar")
+_u("pressure", 100.0, "mbar", "hpa")
+_u("pressure", 1000.0, "kpa")
+_u("pressure", 1.0, "pa")
+_u("pressure", 6894.757293168361, "psi")
+_u("pressure", 101325.0, "atm")
+_u("pressure", 3386.389, "inhg")
+_u("temperature", 1.0, "k", "kelvin")
+_u("temperature", 1.0, "c", "°c", "degc", "celsius", offset=273.15)
+_u("temperature", 5 / 9, "f", "°f", "degf", "fahrenheit", offset=273.15 - 32 * 5 / 9)
+_u("length", 1e-3, "mm")
+_u("length", 1e-2, "cm")
+_u("length", 1.0, "m")
+_u("length", 0.0254, "in", "inch", '"')
+_u("length", 0.3048, "ft", "feet")
+_u("length", 1000.0, "km")
+_u("length", 1609.344, "mi", "mile", "miles")
+_u("volume", 1e-3, "l", "litre", "liter", "litres", "liters")
+_u("volume", 1e-6, "ml", "cc", "cm3", "cm³")
+_u("volume", 0.000946352946, "qt", "us_qt", "quart")
+_u("volume", 0.0011365225, "imp_qt", "uk_qt")
+_u("volume", 0.003785411784, "gal", "us_gal", "gallon")
+_u("volume", 0.00454609, "imp_gal", "uk_gal")
+_u("volume", 1.6387064e-5, "cu_in", "ci", "in3", "in³")
+_u("mass", 1e-3, "g")
+_u("mass", 1.0, "kg")
+_u("mass", 0.45359237, "lb", "lbs")
+_u("mass_flow", 1e-3, "g/s")
+_u("mass_flow", 1.0, "kg/s")
+_u("mass_flow", 1 / 3600, "kg/h", "kg/hr")
+_u("mass_flow", 0.45359237 / 60, "lb/min")
+_u("mass_flow", 0.45359237 / 3600, "lb/h", "lb/hr")
+_u("volume_flow", 1e-6 / 60, "cc/min", "ml/min")
+_u("volume_flow", 1e-3 / 3600, "l/h", "l/hr")
+_u("volume_flow", 1e-3 / 60, "l/min")
+_u("volume_flow", 0.028316846592 / 60, "cfm")
+_u("volume_flow", 1.0, "m3/s", "m³/s")
+_u("power", 1000.0, "kw")
+_u("power", 1.0, "w")
+_u("power", 745.6998715822702, "hp", "bhp", "whp")
+_u("power", 735.49875, "ps", "cv", "metric_hp")
+_u("speed", 1 / 3.6, "km/h", "kph", "kmh")
+_u("speed", 0.44704, "mph")
+_u("speed", 1.0, "m/s")
+_u("angle", 1.0, "deg", "°")
+_u("ratio", 1.0, "ratio", "x")
+
+
+def convert_units(value: float, src: str, dst: str) -> float:
+    a, b = UNITS.get(src.strip().lower()), UNITS.get(dst.strip().lower())
+    if a is None or b is None:
+        bad = src if a is None else dst
+        raise ValueError(f"Unknown unit {bad!r}. Known: {', '.join(sorted({k for k in UNITS if k.isascii()}))}")
+    if a[0] != b[0]:
+        raise ValueError(f"Can't convert {a[0]} ({src}) to {b[0]} ({dst}).")
+    si = float(value) * a[1] + a[2]
+    return (si - b[2]) / b[1]
+
+
+_CALC_FUNCS = {"sqrt": math.sqrt, "sin": lambda d: math.sin(math.radians(d)), "cos": lambda d: math.cos(math.radians(d)),
+               "tan": lambda d: math.tan(math.radians(d)), "log": math.log10, "ln": math.log, "exp": math.exp,
+               "abs": abs, "round": round, "min": min, "max": max, "pi": math.pi}
+
+
+def safe_eval(expr: str) -> float:
+    """Arithmetic only: numbers, + - * / ** %, brackets, and sqrt sin cos tan (degrees) log ln exp abs round min max pi."""
+    expr = expr.replace("^", "**").replace("×", "*").replace("÷", "/").replace(",", "") if expr.count(",") and \
+        not re.search(r"\w\s*\(", expr) else expr.replace("^", "**").replace("×", "*").replace("÷", "/")
+    if len(expr) > 400:
+        raise ValueError("expression too long")
+    tree = ast.parse(expr, mode="eval")
+
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return n.value
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+            v = ev(n.operand)
+            return -v if isinstance(n.op, ast.USub) else v
+        if isinstance(n, ast.BinOp):
+            a, b = ev(n.left), ev(n.right)
+            ops = {ast.Add: lambda: a + b, ast.Sub: lambda: a - b, ast.Mult: lambda: a * b, ast.Div: lambda: a / b,
+                   ast.Mod: lambda: a % b, ast.FloorDiv: lambda: a // b}
+            if isinstance(n.op, ast.Pow):
+                if abs(b) > 64:
+                    raise ValueError("exponent too large")
+                return a ** b
+            if type(n.op) in ops:
+                return ops[type(n.op)]()
+        if isinstance(n, ast.Name) and n.id == "pi":
+            return math.pi
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _CALC_FUNCS and not n.keywords:
+            return _CALC_FUNCS[n.func.id](*[ev(a) for a in n.args])
+        raise ValueError(f"Not allowed in a calculation: {ast.dump(n)[:60]}")
+
+    out = ev(tree)
+    if isinstance(out, complex) or not math.isfinite(out):
+        raise ValueError("the result is not a real number")
+    return out
+
+
+def _fmt(v: float) -> str:
+    if v == 0:
+        return "0"
+    a = abs(v)
+    return f"{v:.4g}" if a < 0.01 or a >= 1e6 else f"{v:,.4f}".rstrip("0").rstrip(".")
+
+
+R_AIR = 287.05  # J/(kg·K)
+P_SEA = 101325.0  # Pa
+
+
+def _ambient_pa(alt_m: float) -> float:
+    return P_SEA * (1 - 2.25577e-5 * alt_m) ** 5.25588
+
+
+@dataclass
+class Formula:
+    name: str
+    title: str
+    text: str  # the formula, as printed in the result
+    inputs: dict  # name -> (unit, default or None, (lo, hi) validity, description)
+    run: Callable[..., dict]  # -> {"name": (value, unit)}
+    source: str = ""
+
+
+def _tyre_diameter_mm(tyre: str) -> float:
+    m = re.fullmatch(r"\s*(\d{3})\s*/\s*(\d{2})\s*[A-Za-z]*\s*(\d{2})\s*", str(tyre))
+    if not m:
+        raise ValueError("tyre size like 235/45R17")
+    w, ar, rim = (int(x) for x in m.groups())
+    return rim * 25.4 + 2 * w * ar / 100
+
+
+def _f_pressure_ratio(boost_bar, altitude_m):
+    amb = _ambient_pa(altitude_m)
+    return {"ambient pressure": (amb / 1e5, "bar"), "pressure ratio": ((boost_bar * 1e5 + amb) / amb, "")}
+
+
+def _f_airflow(displacement_l, rpm, ve, boost_bar, iat_c, altitude_m):
+    p = _ambient_pa(altitude_m) + boost_bar * 1e5
+    rho = p / (R_AIR * (iat_c + 273.15))
+    kg_s = displacement_l / 1000 * rpm / 120 * ve * rho
+    return {"air density": (rho, "kg/m³"), "airflow": (kg_s * 1000, "g/s"),
+            "airflow (lb/min)": (convert_units(kg_s, "kg/s", "lb/min"), "lb/min")}
+
+
+def _f_power_airflow(airflow_gs, afr, bsfc_g_kwh):
+    fuel_g_h = airflow_gs / afr * 3600
+    kw = fuel_g_h / bsfc_g_kwh
+    return {"fuel flow": (fuel_g_h / 1000, "kg/h"), "power": (kw, "kW"), "power (hp)": (kw / 0.7456998715822702, "hp")}
+
+
+def _f_injector(power_kw, bsfc_g_kwh, cylinders, injector_cc_min, fuel_density_g_cc):
+    per_cyl_g_min = power_kw * bsfc_g_kwh / 60 / cylinders
+    need = per_cyl_g_min / fuel_density_g_cc
+    return {"fuel per injector": (need, "cc/min"), "duty cycle": (need / injector_cc_min * 100, "%")}
+
+
+def _f_intercooler(t_in_c, ambient_c, efficiency):
+    return {"intercooler outlet": (t_in_c - efficiency * (t_in_c - ambient_c), "°C")}
+
+
+def _f_compressor_out(t_in_c, pressure_ratio, efficiency):
+    t1 = t_in_c + 273.15
+    t2 = t1 * (1 + (pressure_ratio ** (0.4 / 1.4) - 1) / efficiency)
+    return {"compressor outlet": (t2 - 273.15, "°C")}
+
+
+def _f_torque_power(torque_nm, rpm):
+    kw = torque_nm * rpm / 9549.296585513721
+    return {"power": (kw, "kW"), "power (hp)": (kw / 0.7456998715822702, "hp"),
+            "torque (lb-ft)": (convert_units(torque_nm, "nm", "lb-ft"), "lb-ft")}
+
+
+def _f_power_torque(power_kw, rpm):
+    nm = power_kw * 9549.296585513721 / rpm
+    return {"torque": (nm, "Nm"), "torque (lb-ft)": (convert_units(nm, "nm", "lb-ft"), "lb-ft")}
+
+
+def _f_road_speed(rpm, gear_ratio, final_drive, tyre_diameter_mm):
+    circ_m = math.pi * tyre_diameter_mm / 1000
+    kmh = rpm / (gear_ratio * final_drive) * circ_m * 60 / 1000
+    return {"road speed": (kmh, "km/h"), "road speed (mph)": (convert_units(kmh, "km/h", "mph"), "mph")}
+
+
+def _f_compression(bore_mm, stroke_mm, chamber_cc, gasket_bore_mm, gasket_thickness_mm, deck_mm, piston_cc):
+    swept = math.pi / 4 * (bore_mm / 10) ** 2 * stroke_mm / 10
+    gasket = math.pi / 4 * (gasket_bore_mm / 10) ** 2 * gasket_thickness_mm / 10
+    deck = math.pi / 4 * (bore_mm / 10) ** 2 * deck_mm / 10
+    clear = chamber_cc + gasket + deck + piston_cc
+    return {"swept volume per cylinder": (swept, "cc"), "clearance volume": (clear, "cc"),
+            "compression ratio": ((swept + clear) / clear, ":1")}
+
+
+FORMULAS: dict[str, Formula] = {f.name: f for f in [
+    Formula("pressure_ratio", "Compressor pressure ratio at altitude",
+            "PR = (boost + p_amb) / p_amb;  p_amb = 1.01325 bar × (1 − 2.25577e-5 × h)^5.25588",
+            {"boost_bar": ("bar", None, (0, 3.5), "gauge boost"), "altitude_m": ("m", 0, (0, 5000), "altitude")},
+            _f_pressure_ratio, "ISA barometric formula"),
+    Formula("engine_airflow", "Engine airflow from displacement, rpm, VE and boost",
+            "ṁ = V_d × rpm/120 × VE × ρ;  ρ = (p_amb + boost) / (R × T_intake), R = 287.05 J/kg·K (4-stroke)",
+            {"displacement_l": ("L", None, (0.5, 8), "engine displacement"), "rpm": ("rpm", None, (500, 9500), "engine speed"),
+             "ve": ("", 0.9, (0.5, 1.2), "volumetric efficiency (0.85-1.0 typical)"),
+             "boost_bar": ("bar", 0, (0, 3.5), "gauge boost"), "iat_c": ("°C", 35, (-30, 90), "intake air temperature"),
+             "altitude_m": ("m", 0, (0, 5000), "altitude")}, _f_airflow, "ideal gas, speed-density"),
+    Formula("power_from_airflow", "Power from airflow, AFR and BSFC",
+            "fuel = ṁ_air / AFR;  P = fuel / BSFC",
+            {"airflow_gs": ("g/s", None, (5, 800), "mass airflow"), "afr": ("", 12.0, (10, 16), "air-fuel ratio"),
+             "bsfc_g_kwh": ("g/kWh", 310, (220, 420), "brake specific fuel consumption (turbo petrol ≈ 300-330)")},
+            _f_power_airflow, "BSFC method"),
+    Formula("injector_duty", "Fuel per injector and duty cycle",
+            "per injector = P × BSFC / 60 / cylinders / ρ_fuel;  duty = need / injector size",
+            {"power_kw": ("kW", None, (10, 1000), "engine power"), "bsfc_g_kwh": ("g/kWh", 310, (220, 420), "BSFC"),
+             "cylinders": ("", 4, (1, 16), "injectors (one per cylinder)"),
+             "injector_cc_min": ("cc/min", None, (100, 3000), "injector flow at rated pressure"),
+             "fuel_density_g_cc": ("g/cc", 0.745, (0.7, 0.8), "petrol ≈ 0.745")}, _f_injector,
+            "port injection; direct injectors are sized by pressure and pulse, not duty"),
+    Formula("intercooler_outlet", "Intercooler outlet temperature from efficiency",
+            "T_out = T_in − η × (T_in − T_ambient)",
+            {"t_in_c": ("°C", None, (20, 250), "charge temperature into the intercooler"),
+             "ambient_c": ("°C", 20, (-30, 50), "ambient temperature"),
+             "efficiency": ("", 0.75, (0.5, 0.95), "intercooler effectiveness")}, _f_intercooler, "effectiveness model"),
+    Formula("compressor_outlet", "Compressor outlet temperature",
+            "T2 = T1 × (1 + (PR^0.286 − 1) / η_c)",
+            {"t_in_c": ("°C", 25, (-30, 60), "compressor inlet temperature"),
+             "pressure_ratio": ("", None, (1, 4.5), "compressor pressure ratio"),
+             "efficiency": ("", 0.72, (0.55, 0.82), "compressor isentropic efficiency (from the map)")},
+            _f_compressor_out, "isentropic compression, γ = 1.4"),
+    Formula("torque_to_power", "Power from torque and rpm", "P [kW] = T [Nm] × rpm / 9549.3",
+            {"torque_nm": ("Nm", None, (0, 3000), "torque"), "rpm": ("rpm", None, (100, 12000), "engine speed")},
+            _f_torque_power),
+    Formula("power_to_torque", "Torque from power and rpm", "T [Nm] = P [kW] × 9549.3 / rpm",
+            {"power_kw": ("kW", None, (0, 2000), "power"), "rpm": ("rpm", None, (100, 12000), "engine speed")},
+            _f_power_torque),
+    Formula("road_speed", "Road speed from rpm and gearing", "v = rpm / (gear × final drive) × π × D_tyre",
+            {"rpm": ("rpm", None, (100, 9500), "engine speed"), "gear_ratio": ("", None, (0.4, 6), "gear ratio"),
+             "final_drive": ("", None, (2, 6), "final drive ratio"),
+             "tyre_diameter_mm": ("mm", None, (450, 900), "tyre outer diameter (or pass tyre like 235/45R17)")},
+            _f_road_speed),
+    Formula("compression_ratio", "Static compression ratio",
+            "CR = (V_swept + V_clear) / V_clear;  V_clear = chamber + gasket + deck + piston",
+            {"bore_mm": ("mm", None, (50, 120), "bore"), "stroke_mm": ("mm", None, (50, 120), "stroke"),
+             "chamber_cc": ("cc", None, (20, 120), "head chamber volume"),
+             "gasket_bore_mm": ("mm", None, (50, 125), "gasket bore"),
+             "gasket_thickness_mm": ("mm", None, (0.3, 3), "compressed gasket thickness"),
+             "deck_mm": ("mm", 0.0, (-1, 2), "piston below deck at TDC (+) / above (−)"),
+             "piston_cc": ("cc", 0.0, (-30, 40), "dish (+) or dome (−) volume")}, _f_compression),
+]}
+
+
+def run_formula(name: str, inputs: dict) -> dict:
+    """Run a documented formula: {"formula", "title", "inputs": {name: [value, unit]}, "result": {name: [value, unit]},
+    "warnings": [...]} . Inputs may be given as numbers or "value unit" strings in another unit."""
+    f = FORMULAS.get(str(name or "").strip())
+    if f is None:
+        raise ValueError(f"No formula {name!r}. Use one of: {', '.join(FORMULAS)}")
+    raw = dict(inputs or {})
+    if f.name == "road_speed" and "tyre" in raw and "tyre_diameter_mm" not in raw:
+        raw["tyre_diameter_mm"] = _tyre_diameter_mm(raw.pop("tyre"))
+    vals, warns = {}, []
+    for k, (unit, default, (lo, hi), _d) in f.inputs.items():
+        v = raw.get(k, default)
+        if v is None:
+            raise ValueError(f"{f.name} needs {k} ({unit or 'number'})")
+        if isinstance(v, str):
+            m = re.fullmatch(r"\s*(-?[\d.]+)\s*([^\d\s].*)?\s*", v)
+            if not m:
+                raise ValueError(f"{k}: {v!r} is not a number")
+            v = float(m.group(1))
+            if m.group(2) and unit and m.group(2).strip().lower() != unit.lower():
+                v = convert_units(v, m.group(2).strip(), {"°C": "c", "L": "l"}.get(unit, unit))
+        v = float(v)
+        if not lo <= v <= hi:
+            warns.append(f"{k} = {_fmt(v)} {unit} is outside this formula's range ({_fmt(lo)}–{_fmt(hi)} {unit})")
+        vals[k] = v
+    unknown = set(raw) - set(f.inputs)
+    if unknown:
+        warns.append(f"ignored: {', '.join(sorted(unknown))}")
+    res = f.run(**vals)
+    if f.name == "injector_duty" and res["duty cycle"][0] > 85:
+        warns.append("duty cycle above 85 %: the injectors are at their limit")
+    return {"formula": f.name, "title": f.title, "text": f.text, "source": f.source,
+            "inputs": {k: [vals[k], f.inputs[k][0]] for k in f.inputs},
+            "result": {k: [round(v, 6), u] for k, (v, u) in res.items()}, "warnings": warns}
+
+
+def formula_text(out: dict) -> str:
+    ins = ", ".join(f"{k} = {_fmt(v)}{' ' + u if u else ''}" for k, (v, u) in out["inputs"].items())
+    res = "; ".join(f"{k} = {_fmt(v)}{' ' + u if u and u != ':1' else (':1' if u == ':1' else '')}"
+                    for k, (v, u) in out["result"].items())
+    return (f"{out['title']}\nFormula: {out['text']}\nInputs: {ins}\nResult: {res}"
+            + (f"\nSource: {out['source']}" if out.get("source") else "")
+            + "".join(f"\nWARNING: {w}" for w in out["warnings"])
+            + "\nCite this as (calculation) and state the inputs you assumed.")
+
+
+def calc_tools(book: "VisionBook") -> list[AgentTool]:
+    """calculate (arithmetic and unit conversion) and engineering (documented formulas). Every call is recorded in
+    book.calcs with its inputs and output so it can be re-run (Stage 11) and shown under the answer."""
+
+    def calculate(args: dict, ctx: LoopContext) -> ToolResult:
+        if args.get("value") is not None and args.get("from") and args.get("to"):
+            v = convert_units(float(args["value"]), str(args["from"]), str(args["to"]))
+            book.add_calc("calculate", args, f"{_fmt(float(args['value']))} {args['from']} = {_fmt(v)} {args['to']}",
+                          {"value": v, "unit": args["to"]})
+            return ToolResult(f"{_fmt(float(args['value']))} {args['from']} = {_fmt(v)} {args['to']} (calculation)")
+        expr = str(args.get("expression") or "").strip()
+        if not expr:
+            return ToolResult("Give an expression (e.g. 2.0 * 7000 / 120) or value + from + to for a unit conversion.")
+        v = safe_eval(expr)
+        book.add_calc("calculate", args, f"{expr} = {_fmt(v)}", {"value": v})
+        return ToolResult(f"{expr} = {_fmt(v)} (calculation)")
+
+    def engineering(args: dict, ctx: LoopContext) -> ToolResult:
+        name = str(args.get("formula") or "").strip()
+        if name in ("", "list", "help"):
+            return ToolResult("Formulas:\n" + "\n".join(
+                f"- {f.name}: {f.title}. Inputs: " + ", ".join(
+                    f"{k} [{u or '-'}]" + (f" default {d}" if d is not None else "") for k, (u, d, _r, _x) in f.inputs.items())
+                for f in FORMULAS.values()))
+        ins = args.get("inputs") or {}
+        if isinstance(ins, str):
+            try:
+                ins = json.loads(ins)
+            except ValueError:
+                return ToolResult("inputs must be an object, e.g. {\"torque_nm\": 350, \"rpm\": 4000}")
+        out = run_formula(name, ins)
+        text = formula_text(out)
+        book.add_calc("engineering", {"formula": name, "inputs": ins}, text, out)
+        return ToolResult(text)
+
+    return [
+        AgentTool("calculate", "Exact arithmetic (+ - * / ^, sqrt, sin/cos/tan in degrees, log, ln) or a unit "
+                  "conversion (value, from, to: Nm/lb-ft, bar/psi/kPa, °C/°F/K, mm/in, L/qt/cc, g/s, lb/min, kg/h, "
+                  "cc/min, kW/hp/PS, km/h/mph). Never do arithmetic in your head.",
+                  {"type": "object", "properties": {
+                      "expression": {"type": "string", "description": "e.g. (2.0 * 6000 / 120) * 0.95"},
+                      "value": {"type": "number", "description": "value to convert"},
+                      "from": {"type": "string", "description": "unit of value, e.g. Nm"},
+                      "to": {"type": "string", "description": "unit wanted, e.g. lb-ft"}}, "required": []}, calculate),
+        AgentTool("engineering", "Documented engine formulas with units and validity ranges: " + ", ".join(FORMULAS)
+                  + ". formula=list shows each one's inputs. Returns the formula, inputs, result and warnings.",
+                  {"type": "object", "properties": {
+                      "formula": {"type": "string", "description": "formula name, or list"},
+                      "inputs": {"type": "object", "description": "input name -> number, or \"value unit\" string"}},
+                   "required": ["formula"]}, engineering),
+    ]
 
 
 def enforce_image_budget(messages: list[dict], budget: int) -> None:
@@ -9091,6 +9471,19 @@ class Core:
             return f'looked up fault code {args.get("code", "")}'
         if name == "lookup_diag":
             return f'looked up {args.get("kind", "")} names for "{args.get("query", "")}"'
+        if name == "view_page":
+            return f'looked at {args.get("file", "")} p.{args.get("page", "")}'
+        if name == "view_figure":
+            return f'looked at a figure on {args.get("file", "")} p.{args.get("page", "")}'
+        if name == "zoom":
+            return f'zoomed into {args.get("image", "")}'
+        if name == "mark_part":
+            return f'marked "{args.get("label", "")}"'
+        if name == "calculate":
+            return (f'converted {args.get("value")} {args.get("from")} to {args.get("to")}' if args.get("from")
+                    else f'calculated {str(args.get("expression", ""))[:60]}')
+        if name == "engineering":
+            return f'worked out {args.get("formula", "")}'
         return None
 
     def _pages_for(self, answer: str) -> list[tuple[str, int, Path]]:
