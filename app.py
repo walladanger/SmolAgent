@@ -1227,6 +1227,8 @@ class Hit:
     cue_ms: int | None = None
     attribution: str = ""
     citation: str = ""  # how to cite it: (File.pdf, p.N), (Diagnostic data: VAG fault codes), ...
+    system: str = ""  # catalogue v2: the page's system (Rep. gr.) and zone on the car
+    zone: str = ""
 
 
 @dataclass
@@ -1929,6 +1931,66 @@ class Library:
                          (str(CATALOGUE_VERSION),))
         return out
 
+    def catalogue(self, file: str | None = None, section: int | str | None = None, page: int | None = None) -> dict:
+        """The manuals as a person flips through them. No arguments: every manual's table of contents
+        {"manuals": [{"file", "sections": [{"id", "level", "title", "pages": [a, b], "system"}]}]}; a file: that
+        manual's contents; a file and a section (id or title): its pages [{"page", "title", "system", "zone",
+        "figures", "kinds"}]; a file and a page: what is on it (figures with their parts, steps, specs) and where on
+        the car it is. Raises KeyError for an unknown manual, section or page."""
+        with self._lock:
+            db = self._db
+            srcs = db.execute("SELECT id, key FROM sources WHERE kind='manual' AND status='ok'"
+                              + (" AND key=?" if file else "") + " ORDER BY key", ((file,) if file else ())).fetchall()
+            if file and not srcs:
+                raise KeyError(file)
+            if file and page is not None:
+                sid = srcs[0][0]
+                r = db.execute("SELECT COALESCE(title,''), system, zone, side, rep_gr FROM pages WHERE source_id=? "
+                               "AND page=?", (sid, int(page))).fetchone()
+                if r is None:
+                    raise KeyError(f"{file} p.{page}")
+                figs = []
+                for fid, idx, fzone in db.execute("SELECT id, idx, zone FROM figures WHERE source_id=? AND page=? "
+                                                  "ORDER BY idx", (sid, int(page))).fetchall():
+                    parts = [p for (p,) in db.execute("SELECT part FROM legend_items WHERE figure_id=? ORDER BY id",
+                                                      (fid,))]
+                    figs.append({"idx": idx, "parts": parts, "zone": fzone})
+                steps = [t for (t,) in db.execute("SELECT st.text FROM steps st JOIN procedures pr ON "
+                                                  "pr.id=st.procedure_id WHERE pr.source_id=? AND st.page=? "
+                                                  "ORDER BY st.procedure_id, st.idx", (sid, int(page)))]
+                specs = [{"item": i, "value": v} for i, v in db.execute(
+                    "SELECT item, value FROM specs WHERE source_id=? AND page=? ORDER BY id", (sid, int(page)))]
+                return {"file": file, "page": int(page), "title": r[0], "system": r[1], "zone": r[2], "side": r[3],
+                        "rep_gr": r[4], "figures": figs, "steps": steps, "specs": specs}
+            out = []
+            for sid, key in srcs:
+                secs = db.execute("SELECT id, level, title, page_from, page_to FROM sections WHERE source_id=? "
+                                  "ORDER BY page_from, level, id", (sid,)).fetchall()
+                if file and section is not None:
+                    hit = [x for x in secs if str(x[0]) == str(section)] or \
+                          [x for x in secs if str(section).lower() in x[2].lower()]
+                    if not hit:
+                        raise KeyError(f"{file} section {section}")
+                    sec = hit[0]
+                    pages = []
+                    for pg, title, system, zone, cj in db.execute(
+                            "SELECT page, COALESCE(title,''), system, zone, clean_json FROM pages WHERE source_id=? "
+                            "AND page BETWEEN ? AND ? ORDER BY page", (sid, sec[3], sec[4])).fetchall():
+                        nfig = db.execute("SELECT COUNT(*) FROM figures WHERE source_id=? AND page=?",
+                                          (sid, pg)).fetchone()[0]
+                        kinds = sorted({ln[5] for ln in json.loads(cj or "[]") if len(ln) > 5} - {"body"})
+                        if db.execute("SELECT 1 FROM specs WHERE source_id=? AND page=? LIMIT 1", (sid, pg)).fetchone():
+                            kinds.append("specs")
+                        pages.append({"page": pg, "title": title, "system": system, "zone": zone, "figures": nfig,
+                                      "kinds": kinds})
+                    return {"file": key, "section": {"id": sec[0], "title": sec[2], "pages": [sec[3], sec[4]]},
+                            "pages": pages}
+                sys_of = lambda pg: (db.execute("SELECT system FROM pages WHERE source_id=? AND page=?",  # noqa: E731
+                                                (sid, pg)).fetchone() or [None])[0]
+                out.append({"file": key, "sections": [{"id": i, "level": lv, "title": t, "pages": [a, b],
+                                                       "system": sys_of(a)} for i, lv, t, a, b in secs]})
+            return {"manuals": out}
+
     def _fill_vectors(self, conn: sqlite3.Connection, sid: int, origin: str | None) -> bool:
         """Page SVGs and figure traces a manual lacks (a store from before catalogue v2). False when some are
         missing and the PDF is gone (they stay missing; the JPEG renders are used)."""
@@ -1999,16 +2061,19 @@ class Library:
         return [int(best_ids[i]) for i in order[:n]]
 
     def search(self, query: str, k: int = 8, kinds: list[str] | None = None, tiers: list[str] | None = None,
-               vehicle: dict | None = None) -> list[Hit]:
+               vehicle: dict | None = None, systems: list[str] | None = None,
+               zones: list[str] | None = None) -> list[Hit]:
         """Hybrid search: exact codes first (P0300, G341, part numbers), then FTS5 bm25 and the vector index
-        fused with RRF; filtered by chunk kind, source tier and the vehicle's fitment; one hit per page."""
+        fused with RRF; filtered by chunk kind, source tier, the vehicle's fitment and the catalogue's systems and
+        zones; one hit per page. Without a zone filter, hits from the area the question names (its part names)
+        come before hits from other areas of the car."""
         if not query or not query.strip():
             return []
         with self._search_lock:
             if self._sdb.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is None:
                 return []
         qv = self.embedder.embed_query(query)
-        filtered = bool(kinds or tiers or vehicle)
+        filtered = bool(kinds or tiers or vehicle or systems or zones)
         n = 100 if filtered else CANDIDATES
         fused: dict[int, float] = {}
         with self._search_lock:
@@ -2037,8 +2102,9 @@ class Library:
                 part = ids[i:i + 500]
                 for r in self._sdb.execute(
                         "SELECT c.id, c.source_id, c.page, c.kind, c.text, c.segment_id, s.key, s.title, s.tier, "
-                        "o.name, c.ref FROM chunks c JOIN sources s ON s.id=c.source_id LEFT JOIN owners o ON "
-                        f"o.id=s.owner_id WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
+                        "o.name, c.ref, p.system, p.zone FROM chunks c JOIN sources s ON s.id=c.source_id "
+                        "LEFT JOIN owners o ON o.id=s.owner_id LEFT JOIN pages p ON p.source_id=c.source_id AND "
+                        f"p.page=c.page WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
                     rows[r[0]] = r
             fits: dict[int, list[dict]] = {}
             own: dict[int, list[dict]] = {}  # a chunk's own fitments win over its source's (fault-code detail)
@@ -2063,6 +2129,10 @@ class Library:
                 continue
             if tiers and r[8] not in tiers:
                 continue
+            if systems and r[11] not in systems:
+                continue
+            if zones and r[12] not in zones:
+                continue
             if vehicle:
                 if vehicle.get("make") and r[10] and r[10].startswith("dtc:"):
                     mk = r[10].split(":")[1]
@@ -2072,9 +2142,14 @@ class Library:
                     continue
             where = (r[1], r[2], r[5]) if (r[2] is not None or r[5] is not None) else (r[1], r[10] or cid)
             best.setdefault(where, (r, sc))
+        ranked = list(best.values())
+        if not zones:  # the question's area first (stable: score order within each group); other areas after
+            want = {a["zone"] for a in area_parts(self, query)}
+            if want:
+                ranked.sort(key=lambda rs: 1 if rs[0][12] and rs[0][12] not in want else 0)
         hits = []
-        for rank, (r, sc) in enumerate(list(best.values())[:k], 1):
-            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref = r
+        for rank, (r, sc) in enumerate(ranked[:k], 1):
+            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref, system, zone = r
             if page is not None:
                 ev, cite = f"pg:{sid}:{page}", f"({key}, p.{page})"
             elif ref:
@@ -2083,7 +2158,8 @@ class Library:
                 ev, cite = f"seg:{seg}@0", f"({title or key})"
             hits.append(Hit(rank, key, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc,
                             evidence_id=ev, source_title=title or key, tier=tier, owner=owner or "",
-                            attribution=f"{owner}" if owner else "", citation=cite))
+                            attribution=f"{owner}" if owner else "", citation=cite, system=system or "",
+                            zone=zone or ""))
         return hits
 
     # -- lookups ----------------------------------------------------------
@@ -3543,8 +3619,9 @@ class SearchManualsTool(Tool):
         hits = self.library.search(query, k=k or 8)
         if not hits:
             return f'No matches for "{query}".'
-        return "\n".join(f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}] "
-                         f"{h.snippet}" for h in hits)
+        return "\n".join(f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}]"
+                         + (f" [{' · '.join(x for x in (h.system, h.zone) if x)}]" if h.system or h.zone else "")
+                         + f" {h.snippet}" for h in hits)
 
 
 def _resolve_file(pc: dict[str, int], name: str) -> str | None:
@@ -3587,6 +3664,50 @@ class ReadPageTool(Tool):
         if len(out) > READ_PAGE_MAX_CHARS:  # keep one huge page from flooding the model's context
             out = out[:READ_PAGE_MAX_CHARS] + TRUNCATED_MARK
         return out
+
+
+class CatalogueTool(Tool):
+    name = "catalogue"
+    description = ("Browse the manuals like a book: no arguments for the table of contents; file and section for "
+                   "its pages; file and page for what is on that page (figures, parts, steps, specs) and where on the "
+                   "car it is (system and zone). Use it to check you are in the right area of the car.")
+    inputs = {
+        "file": {"type": "string", "description": "A manual's file name (from the table of contents).", "nullable": True},
+        "section": {"type": "string", "description": "A section id or title from the table of contents.",
+                    "nullable": True},
+        "page": {"type": "integer", "description": "A page number in that manual.", "nullable": True},
+    }
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, file: str | None = None, section: str | None = None, page: int | None = None) -> str:
+        try:
+            got = self.library.catalogue(file=file or None, section=section or None,
+                                         page=int(page) if page not in (None, "") else None)
+        except (KeyError, ValueError) as e:
+            return f"Not in the catalogue: {e}. Call catalogue with no arguments for the table of contents."
+        area = lambda d: " · ".join(str(x) for x in (d.get("system"), d.get("zone"), d.get("side")) if x)  # noqa: E731
+        if "manuals" in got:
+            lines = []
+            for m in got["manuals"]:
+                lines.append(m["file"])
+                lines += [f"{'  ' * s['level']}[{s['id']}] {s['title']} (p.{s['pages'][0]}–{s['pages'][1]})"
+                          + (f" [{s['system']}]" if s["system"] else "") for s in m["sections"]]
+            out = "\n".join(lines) or "No manuals in the library."
+        elif "pages" in got:
+            out = "\n".join([f"{got['file']}: {got['section']['title']}"] +
+                            [f"p.{p['page']} {p['title']} [{area(p)}] figures: {p['figures']}"
+                             + (f" ({', '.join(p['kinds'])})" if p["kinds"] else "") for p in got["pages"]])
+        else:
+            lines = [f"({got['file']}, p.{got['page']}) {got['title']} [{area(got)}]"]
+            lines += [f"Figure {f['idx'] + 1}: " + (", ".join(f["parts"]) or "no legend") for f in got["figures"]]
+            lines += ["Step: " + t for t in got["steps"]]
+            lines += [f"Spec item {sp['item']}: {sp['value']}" for sp in got["specs"]]
+            out = "\n".join(lines)
+        return out[:READ_PAGE_MAX_CHARS] + (TRUNCATED_MARK if len(out) > READ_PAGE_MAX_CHARS else "")
 
 
 class OpenEvidenceTool(Tool):
@@ -5067,6 +5188,8 @@ def store_tools(library: "Library") -> list[AgentTool]:
     if hasattr(library, "open_evidence"):
         tools += [wrap(OpenEvidenceTool(library), "open", (), evidence_refs), wrap(GetSpecTool(library)),
                   wrap(GetTableTool(library)), wrap(LookupDtcTool(library)), wrap(LookupDiagTool(library))]
+    if hasattr(library, "catalogue"):
+        tools.append(wrap(CatalogueTool(library)))
     return tools
 
 
@@ -7150,14 +7273,25 @@ def _name_score(part: str, name: str) -> float:
 PICK_MIN_SCORE = 0.5
 
 
+def area_parts(library: "Library", text: str) -> list[dict]:
+    """Catalogued parts a text names, longest name first, each with its area: [{"part", "system", "zone",
+    "side"}]. A name inside a longer one that matched ("lock" in "lock carrier") doesn't count."""
+    norm = " " + " ".join(normalise_part(w) or w for w in re.findall(r"[\w-]+", (text or "").lower())) + " "
+    with library._lock:
+        rows = library._db.execute("SELECT name, system, zone, side FROM parts WHERE zone IS NOT NULL").fetchall()
+    out = []
+    for name, system, zone, side in sorted(rows, key=lambda r: -len(r[0])):
+        if f" {name} " in norm:
+            out.append({"part": name, "system": system, "zone": zone, "side": side})
+            norm = norm.replace(f" {name} ", " | ")
+    return out
+
+
 def area_for(library: "Library", text: str) -> dict | None:
     """The car area a text is about, from the longest catalogued part name it contains:
     {"system", "zone", "side", "part"}; None when it names no known part (or the part has no area)."""
-    norm = f" {normalise_part(text)} "
-    with library._lock:
-        rows = library._db.execute("SELECT name, system, zone, side FROM parts WHERE zone IS NOT NULL").fetchall()
-    best = max((r for r in rows if f" {r[0]} " in norm), key=lambda r: len(r[0]), default=None)
-    return {"part": best[0], "system": best[1], "zone": best[2], "side": best[3]} if best else None
+    got = area_parts(library, text)
+    return got[0] if got else None
 
 
 def pick_figure(library: "Library", file: str, page: int | None, part: str, step_text: str = "") -> dict | None:

@@ -335,3 +335,57 @@ def test_manual_without_bookmarks_uses_nearby_pages(lib_with_radiator):
     assert got["page"] == 3
     got = app.pick_figure(lib, "radiator.pdf", 1, "Lock", "")
     assert got is None or got["page"] != 2
+
+
+# ---- Task 9: search by area; the catalogue tool ----
+def test_search_ranks_the_question_area_first(lib_with_radiator):
+    hits = app.Library.search(lib_with_radiator, "radiator lock carrier bolt", k=8)
+    pages = [h.page for h in hits]
+    if 2 in pages:  # the rear-lid page may appear (it has a bolt), but never above the radiator or lock carrier
+        assert all(pages.index(2) > pages.index(p) for p in (1, 3) if p in pages)
+    assert {h.zone for h in hits if h.page == 1} == {"engine_bay"} and hits[0].system
+
+
+def test_search_zone_filter(lib_with_radiator):
+    hits = lib_with_radiator.search("bolt lock", k=8, zones=["rear"])
+    assert hits and {h.page for h in hits} == {2}
+    assert all(h.page == 1 for h in lib_with_radiator.search("radiator bolt", k=8, systems=["Cooling system"]))
+
+
+def test_area_parts_prefers_the_longer_name(lib_with_radiator):
+    got = [p["part"] for p in app.area_parts(lib_with_radiator, "radiator lock carrier")]
+    assert got == ["lock carrier", "radiator"]  # "lock" (rear lid) is inside "lock carrier": not counted
+
+
+def test_catalogue_table_of_contents(lib_with_radiator):
+    toc = lib_with_radiator.catalogue()
+    secs = toc["manuals"][0]["sections"]
+    assert toc["manuals"][0]["file"] == "radiator.pdf"
+    assert [s["title"] for s in secs][:2] == ["Cooling system", "Radiator, removing and installing"]
+    assert secs[0]["pages"] == [1, 1] and secs[0]["system"] == "Cooling system"
+
+
+def test_catalogue_section_and_page(lib_with_radiator):
+    lib = lib_with_radiator
+    sid = [s for s in lib.catalogue()["manuals"][0]["sections"] if s["title"] == "Rear lid lock"][0]["id"]
+    sec = lib.catalogue(file="radiator.pdf", section=sid)
+    assert [(p["page"], p["zone"], p["figures"]) for p in sec["pages"]] == [(2, "rear", 1)]
+    pg = lib.catalogue(file="radiator.pdf", page=2)
+    assert pg["zone"] == "rear" and pg["system"] == "Bonnet and lids"
+    assert pg["figures"][0]["parts"] == ["Lock", "Bolt"] and pg["steps"] == ["Remove lock -1-."]
+    assert {"item": "2", "value": "20 Nm"} in pg["specs"]
+
+
+def test_catalogue_tool_is_offered(lib_with_radiator):
+    tools = {t.name: t for t in app.store_tools(lib_with_radiator)}
+    assert "catalogue" in tools
+    text = tools["catalogue"].run({"file": "radiator.pdf", "page": 1}, None).text
+    assert "Cooling system" in text and "engine_bay" in text and "Radiator" in text
+    toc = tools["catalogue"].run({}, None).text
+    assert "radiator.pdf" in toc and "Rear lid lock" in toc
+
+
+def test_search_tool_shows_the_area(lib_with_radiator):
+    tools = {t.name: t for t in app.store_tools(lib_with_radiator)}
+    out = tools["search"].run({"query": "radiator"}, None).text
+    assert "Cooling system · engine_bay" in out
