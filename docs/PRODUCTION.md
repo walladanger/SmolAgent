@@ -166,7 +166,7 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 - [ ] T10.4 Regex router removed (moved here from Stage 4 item 7)
 
 ### Stage 10b (decision router; owner 2026-12-05, after vLLM Semantic Router v0.5; D11)
-- [~] T10b.0 Car-system tags on manual pages + system filter on search (owner: "just build", ahead of T6.2) (Claude, 2026-12-05)
+- [w] T10b.0 Car-system tags on manual pages + system filter on search (owner: "just build", ahead of T6.2) (V4.20-System-filter, 796c2, 2026-12-05). **Overlap:** a parallel session built catalogue v2 part 1 (`V4.20-Catalogue-rules-0bc36`, not yet on this branch) with its own systems/zones filters. Owner to pick: catalogue v2 as the base with this task's extras ported on top (question-system inheritance for follow-ups, relax-when-nothing-matches, "N pages left out" line, `system` argument on the search tool, "hits · cooling" in the timeline), or keep this one. Nothing merged until he answers.
 - [ ] T10b.1 Router model: decision schema (system, area, type, difficulty, needs, think, council), CPU + RAM by default, GPU optional
 - [ ] T10b.2 Rules over model panels + auto-load through the placement manager (needs T9.4, T10.1)
 - [ ] T10b.3 Small-first escalation (completion check failed after fix-ups, tool-error rate, "can't answer")
