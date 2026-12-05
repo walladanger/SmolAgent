@@ -165,6 +165,14 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 - [ ] T10.3 Budget sliders per panel, saved panel sets, v0.3 settings migration
 - [ ] T10.4 Regex router removed (moved here from Stage 4 item 7)
 
+### Stage 10b (decision router; owner 2026-12-05, after vLLM Semantic Router v0.5; D11)
+- [~] T10b.0 Car-system tags on manual pages + system filter on search (owner: "just build", ahead of T6.2) (Claude, 2026-12-05)
+- [ ] T10b.1 Router model: decision schema (system, area, type, difficulty, needs, think, council), CPU + RAM by default, GPU optional
+- [ ] T10b.2 Rules over model panels + auto-load through the placement manager (needs T9.4, T10.1)
+- [ ] T10b.3 Small-first escalation (completion check failed after fix-ups, tool-error rate, "can't answer")
+- [ ] T10b.4 Route chip with override, Settings → Router, decisions in the Models log
+- [ ] T10b.5 Routing set (~100 labelled questions from the owner's manuals) + routing time in the stress test
+
 ### Stage 11
 - [ ] T11.1 Claims extraction + Core verification (quotes, re-run calculations)
 - [ ] T11.2 Alignment, blind re-check, evidence-only debate, tally by code, three-round cap
