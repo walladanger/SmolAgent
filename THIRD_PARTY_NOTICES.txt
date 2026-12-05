@@ -80,6 +80,7 @@ their own licenses, mostly MIT, BSD and Apache-2.0):
   pywebview                  BSD-3-Clause
   python-docx                MIT
   openpyxl                   MIT
+  segno                      BSD-3-Clause (QR code for sending phone photos)
   strands-agents             Apache-2.0 (the Strands agent loop, Settings → Agent loop)
     ollama (Python client)   MIT
     anthropic                MIT

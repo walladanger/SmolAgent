@@ -12,7 +12,7 @@
 - [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands) (both loops built; bake-off scorecard waits for the owner's PC: check set from his manuals)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop (built; waiting for the owner's check with a real model)
 - [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand (built; waiting for the owner's check with a real model; check-set numbers come with the Stage 2 check set)
-- [ ] Stage 5: Vision: models see manual pages, figures and photos
+- [ ] Stage 5: Vision: models see manual pages, figures and photos (built; waiting for the owner's check with a vision model; check-set numbers come with the Stage 2 check set)
 - [ ] Stage 6: More tools: web research, engineering maths, data analysis, vehicle notes
 - [ ] Stage 7: Knowledge store v1: a database behind the tools (P1 manuals, P2 diagnostic pack) (built on build/v0.4; waiting for the owner's run on his manuals and pack)
 - [ ] Stage 8: Model profiles and the unlocked specialist prompt
@@ -23,7 +23,7 @@
 - [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
 - [ ] Stage 7b: Knowledge store P3 video (exact clip start) and P4 Revline pack export (after Stage 6)
 
-Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 5** (Stages 0, 1, 3, 4 and 7 built, Stage 2 bake-off waiting for the owner's PC; owner checks pending).
+Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 6** (Stages 0, 1, 3, 4, 5 and 7 built, Stage 2 bake-off waiting for the owner's PC; owner checks pending).
 **Build order** (owner, 2026-12-01): Stage 0 → Stage 1 → **Stage 7 (P1, P2)** → Stages 2–6 → **Stage 7b (P3, P4)** →
 Stages 8–13. Knowledge store design: `docs/superpowers/specs/2026-12-01-knowledge-store-design.md`; plan:
 `docs/superpowers/plans/2026-12-01-knowledge-store-p1-p2.md`.
@@ -604,6 +604,21 @@ exports as a job sheet.
 
 **Done when.** Check set: a torque value shown only in a figure is read correctly; the photo case passes.
 
+**Built (V4.17).** Owner rulings 2026-12-04: image budget 4, settable (Settings → Chat → Images per answer,
+1–12); photos by attach button, paste, drag and drop **and the phone camera by QR code**; the model's marks use the
+same orange ring and label as the locator.
+- Tools (vision models only): `view_page`, `view_figure` (crop + legend text), `zoom` (into any image, sharper
+  render), `mark_part` (ring + label, optional step number, ≤ 12 per answer). Every image gets an id (image1 …) that
+  carries on from the question's own images (the photos first, then candidate figures), with 0–1000 coordinates.
+- Marks on manual pages replace the locator's guess for that step's ring (`how: model`); marks on photos are drawn
+  over the photo at the top of the answer ("Marked on your photo").
+- Image budget: the newest N tool images stay; older ones become a placeholder line (both loops). The user's
+  photos always stay.
+- Phone photos: a QR code opens a page served on the local network only while a link is open (random token,
+  15 minutes, 20 photos), the app's own API stays on 127.0.0.1. Photos arrive as attachment chips. HEIC is refused
+  with a hint to set the camera to JPEG. Windows asks once to allow private networks. QR by segno (BSD-3).
+- Photo prompt: compare shapes, bolt patterns and connectors with the figures, ring the part on both.
+
 ## Stage 6: More tools: web research, engineering maths, data analysis  [ ]
 
 **Goal.** Give the models what off-manual questions need (R6): the web, real calculation and the owner's
@@ -913,3 +928,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 3 | (this commit) | Owner: leave the donut glow out for now. Glow and solid-band code removed (V4.12/V4.13 had it); colour gradient, labels, percentages and smooth updates stay. |
 | 2026-12-04 | 3 | (this commit) | Donut colour: green holds longer, red comes later (hue = 120 × (1 − (p/100)^1.9)). |
 | 2026-12-04 | 4 | (this commit) | Stage 4 built: Markdown answers by default (D2), format pass to step cards (Auto/Always/Ask), step tiers (D8), job help (before/after, tools, parts, torque table, time, difficulty), code-built flow diagram linked to the cards plus optional layout/wiring spec (D9, Mermaid 11.17.2 vendored), Show as text / Make step cards, job sheet export (PDF with tables and diagram pages, Word, Markdown), background history summary past 70 %. Regex router removal moved to Stage 10. 557 tests pass. |
+| 2026-12-04 | 5 | (this commit) | Stage 5 built: view_page, view_figure, zoom, mark_part for vision models; image ids and 0–1000 coordinates; model marks drive the step ring and are drawn on the user's photo; image budget (default 4, Settings → Chat) in both loops; phone photos by QR (LAN-only link, 15 min, token); photo prompt compares with figures. 569 tests pass. |

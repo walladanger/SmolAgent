@@ -10,3 +10,4 @@ pywebview>=6
 python-docx>=1.1  # Settings → Logs: Word export (D6)
 openpyxl>=3.1  # Settings → Logs: Excel export (D6)
 strands-agents[ollama,openai,anthropic,gemini]==1.69.0  # Stage 2: the Strands challenger loop (Settings → Agent loop)
+segno>=1.6  # Stage 5: QR code for sending phone photos

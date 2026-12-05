@@ -108,6 +108,7 @@ class Settings:
     chat_mode_default: str = "auto"  # the answer mode a new chat starts in: auto | quick | thorough
     chat_max_tools: int = 0  # max tool calls per answer: 0 = the model's default (25 local, 50 cloud), 101 = no limit
     chat_max_minutes: int = 0  # max time per answer in minutes; 0 = no limit
+    chat_image_budget: int = 4  # Stage 5: images a vision model keeps in view per answer (1-12)
     chat_auto_open: bool = True  # open the first page an answer cites in the diagram viewer
     chat_cards: str = "auto"  # step cards: auto (jobs and diagnoses) | always | ask (Make step cards button)
     chat_thinking_view: str = "compact"  # the live Thinking panel: compact | expanded | hidden
@@ -3638,13 +3639,15 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
 
 
 def build_agent(library: "Library", model: "ChatModel | None" = None, structured: bool = False,
-                harness: str = "own") -> "OwnLoop | StrandsLoop":
+                harness: str = "own", book: "VisionBook | None" = None) -> "OwnLoop | StrandsLoop":
     """The agent for an answer: the loop picked in Settings (AGENT_LOOPS; the own loop by default, D1') with the
     store tools, the system prompt (plus the step-card format for the HTML UI) and the completion check (R4: cite
     only pages you opened). Every loop takes the same tools and check and emits the same events."""
-    prompt = SYSTEM_PROMPT + (ANSWER_STYLE_PROMPT if structured else "")
+    sees = bool(model is not None and getattr(model, "vision", False))
+    prompt = SYSTEM_PROMPT + (LOOK_TOOLS_PROMPT if sees else "") + (ANSWER_STYLE_PROMPT if structured else "")
     make = AGENT_LOOPS.get(harness, AGENT_LOOPS["own"])[1]
-    return make(store_tools(library), system=prompt, check=answer_check(library, structured))
+    tools = store_tools(library) + vision_tools(library, book if book is not None else VisionBook())
+    return make(tools, system=prompt, check=answer_check(library, structured))
 
 
 def answer_check(library: "Library", structured: bool) -> Callable[[str, "LoopContext"], list[str]]:
@@ -4608,6 +4611,7 @@ class Budget:
     max_tool_calls: int | None = 25
     max_seconds: float | None = None
     repeat_nudge: int = LOOP_REPEAT_NUDGE
+    max_images: int = 4  # Stage 5: tool images kept visible to the model (older ones become a placeholder)
 
 
 @dataclass
@@ -4812,6 +4816,7 @@ class OwnLoop:
             if reminders:
                 msgs.append({"role": "user", "content": "[System reminder] " + " ".join(reminders)})
             self.prune(msgs)
+            enforce_image_budget(msgs, budget.max_images)
             offer = specs if tools_on and not over else None
             text, thinking, calls, done = [], [], [], None
             try:
@@ -5023,6 +5028,29 @@ def from_strands_messages(smsgs: list[dict]) -> list[dict]:
 
 def _strands_text(message: dict | None) -> str:
     return "".join(b.get("text", "") for b in (message or {}).get("content") or [] if "text" in b)
+
+
+def _strands_image_budget(smsgs: list[dict], budget: int) -> None:
+    """enforce_image_budget on Strands messages: the newest `budget` tool-result images stay."""
+    seen = 0
+    for m in reversed(smsgs):
+        if m.get("role") != "user":
+            continue
+        for b in reversed(m.get("content") or []):
+            tr = b.get("toolResult") if isinstance(b, dict) else None
+            if not tr:
+                continue
+            new, gone = [], 0
+            for c in tr.get("content") or []:
+                if "image" in c:
+                    if seen >= budget:
+                        gone += 1
+                        continue
+                    seen += 1
+                new.append(c)
+            if gone:
+                new.append({"text": f"[{gone} image(s) hidden: only the last {budget} stay visible]"})
+                tr["content"] = new
 
 
 def _prune_strands(smsgs: list[dict], done: set, keep: int = LOOP_KEEP_TOOL_RESULTS) -> None:
@@ -5285,6 +5313,7 @@ class StrandsLoop:
 
         def before_model(ev: Any) -> None:
             _prune_strands(ev.agent.messages, st["pruned"])
+            _strands_image_budget(ev.agent.messages, budget.max_images)
             f, el = frac()
             if budget.max_seconds and el >= budget.max_seconds and not st["writeup"] and not st["over"]:
                 st["over"] = True
@@ -7057,6 +7086,222 @@ def locate_part(library: "Library", file: str, page: int, part: str = "", text: 
     return out
 
 
+# ---- vision tools (roadmap Stage 5): models see pages, figures and photos, and mark parts ----
+IMAGE_BUDGET_DEFAULT = 4  # Settings → Chat → Images per answer: images kept visible to the model in one answer
+VIEW_DPI = 150  # view_page and view_figure renders; zoom goes up to ZOOM_DPI
+ZOOM_DPI = 300
+VIEW_MAX_PX = 1600  # longest side of any image sent to a model
+LOOK_TOOLS_PROMPT = """
+Looking at pages: you can see images. view_page shows a whole manual page, view_figure one figure with its legend,
+zoom a part of any image you have (values printed only in a figure, small callouts). Every image has an id (image1,
+image2, ...); coordinates are 0-1000 across and down that image. When you name a part the user should find, ring it
+with mark_part on the image where you saw it (a manual figure, or the user's photo), with a short label. Only the
+last few images stay visible; call view_* or zoom again for an older one."""
+
+
+@dataclass
+class VisionImage:
+    id: str
+    kind: str  # "page" (a manual page or a crop of it) | "photo" (the user's attachment)
+    box: list[float]  # page: [x, y, w, h] in UNIT_DPI page pixels; photo: [x, y, w, h] as fractions of the photo
+    file: str = ""
+    page: int = 0
+    photo: str = ""  # attachment id
+    path: str = ""  # photo file
+
+
+class VisionBook:
+    """The images one answer has shown the model, by id, and the marks it placed (Stage 5). Ids carry on from the
+    images in the question (image1 = the first photo ...), so "image 2" in the prompt and image2 in a tool match."""
+
+    def __init__(self, preset: list[dict] | None = None) -> None:
+        self.images: dict[str, VisionImage] = {}
+        self.marks: list[dict] = []
+        self._lock = threading.Lock()
+        for d in preset or []:
+            self.add(**d)
+
+    def add(self, **kw) -> VisionImage:
+        with self._lock:
+            img = VisionImage(id=f"image{len(self.images) + 1}", **kw)
+            self.images[img.id] = img
+            return img
+
+    def get(self, ref: str) -> VisionImage | None:
+        ref = re.sub(r"\s+", "", str(ref or "").lower())
+        return self.images.get(ref if ref.startswith("image") else f"image{ref}")
+
+
+def _fit(im, longest: int = VIEW_MAX_PX):
+    if max(im.size) > longest:
+        im.thumbnail((longest, longest))
+    return im
+
+
+def _page_image(library: "Library", file: str, page: int, dpi: int):
+    from PIL import Image
+
+    return Image.open(render_page_jpeg(library, file, page, dpi)).convert("RGB")
+
+
+def _check_page(library: "Library", file: str, page) -> tuple[str, int]:
+    counts = library.page_counts()
+    if file not in counts:
+        raise ValueError(f"No manual called {file!r}. Use the exact file name from search results.")
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        raise ValueError("page must be a number") from None
+    if not 1 <= page <= counts[file]:
+        raise ValueError(f"{file} has pages 1-{counts[file]}.")
+    return file, page
+
+
+def _box1000(args: dict) -> tuple[float, float, float, float]:
+    """x, y, w, h from 0..1000 arguments, clamped to the image."""
+    try:
+        x, y, w, h = (float(args.get(k)) for k in ("x", "y", "w", "h"))
+    except (TypeError, ValueError):
+        raise ValueError("give x, y, w and h, each 0-1000 of the image") from None
+    x, y = min(max(x, 0), 999), min(max(y, 0), 999)
+    w, h = min(max(w, 1), 1000 - x), min(max(h, 1), 1000 - y)
+    return x / 1000, y / 1000, w / 1000, h / 1000
+
+
+def vision_tools(library: "Library", book: VisionBook) -> list[AgentTool]:
+    """view_page, view_figure, zoom and mark_part: offered to vision models only (AgentTool.needs_vision)."""
+    from PIL import Image
+
+    k = UNIT_DPI / 72
+
+    def page_crop(file: str, page: int, box: list[float], dpi: int):
+        """A crop of a page; box in UNIT_DPI pixels."""
+        im = _page_image(library, file, page, dpi)
+        s = dpi / UNIT_DPI
+        x, y, w, h = box
+        return im.crop((round(x * s), round(y * s), round((x + w) * s), round((y + h) * s)))
+
+    def shown(img: VisionImage, im, what: str) -> ToolResult:
+        return ToolResult(f"{img.id}: {what}. Coordinates for zoom and mark_part: 0-1000 across and down {img.id}.",
+                          images=[_jpeg_bytes(_fit(im))],
+                          refs=[{"file": img.file, "page": img.page}] if img.kind == "page" else [])
+
+    def view_page(args: dict, ctx: LoopContext) -> ToolResult:
+        file, page = _check_page(library, args.get("file"), args.get("page"))
+        im = _page_image(library, file, page, VIEW_DPI)
+        box = [0, 0, im.width * UNIT_DPI / VIEW_DPI, im.height * UNIT_DPI / VIEW_DPI]
+        img = book.add(kind="page", box=box, file=file, page=page)
+        return shown(img, im, f"{file} p.{page}, the whole page")
+
+    def view_figure(args: dict, ctx: LoopContext) -> ToolResult:
+        file, page = _check_page(library, args.get("file"), args.get("page"))
+        with _PageSource(library, file, page) as src:
+            figs = src.figures()
+            if not figs:
+                return ToolResult(f"{file} p.{page} has no figures. Use view_page to see the whole page.")
+            try:
+                fi = int(args.get("figure") or 0)
+            except (TypeError, ValueError):
+                fi = 0
+            fi = min(max(fi, 0), len(figs) - 1)
+            legend = src.legend(figs)
+        f = figs[fi]
+        pad = 0.03 * max(f.w, f.h)
+        box = [max(0.0, (f.x - pad) * k), max(0.0, (f.y - pad) * k), (f.w + 2 * pad) * k, (f.h + 2 * pad) * k]
+        img = book.add(kind="page", box=box, file=file, page=page)
+        res = shown(img, page_crop(file, page, box, VIEW_DPI),
+                    f"{file} p.{page}, figure {fi + 1} of {len(figs)}{' (' + f.code + ')' if f.code else ''}")
+        if legend:
+            res.text += "\nLegend:\n" + "\n".join(f"{li.n} - {li.name}" + (f" ({'; '.join(li.notes)})" if li.notes else "")
+                                                for li in legend[:40])
+        return res
+
+    def zoom(args: dict, ctx: LoopContext) -> ToolResult:
+        src = book.get(args.get("image"))
+        if src is None:
+            return ToolResult(f"No image {args.get('image')!r}. Ids so far: {', '.join(book.images) or 'none'}.")
+        fx, fy, fw, fh = _box1000(args)
+        bx, by, bw, bh = src.box
+        box = [bx + fx * bw, by + fy * bh, fw * bw, fh * bh]
+        if src.kind == "photo":
+            im = Image.open(src.path).convert("RGB")
+            W, H = im.size
+            crop = im.crop((round(box[0] * W), round(box[1] * H), round((box[0] + box[2]) * W),
+                            round((box[1] + box[3]) * H)))
+            img = book.add(kind="photo", box=box, photo=src.photo, path=src.path)
+            return shown(img, crop, f"zoom into {src.id} (your photo)")
+        dpi = min(ZOOM_DPI, max(VIEW_DPI, round(VIEW_MAX_PX * UNIT_DPI / max(box[2], box[3], 1))))
+        img = book.add(kind="page", box=box, file=src.file, page=src.page)
+        return shown(img, page_crop(src.file, src.page, box, dpi), f"zoom into {src.id} ({src.file} p.{src.page})")
+
+    def mark_part(args: dict, ctx: LoopContext) -> ToolResult:
+        src = book.get(args.get("image"))
+        if src is None:
+            return ToolResult(f"No image {args.get('image')!r}. Ids so far: {', '.join(book.images) or 'none'}.")
+        fx, fy, fw, fh = _box1000(args)
+        bx, by, bw, bh = src.box
+        box = [bx + fx * bw, by + fy * bh, fw * bw, fh * bh]
+        label = re.sub(r"\s+", " ", str(args.get("label") or "")).strip()[:120] or "This part"
+        try:
+            step = int(args["step"]) if args.get("step") not in (None, "") else None
+        except (TypeError, ValueError):
+            step = None
+        with book._lock:
+            if len(book.marks) >= 12:
+                return ToolResult("You already placed 12 marks in this answer; that is the limit.")
+            if src.kind == "photo":
+                book.marks.append({"photo": src.photo, "box": [round(v, 4) for v in box], "label": label, "step": step})
+            else:
+                book.marks.append({"file": src.file, "page": src.page, "box": [round(v) for v in box], "label": label,
+                                   "step": step})
+        return ToolResult(f"Marked {label!r} on {src.id}" + (f" for step {step}" if step else "") + ".")
+
+    img_arg = {"type": "string", "description": "An image id from an earlier view or zoom, e.g. image2."}
+    box_args = {c: {"type": "number", "description": d} for c, d in
+                (("x", "Left edge, 0-1000 across the image."), ("y", "Top edge, 0-1000 down the image."),
+                 ("w", "Width, 0-1000."), ("h", "Height, 0-1000."))}
+    fp = {"file": {"type": "string", "description": "Manual file name exactly as in search results."},
+          "page": {"type": "integer", "description": "Page number."}}
+    return [
+        AgentTool("view_page", "See a whole manual page as an image (figures, tables, callouts).",
+                  {"type": "object", "properties": fp, "required": ["file", "page"]}, view_page, needs_vision=True),
+        AgentTool("view_figure", "See one figure of a manual page, enlarged, with its legend as text.",
+                  {"type": "object", "properties": {**fp, "figure": {
+                      "type": "integer", "description": "Which figure on the page, 0 = the first (top)."}},
+                   "required": ["file", "page"]}, view_figure, needs_vision=True),
+        AgentTool("zoom", "Enlarge part of an image you have seen, to read small print or values in a figure.",
+                  {"type": "object", "properties": {"image": img_arg, **box_args},
+                   "required": ["image", "x", "y", "w", "h"]}, zoom, needs_vision=True),
+        AgentTool("mark_part", "Ring a part on an image (manual figure or the user's photo) with a short label, so "
+                  "the user sees where it is. Optionally say which answer step it belongs to.",
+                  {"type": "object", "properties": {"image": img_arg, **box_args,
+                                                    "label": {"type": "string", "description": "Short label, e.g. '9 Guide bolt'."},
+                                                    "step": {"type": "integer", "description": "Answer step number (optional)."}},
+                   "required": ["image", "x", "y", "w", "h", "label"]}, mark_part, needs_vision=True),
+    ]
+
+
+def _marks_data(book: VisionBook) -> dict:
+    """The marks a model placed (mark_part), split for the UI: rings on manual pages and rings on the user's photos."""
+    return {"marks": [m for m in book.marks if "file" in m], "photo_marks": [m for m in book.marks if "photo" in m]}
+
+
+def enforce_image_budget(messages: list[dict], budget: int) -> None:
+    """Keep the newest `budget` tool images visible (Stage 5); older ones become a placeholder line. The user's own
+    photos (in user messages) always stay."""
+    seen = 0
+    for m in reversed(messages):
+        if m.get("role") != "tool" or not m.get("images"):
+            continue
+        keep = max(0, budget - seen)
+        if len(m["images"]) > keep:
+            gone = len(m["images"]) - keep
+            m["images"] = m["images"][:keep]
+            m["content"] = (m.get("content") or "") + (f" [{gone} image(s) hidden: only the last {budget} stay visible; "
+                                                       "call the tool again to see it]")
+        seen += len(m["images"])
+
+
 # ---- attachments and point-and-ask (roadmap Stage 10) ----
 UPLOAD_MAX = 25 * 1024 * 1024
 UPLOAD_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "application/pdf": ".pdf"}
@@ -7064,7 +7309,9 @@ _UPLOAD_ID = re.compile(r"^[0-9a-f]{12}\.(jpg|png|webp|pdf)$")
 NO_VISION_TEXT = ("None of your models can see photos. Pick a vision model (for example inkling-2-mini) for "
                   "Thorough or as the two-model check partner in Settings → Models, or use a cloud model.")
 PHOTO_PROMPT = """The user attached {n} photo(s) of a car part (the first image{s}). Identify the part in the photo, then
-search the manuals and match it to a manual figure. {cands}Answer as kind "look": "value" = the part's name, one step with
+search the manuals and match it to a manual figure. {cands}The photos are image1 onwards, in order. Compare shapes,
+bolt patterns and connectors against the figures (view_figure, zoom), and ring the part with mark_part on the photo
+and on the matching figure. Answer as kind "look": "value" = the part's name, one step with
 the manual page that shows it, and say in "intro" how sure you are and what told you."""
 SHEET_PROMPT = """The user attached a spec sheet "{name}". Its text:
 <<<
@@ -7606,7 +7853,8 @@ def loop_budget(model: "ChatModel", s: "Settings | None" = None) -> "Budget":
         elif s.chat_max_tools > 0:
             calls = s.chat_max_tools
         secs = s.chat_max_minutes * 60.0 if s.chat_max_minutes else None
-    return Budget(max_tool_calls=calls, max_seconds=secs)
+    return Budget(max_tool_calls=calls, max_seconds=secs,
+                  max_images=s.chat_image_budget if s is not None else IMAGE_BUDGET_DEFAULT)
 
 
 def _jpeg_bytes(im) -> bytes:
@@ -8424,10 +8672,11 @@ class Core:
                 self._header(role_name, can_think))
 
     def _task_for(self, question: str, attachments: list[dict] | None, refs: list[dict] | None):
-        """(task text, PIL images) for a question with attachments and pointed-at things (Stage 10)."""
+        """(task text, PIL images, image meta for VisionBook) for a question with attachments and pointed-at things
+        (Stage 10; meta: Stage 5, so tools can zoom into and mark the same images)."""
         from PIL import Image
 
-        extra, images = [], []
+        extra, images, meta = [], [], []
         for r in (refs or [])[:6]:
             extra.append(point_text(self.library, r))
         photos = [a for a in attachments or [] if a.get("kind") == "image"]
@@ -8441,20 +8690,23 @@ class Core:
             im = Image.open(a["path"]).convert("RGB")
             im.thumbnail((1600, 1600))
             images.append(im)
+            meta.append({"kind": "photo", "box": [0.0, 0.0, 1.0, 1.0], "photo": a.get("id", ""), "path": a["path"]})
         if images:
             cands = self._candidate_figures(question)
             caption = ""
             if cands:
                 caption = ("The next images are candidate manual figures: " +
                            "; ".join(f"image {len(images) + i + 1} = {f} p.{p} ({code or 'figure'})"
-                                     for i, (f, p, code, _) in enumerate(cands)) + ". ")
-                images.extend(im for *_, im in cands)
+                                     for i, (f, p, code, *_) in enumerate(cands)) + ". ")
+                images.extend(c[3] for c in cands)
+                meta.extend({"kind": "page", "box": c[4], "file": c[0], "page": c[1]} for c in cands)
             extra.append(PHOTO_PROMPT.format(n=len(photos[:4]), s="s" if len(photos) > 1 else "", cands=caption))
         task = question.strip() or ("Explain this." if refs else "What is this?" if photos else "Check this against the manual.")
-        return (task + ("\n\n" + "\n\n".join(extra) if extra else "")), images
+        return (task + ("\n\n" + "\n\n".join(extra) if extra else "")), images, meta
 
-    def _candidate_figures(self, question: str, n: int = 3) -> list[tuple[str, int, str, "object"]]:
-        """Up to n manual figures that the search finds for the question: (file, page, code, PIL crop)."""
+    def _candidate_figures(self, question: str, n: int = 3) -> list[tuple]:
+        """Up to n manual figures that the search finds for the question: (file, page, code, PIL crop, box in
+        UNIT_DPI page pixels)."""
         from PIL import Image
 
         q = question.strip()
@@ -8483,7 +8735,9 @@ class Core:
                         pix = src.pdf_page.get_pixmap(dpi=120, clip=fitz.Rect(f.x, f.y, f.x + f.w, f.y + f.h))
                         im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 meta = page_meta(self.library, h.file, h.page)
-                out.append((h.file, h.page, (meta["figures"] or [{}])[0].get("code", ""), im))
+                f0, k = figs[0], UNIT_DPI / 72
+                out.append((h.file, h.page, (meta["figures"] or [{}])[0].get("code", ""), im,
+                            [f0.x * k, f0.y * k, f0.w * k, f0.h * k]))
             except Exception:
                 continue
         return out
@@ -8528,9 +8782,10 @@ class Core:
         if session.summary and not session.messages:
             question = f"Earlier in this chat (summary):\n{session.summary}\n\nNew question: {question}"
         images: list = []
+        preset: list[dict] = []
         if attachments or refs:
             try:
-                question, images = self._task_for(question, attachments, refs)
+                question, images, preset = self._task_for(question, attachments, refs)
             except Exception as e:
                 yield Event("error", f"Couldn't read the attachment: {_one_line(e)}")
                 return
@@ -8569,10 +8824,11 @@ class Core:
                 yield Event("error", self._answer_error(role_name, e))
                 return
         yield from self._answer(model, header, question, images, session, structured, role_name,
-                                time.perf_counter() - t_prep)
+                                time.perf_counter() - t_prep, preset=preset)
 
     def _answer(self, model: "ChatModel", header: str, question: str, images: list, session: ChatSession,
-                structured: bool, role_name: str, prep_s: float, asked: str | None = None) -> Iterator[Event]:
+                structured: bool, role_name: str, prep_s: float, asked: str | None = None,
+                preset: list[dict] | None = None) -> Iterator[Event]:
         """Run the loop for a prepared model and yield its live events, then the answer (with footer numbers,
         thinking, stopped and budget_hit in Event.live). `asked`: the question the answer is about, when the message
         sent is not it (Keep going): the step-card pass and the chat summary use it."""
@@ -8584,7 +8840,9 @@ class Core:
             msgs = list(session.messages) + [{"role": "user", "content": question,
                                               "images": [_jpeg_bytes(im) for im in images]}]
             info: dict = {"load_s": prep_s if prep_s >= 0.5 else None}  # loading the model happens in _prepare
-            answer, read, usage = yield from self._run_loop(model, msgs, structured, stop=session.stop, info=info)
+            book = VisionBook(preset if images else None)
+            answer, read, usage = yield from self._run_loop(model, msgs, structured, stop=session.stop, info=info,
+                                                            book=book)
             if info["stopped"] and answer:  # keep what was written so a follow-up knows about it
                 msgs.append({"role": "assistant", "content": answer + " [stopped by the user]"})
             session.messages = compact_history(msgs)
@@ -8593,12 +8851,14 @@ class Core:
                     "thinking": info["thinking"], "stopped": info["stopped"], "budget_hit": info["budget_hit"]}
             if info["stopped"]:
                 data = stopped_answer(answer, counts, read)
+                data.update(_marks_data(book))
                 session.history.append((asked[-300:], f"(stopped) {data['intro'][:200]}"))
                 yield Event("answer", data["intro"] or data["title"], [], header, data, live)
                 return
             if structured:
                 data = self._answer_data(model, asked, answer, counts, read)
                 data["budget_hit"] = info["budget_hit"]
+                data.update(_marks_data(book))
                 session.history.append((asked[-300:], f"{data['title']}: {(data['intro'] or data.get('markdown', ''))[:200]}"))
                 self._maybe_summarise(session, model)
                 yield Event("answer", data["intro"] or data["title"], [], header, data, live)
@@ -8702,13 +8962,13 @@ class Core:
 
     def _run_loop(self, model: "ChatModel", msgs: list[dict], structured: bool, label: str = "",
                   stop: threading.Event | None = None, info: dict | None = None,
-                  budget: "Budget | None" = None):
+                  budget: "Budget | None" = None, book: "VisionBook | None" = None):
         """Run the agent loop for one answer: yields Events, returns (answer, pages read, last usage). `msgs`
         (history + the new question) is extended with the turn's messages. Events: step lines for the v0.3 UI
         (tool lines carry data {"tool": True}), and the Stage 3 live ones: delta and thinking text as it streams,
         tool start/end with times and a short result, meter (budget use). `info` gets thinking, stopped,
         budget_hit and the footer numbers."""
-        loop = build_agent(self.library, model, structured, self.settings.harness)
+        loop = build_agent(self.library, model, structured, self.settings.harness, book=book)
         budget = budget or loop_budget(model, self.settings)
         answer, read, usage = None, set(), {}
         info = info if info is not None else {}
@@ -10553,6 +10813,8 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
             raise ValueError("chat_max_tools must be between 0 (model default) and 101 (no limit)")
         if k == "chat_max_minutes" and not 0 <= v <= 30:
             raise ValueError("chat_max_minutes must be between 0 (no limit) and 30")
+        if k == "chat_image_budget" and not 1 <= v <= 12:
+            raise ValueError("chat_image_budget must be between 1 and 12")
         if k == "chat_keep_days" and not 0 <= v <= 3650:
             raise ValueError("chat_keep_days must be between 0 (keep all) and 3650")
         if k == "chat_notify_after_s" and not 0 <= v <= 3600:
@@ -11200,6 +11462,180 @@ def open_in_os(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# ---- phone photos over the local network (roadmap Stage 5) ----
+PHONE_LINK_MINUTES = 15  # a QR link works this long, then the listener closes
+PHONE_MAX_UPLOADS = 20
+PHONE_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>SmolAgent: send photos</title>
+<style>body{font:16px system-ui,sans-serif;margin:0;padding:20px;background:#15171a;color:#eceef1}
+h1{font-size:20px;margin:0 0 6px}p{color:#a9aeb6;margin:0 0 18px}label{display:block;text-align:center;padding:16px;
+border-radius:12px;margin:0 0 12px;font-weight:600;background:#ff6a13;color:#fff}label.alt{background:#2a2e34;color:#eceef1}
+input{display:none}ul{list-style:none;padding:0;margin:16px 0 0}li{padding:8px 0;border-bottom:1px solid #2a2e34;
+display:flex;justify-content:space-between;gap:8px}.ok{color:#4cc38a}.bad{color:#ff5c5c}</style></head><body>
+<h1>Send photos to SmolAgent</h1><p>They appear as attachments in the chat on your computer.</p>
+<label>Take a photo<input type="file" accept="image/*" capture="environment" multiple id="cam"></label>
+<label class="alt">Choose from gallery<input type="file" accept="image/*" multiple id="gal"></label>
+<ul id="l"></ul><script>
+const l=document.getElementById('l');
+async function send(files){for(const f of files){const li=document.createElement('li');li.textContent=f.name||'photo';
+const s=document.createElement('span');s.textContent='sending…';li.appendChild(s);l.prepend(li);
+try{const r=await fetch(location.pathname+'/upload?name='+encodeURIComponent(f.name||'photo.jpg'),{method:'POST',body:f,
+headers:{'Content-Type':f.type||'image/jpeg'}});const j=await r.json().catch(()=>({}));
+if(!r.ok)throw new Error(j.error||('HTTP '+r.status));s.textContent='sent';s.className='ok'}
+catch(e){s.textContent=e.message;s.className='bad'}}}
+for(const id of ['cam','gal'])document.getElementById(id).addEventListener('change',e=>{send([...e.target.files]);e.target.value=''});
+</script></body></html>"""
+
+
+def lan_ip() -> str | None:
+    """This computer's address on the local network (the interface that would route outward), or None."""
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))  # UDP connect sends nothing; it only picks the interface
+        ip = s.getsockname()[0]
+    except OSError:
+        ip = None
+    finally:
+        s.close()
+    return ip if ip and not ip.startswith("127.") else None
+
+
+def qr_svg(text: str) -> str:
+    """A QR code for `text` as inline SVG (segno, BSD-3)."""
+    import segno
+
+    buf = io.BytesIO()
+    segno.make(text, error="m").save(buf, kind="svg", scale=5, border=2, xmldecl=False, svgns=True,
+                                     dark="#111111", light="#ffffff")
+    svg = buf.getvalue().decode()
+    m = re.search(r'width="(\d+)" height="(\d+)"', svg)  # a viewBox so the page can size it
+    return svg.replace(m.group(0), f'{m.group(0)} viewBox="0 0 {m.group(1)} {m.group(2)}"', 1) if m else svg
+
+
+class PhoneLink:
+    """A short-lived upload page for the phone (Stage 5). Listens on the local network only while a link is open: a
+    random token in the URL, PHONE_LINK_MINUTES to use it, PHONE_MAX_UPLOADS photos, then the listener closes.
+    The page and its upload route are all it serves; the app's own API stays on 127.0.0.1."""
+
+    def __init__(self, port: int = 0, ip: Callable[[], str | None] = lan_ip) -> None:
+        self.port, self._ip = port, ip
+        self.httpd: ThreadingHTTPServer | None = None
+        self.token: str | None = None
+        self.chat = ""
+        self.expires = 0.0
+        self.got: list[dict] = []
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+
+    def start(self, chat: str) -> dict:
+        if not re.fullmatch(r"[0-9a-f]{12}", chat or ""):
+            raise ValueError("unknown chat")
+        ip = self._ip()
+        if ip is None:
+            raise RuntimeError("This computer isn't on a local network, so the phone can't reach it.")
+        with self._lock:
+            self.token, self.chat, self.got = secrets.token_urlsafe(16), chat, []
+            self.expires = time.time() + PHONE_LINK_MINUTES * 60
+            if self.httpd is None:
+                self.httpd = ThreadingHTTPServer(("0.0.0.0", self.port), self._handler())
+                self.httpd.daemon_threads = True
+                threading.Thread(target=self.httpd.serve_forever, name="phone-link", daemon=True).start()
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = threading.Timer(PHONE_LINK_MINUTES * 60 + 1, self.stop)
+            self._timer.daemon = True
+            self._timer.start()
+            port = self.httpd.server_address[1]
+        url = f"http://{ip}:{port}/p/{self.token}"
+        logging.getLogger("smolagent").info("phone link open on %s:%s for %d min", ip, port, PHONE_LINK_MINUTES)
+        return {"url": url, "svg": qr_svg(url), "expires_in": PHONE_LINK_MINUTES * 60}
+
+    def stop(self) -> None:
+        with self._lock:
+            self.token = None
+            httpd, self.httpd = self.httpd, None
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+        if httpd is not None:
+            threading.Thread(target=lambda: (httpd.shutdown(), httpd.server_close()), daemon=True).start()
+
+    def poll(self, since: int = 0) -> dict:
+        with self._lock:
+            active = self.token is not None and time.time() < self.expires
+            return {"active": active, "chat": self.chat, "uploads": self.got[max(0, since):],
+                    "count": len(self.got), "expires_in": max(0, round(self.expires - time.time())) if active else 0}
+
+    def _valid(self, token: str) -> bool:
+        with self._lock:
+            return (self.token is not None and time.time() < self.expires
+                    and secrets.compare_digest(token.encode(), self.token.encode()))
+
+    def _handler(self):
+        link = self
+
+        class H(BaseHTTPRequestHandler):
+            server_version = "SmolAgentPhone"
+
+            def log_message(self, fmt, *args):  # noqa: D102
+                pass
+
+            def _send(self, code: int, body: bytes, ctype: str) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _json(self, obj: dict, code: int = 200) -> None:
+                self._send(code, json.dumps(obj).encode(), "application/json")
+
+            def _token(self) -> tuple[str, str]:
+                parts = urlparse(self.path).path.split("/")  # "", "p", token, [upload]
+                if len(parts) < 3 or parts[1] != "p":
+                    return "", ""
+                return parts[2], "/".join(parts[3:])
+
+            def do_GET(self):  # noqa: N802
+                tok, rest = self._token()
+                if rest or not link._valid(tok):
+                    return self._send(404, b"This link has expired. Make a new one on the computer.",
+                                      "text/plain; charset=utf-8")
+                self._send(200, PHONE_PAGE.encode(), "text/html; charset=utf-8")
+
+            def do_POST(self):  # noqa: N802
+                tok, rest = self._token()
+                if rest != "upload" or not link._valid(tok):
+                    return self._json({"error": "This link has expired. Make a new one on the computer."}, 404)
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > UPLOAD_MAX:
+                    return self._json({"error": "Photos must be under 25 MB."}, 413)
+                with link._lock:
+                    if len(link.got) >= PHONE_MAX_UPLOADS:
+                        return self._json({"error": f"{PHONE_MAX_UPLOADS} photos per link: make a new link."}, 429)
+                    chat = link.chat
+                data = self.rfile.read(n) if n else b""
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if not ctype.startswith("image/"):
+                    return self._json({"error": "Send a photo (JPEG, PNG or WebP)."}, 400)
+                try:
+                    uid = save_upload(chat, data, ctype)
+                except ValueError as e:
+                    msg = str(e) if ctype in UPLOAD_TYPES else "That photo format isn't supported: set the camera to JPEG (Most Compatible)."
+                    return self._json({"error": msg}, 400)
+                q = parse_qs(urlparse(self.path).query)
+                name = Path((q.get("name") or ["photo.jpg"])[0]).name[:120] or "photo.jpg"
+                with link._lock:
+                    link.got.append({"id": uid, "name": name, "kind": "image"})
+                return self._json({"ok": True})
+
+        return H
+
+
 class Server:
     """Serves ui/ and the JSON API on 127.0.0.1. start() returns the URL to open (it carries the token)."""
 
@@ -11210,6 +11646,7 @@ class Server:
         self.thread: threading.Thread | None = None
         self.chats = Chats(core)
         self.perf = PerfControl(core)
+        self.phone = PhoneLink()
         self.open_window: Callable[[str, str], None] | None = None  # set by main(): opens a pywebview window
         self.pulls: dict[str, dict] = {}  # model name -> {done, total, status, error, finished}
         self.engine_task: dict = {}  # {action, text, pct, error, finished}
@@ -11684,6 +12121,12 @@ class Server:
                         return self._send(200, path.read_bytes(), ctype)
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
+                    if url.path == "/api/phone/poll":
+                        try:
+                            since = int((q.get("since") or ["0"])[0])
+                        except ValueError:
+                            since = 0
+                        return self._json(server.phone.poll(since))
                     if url.path == "/api/figure-for":
                         f = (q.get("file") or [""])[0]
                         part = (q.get("part") or [""])[0][:120]
@@ -11877,6 +12320,15 @@ class Server:
                         if isinstance(body.get("refs"), list) else []
                     server.chats.ask(run, question[:4000], mode, atts, refs, keep_going=bool(body.get("keep_going")))
                     return self._json({"chat": run.id})
+                if url.path == "/api/phone/start":  # Stage 5: QR link for phone photos
+                    chat = str(body.get("chat") or "") if isinstance(body, dict) else ""
+                    try:
+                        return self._json(server.phone.start(chat))
+                    except (ValueError, RuntimeError, OSError) as e:
+                        return self._json({"error": str(e)}, 400)
+                if url.path == "/api/phone/stop":
+                    server.phone.stop()
+                    return self._json({"ok": True})
                 if url.path == "/api/stop":  # Stage 3: Stop (button or Esc) ends the current answer
                     run = server.chats.runs.get(str(body.get("chat") or "")) if isinstance(body, dict) else None
                     if run is None or not run.busy:
@@ -12056,6 +12508,7 @@ class Server:
         return f"http://127.0.0.1:{self.port}/?t={self.token}"
 
     def stop(self) -> None:
+        self.phone.stop()
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()

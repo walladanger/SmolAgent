@@ -631,3 +631,17 @@ body.dens-compact .msgs{gap:8px}body.dens-compact .msgs .work,body.dens-compact 
 .mmd .node{cursor:pointer}
 .mmd .node:hover rect,.mmd .node:hover polygon{filter:brightness(.96)}
 .thumb.none{display:grid;place-items:center;font-size:12px;color:var(--mute);border:1px dashed var(--line);border-radius:8px;cursor:default;text-align:center;padding:6px}
+
+/* Stage 5: rings on the user's photos */
+.pmarks{margin:10px 0 4px}.pmh{font-size:12px;font-weight:600;color:var(--mute);margin-bottom:6px}
+.pmrow{display:flex;flex-wrap:wrap;gap:10px}.pmk{margin:0;max-width:340px}
+.pmi{position:relative;display:inline-block;line-height:0;border-radius:8px;overflow:hidden;border:1px solid var(--line)}
+.pmi img{max-width:340px;max-height:260px;display:block}.pmi svg{position:absolute;inset:0;width:100%;height:100%}
+.pml{position:absolute;transform:translateX(-50%);background:#ff6a13;color:#fff;font-size:11px;line-height:1.3;padding:1px 6px;border-radius:4px;white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis}
+.pmk figcaption{font-size:12px;color:var(--mute);margin-top:4px}
+
+/* Stage 5: phone photos QR dialog */
+.phd{width:min(400px,calc(100vw - 40px))}.phx{display:flex;flex-direction:column;gap:10px}.phx p{margin:0;color:var(--mute);font-size:13px}
+.phq{align-self:center;background:#fff;border-radius:10px;padding:6px;line-height:0;min-height:40px}.phq svg{width:220px;height:220px}
+.phx code{font-size:11px;color:var(--mute);word-break:break-all;text-align:center}.phs{text-align:center}
+.phl{display:flex;gap:6px;flex-wrap:wrap}.phl img{width:54px;height:54px;object-fit:cover;border-radius:6px;border:1px solid var(--line)}

@@ -19,7 +19,7 @@ datas += [
 hiddenimports = []
 for pkg in ("keyring.backends",):
     hiddenimports += collect_submodules(pkg)
-hiddenimports += ["webview", "docx", "openpyxl"]  # docx, openpyxl: Settings → Logs exports (imported on use)
+hiddenimports += ["webview", "docx", "openpyxl", "segno"]  # docx, openpyxl: Settings → Logs exports (imported on use)
 binaries = []
 # sqlite_vec loads its vec0 extension (a DLL next to its __init__) with SQLite's load_extension: collect it.
 # (Stage 2 removed smolagents and LiteLLM: the own loop's model calls go through app.py's own backends.)
