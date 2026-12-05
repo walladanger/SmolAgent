@@ -166,3 +166,121 @@ def test_normalise_part():
     assert app.normalise_part("  TORX®  Bolt ") == "torx bolt"
     assert app.normalise_part("Glass") == "glass"  # a word ending in "ss" keeps it
     assert "lock" in app.COMMON_PART_WORDS and "radiator" not in app.COMMON_PART_WORDS
+
+
+# ---- Task 7: the catalogue written at import, and recatalogue ----
+def _radiator_page(doc, rep, title, legend, steps, page_no):
+    p = doc.new_page(width=595.28, height=841.89)
+    p.insert_text((43, 30), "Passat CC 2009 > Edition 05.2013", fontsize=8)  # running header
+    p.insert_text((43, 44), f"Rep. gr. {rep}", fontsize=8)
+    p.insert_text((43, 90), title, fontsize=14)
+    p.insert_image(fitz.Rect(300, 110, 550, 330), stream=_png(250, 220))
+    y = 130
+    for line in legend:
+        if line.startswith("❑"):
+            p.insert_text((55, y), "q", fontsize=9, fontname="zadb")
+            p.insert_text((71, y), line[2:], fontsize=9)
+        else:
+            p.insert_text((43, y), line, fontsize=9)
+        y += 14
+    y = 400
+    for st in steps:
+        p.insert_text((43, y), st, fontsize=9)
+        y += 14
+    p.insert_text((500, 820), f"Page {page_no}", fontsize=8)  # running footer
+
+
+@pytest.fixture
+def radiator_manual_pdf(tmp_path):
+    """The radiator/trunk case: p.1 radiator (Rep. gr. 19) whose step sends you to the lock carrier on p.3
+    (Rep. gr. 50, front); p.2 the rear lid lock (Rep. gr. 55, rear) with a legend item named just "Lock"."""
+    doc = fitz.open()
+    _radiator_page(doc, 19, "Radiator, removing and installing", ["1 - Radiator", "2 - Bolt", "❑ 5 Nm"],
+                   ["- Move lock carrier to service position, see page 3.", "- Remove bolts -2-.",
+                    "- Remove radiator -1-."], 1)
+    _radiator_page(doc, 55, "Rear lid lock, removing and installing", ["1 - Lock", "2 - Bolt", "❑ 20 Nm"],
+                   ["- Remove lock -1-."], 2)
+    _radiator_page(doc, 50, "Lock carrier, service position", ["1 - Lock carrier", "2 - Bolt"],
+                   ["- Pull lock carrier forward."], 3)
+    doc.set_toc([[1, "Cooling system", 1], [2, "Radiator, removing and installing", 1],
+                 [1, "Bonnet and lids", 2], [2, "Rear lid lock", 2],
+                 [1, "Body front", 3], [2, "Lock carrier, service position", 3]])
+    path = tmp_path / "radiator.pdf"
+    doc.save(path)
+    return path
+
+
+@pytest.fixture
+def lib_with_radiator(tmp_path, embedder, radiator_manual_pdf):
+    import shutil
+
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    shutil.copy(radiator_manual_pdf, folder / "radiator.pdf")
+    lib = app.Library(tmp_path / "home", embedder)
+    lib.index_folder(folder)
+    yield lib
+    lib.close()
+
+
+def _page_cat(lib):
+    return lib._db.execute("SELECT page, rep_gr, system, zone FROM pages ORDER BY page").fetchall()
+
+
+def test_catalogue_written_at_import(lib_with_radiator):
+    lib, db = lib_with_radiator, lib_with_radiator._db
+    assert _page_cat(lib) == [(1, 19, "Cooling system", "engine_bay"), (2, 55, "Bonnet and lids", "rear"),
+                              (3, 50, "Body front", "front")]
+    assert db.execute("SELECT page, zone FROM figures ORDER BY page").fetchall() == [
+        (1, "engine_bay"), (2, "rear"), (3, "front")]
+    assert db.execute("SELECT COUNT(*) FROM figures WHERE section_id IS NULL").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM figures WHERE procedure_id IS NULL").fetchone()[0] == 0
+    bad = db.execute("SELECT COUNT(*) FROM legend_items li JOIN figures f ON f.id=li.figure_id "
+                     "WHERE f.page != li.page").fetchone()[0]
+    assert bad == 0
+    parts = dict(db.execute("SELECT name, zone FROM parts").fetchall())
+    assert parts["radiator"] == "engine_bay" and parts["lock"] == "rear" and parts["lock carrier"] == "front"
+    clean = db.execute("SELECT clean_text FROM pages WHERE page=1").fetchone()[0]
+    assert "Passat CC 2009" not in clean and "Page 1" not in clean and "Radiator" in clean
+    assert db.execute("SELECT COUNT(*) FROM pages WHERE svg_sha IS NULL").fetchone()[0] == 0
+    assert db.execute("SELECT value FROM meta WHERE key='catalogue_version'").fetchone()[0] == str(app.CATALOGUE_VERSION)
+    assert not lib.catalogue_outdated()
+
+
+def test_recatalogue_restores_from_the_store_without_the_pdf(lib_with_radiator, tmp_path):
+    lib = lib_with_radiator
+    w = lib._writer()
+    w.execute("UPDATE pages SET rep_gr=NULL, system=NULL, zone=NULL, svg_sha=NULL, clean_text=NULL")
+    w.execute("UPDATE figures SET zone=NULL, section_id=NULL")
+    w.execute("DELETE FROM parts")
+    w.execute("DELETE FROM meta WHERE key='catalogue_version'")
+    assert lib.catalogue_outdated()
+    lib.pdf_path("radiator.pdf").rename(tmp_path / "moved.pdf")
+    got = lib.recatalogue()
+    assert got == {"manuals": 1, "pages": 3, "svg_skipped": 1}
+    assert _page_cat(lib)[1] == (2, 55, "Bonnet and lids", "rear")
+    assert lib._db.execute("SELECT zone FROM parts WHERE name='radiator'").fetchone()[0] == "engine_bay"
+    assert not lib.catalogue_outdated()
+
+
+def test_unknown_repair_group_is_flagged_not_guessed(lib_with_radiator):
+    lib = lib_with_radiator
+    w = lib._writer()
+    w.execute("DELETE FROM systems WHERE rep_gr=55")
+    lib.recatalogue()
+    assert _page_cat(lib)[1][1:3] == (55, None)
+    reasons = [r[0] for r in lib._db.execute("SELECT reason FROM catalogue_flags WHERE state='open'")]
+    assert any("55" in r for r in reasons)
+
+
+def test_warm_up_recatalogues_an_outdated_store():
+    import types
+
+    calls = []
+    lib = types.SimpleNamespace(warm=lambda: 0, catalogue_outdated=lambda: True,
+                                recatalogue=lambda: calls.append(1) or {"manuals": 1, "pages": 3, "svg_skipped": 0})
+    times = app.Core.warm_up(types.SimpleNamespace(library=lib))
+    assert calls == [1] and "catalogue" in times
+    lib.catalogue_outdated = lambda: False
+    app.Core.warm_up(types.SimpleNamespace(library=lib))
+    assert calls == [1]

@@ -1730,6 +1730,9 @@ class Library:
                                for c in imp.chunks]
                 self._insert_chunks(conn, sid, imp.chunks, embs, section_ids)
                 self._write_extras(conn, sid, imp, sec_ids, page_sec)
+                self._catalogue_source(conn, sid)
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('catalogue_version', ?)",
+                             (str(CATALOGUE_VERSION),))  # older manuals still show as stale (pages.cat_state)
                 for f in rows:
                     conn.execute("INSERT INTO fitments(target, target_id, make, model, model_code, year_from, "
                                  "year_to, engine, gearbox, market) VALUES('source',?,?,?,?,?,?,?,?,?)",
@@ -1751,26 +1754,34 @@ class Library:
             ex = imp.extras[pg]
             if not ex:
                 continue
-            conn.execute("UPDATE pages SET render_sha=?, title=?, meta_json=?, lines_json=? WHERE source_id=? AND page=?",
-                         (ex["render"], ex["title"], json.dumps(ex["meta"]), json.dumps(ex["lines"]), sid, pg))
+            conn.execute("UPDATE pages SET render_sha=?, title=?, meta_json=?, lines_json=?, svg_sha=? "
+                         "WHERE source_id=? AND page=?",
+                         (ex["render"], ex["title"], json.dumps(ex["meta"]), json.dumps(ex["lines"]), ex.get("svg"),
+                          sid, pg))
             fig_ids = []
+            traces = ex.get("traces") or [None] * len(ex["figures"])
             for i, (f, crop) in enumerate(zip(ex["figures"], ex["crops"])):
                 fig_ids.append(conn.execute(
-                    "INSERT INTO figures(source_id, page, idx, x, y, w, h, code, crop_sha, title) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (sid, pg, i, f.x, f.y, f.w, f.h, f.code, crop, ex["title"])).lastrowid)
+                    "INSERT INTO figures(source_id, page, idx, x, y, w, h, code, crop_sha, title, svg_sha) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, pg, i, f.x, f.y, f.w, f.h, f.code, crop, ex["title"], traces[i])).lastrowid)
             first_fig = fig_ids[0] if fig_ids else None
+            fig_at = lambda y: (fig_ids[figure_for_y(ex["figures"], y)]  # noqa: E731  (the figure a line belongs to)
+                                if fig_ids and y is not None else first_fig)
+            item_fig: dict[str, int | None] = {}
             for li in ex["legend"]:
                 code = (_PART_CODE_RE.search(li.name) or [None, None])[1]
+                item_fig.setdefault(str(li.n), fig_at(getattr(li, "y", None)))
                 conn.execute("INSERT INTO legend_items(source_id, page, figure_id, item, part, part_code, lines, "
                              "notes_json, torque_nm) VALUES(?,?,?,?,?,?,?,?,?)",
-                             (sid, pg, first_fig, str(li.n), li.name, code, "\n".join(li.notes), json.dumps(li.notes),
-                              li.torque_nm))
+                             (sid, pg, fig_at(getattr(li, "y", None)), str(li.n), li.name, code, "\n".join(li.notes),
+                              json.dumps(li.notes), li.torque_nm))
             for s in ex["specs"]:
                 conn.execute("INSERT INTO specs(source_id, page, section_id, figure_id, item, part, part_code, value, "
                              "value_num, unit, notes, method, checked) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                             (sid, pg, sec_of(pg), first_fig if s["method"] == "legend" else None, s["item"], s["part"],
-                              s["part_code"], s["value"], s["value_num"], s["unit"], s["notes"], s["method"],
-                              s["checked"]))
+                             (sid, pg, sec_of(pg), item_fig.get(str(s["item"]), first_fig) if s["method"] == "legend"
+                              else None, s["item"], s["part"], s["part_code"], s["value"], s["value_num"], s["unit"],
+                              s["notes"], s["method"], s["checked"]))
             for i, t in enumerate(ex["tables"]):
                 x0, y0, x1, y1 = t["bbox"]
                 conn.execute("INSERT INTO tables_(source_id, page, idx, x, y, w, h, rows_json) VALUES(?,?,?,?,?,?,?,?)",
@@ -1784,10 +1795,165 @@ class Library:
                         (sid, sec_of(pg), title, pg, pg)).lastrowid
                 pid = procs[key]
                 conn.execute("UPDATE procedures SET page_to=? WHERE id=?", (pg, pid))
-                for text in ex["steps"]:
+                for text, y in zip(ex["steps"], step_lines_y(ex["steps"], ex["lines"])):
                     step_idx[pid] = step_idx.get(pid, 0) + 1
                     conn.execute("INSERT INTO steps(procedure_id, idx, text, page, figure_id, refs_json) VALUES(?,?,?,?,?,?)",
-                                 (pid, step_idx[pid], text, pg, first_fig, json.dumps(step_refs(text))))
+                                 (pid, step_idx[pid], text, pg, fig_at(y), json.dumps(step_refs(text))))
+
+    # -- catalogue (catalogue v2) -----------------------------------------
+
+    def _catalogue_source(self, conn: sqlite3.Connection, sid: int) -> int:
+        """The rules pass for one manual, from what the store holds (so it re-runs without the PDF): per page the
+        repair group, system, zone and side, clean lines and text; per figure its section, procedure and area;
+        parts and every mention; flags for pages with no repair group and for unknown groups. Owner-confirmed
+        rows (cat_by='owner') are left alone. Returns the number of pages catalogued."""
+        rows = conn.execute("SELECT page, text, COALESCE(title,''), lines_json FROM pages WHERE source_id=? "
+                            "ORDER BY page", (sid,)).fetchall()
+        lines = {pg: json.loads(lj) if lj else [] for pg, _t, _ti, lj in rows}
+        noise = noise_keys(lines)
+        systems = {g: (n, z) for g, n, z in conn.execute("SELECT rep_gr, name, default_zone FROM systems")}
+        secs = conn.execute("SELECT id, parent_id, level, title, page_from, page_to FROM sections WHERE source_id=?",
+                            (sid,)).fetchall()
+        by_id = {r[0]: r for r in secs}
+
+        def section_of(pg: int):
+            best = max((r for r in secs if (r[4] or 0) <= pg <= (r[5] or 0)), key=lambda r: (r[2], r[4]), default=None)
+            chain, r = [], best
+            while r is not None:
+                chain.insert(0, r[3])
+                r = by_id.get(r[1])
+            return (best[0] if best else None), chain
+
+        missing, unknown = [], set()
+        area: dict[int, tuple] = {}
+        for pg, text, title, _lj in rows:
+            rg = repair_group(text)
+            if rg is None:
+                missing.append(pg)
+            elif rg not in systems:
+                unknown.add(rg)
+            system, default_zone = systems.get(rg, (None, None)) if rg is not None else (None, None)
+            sec_id, chain = section_of(pg)
+            zone, side = zone_for(chain + [title], default_zone)
+            area[pg] = (sec_id, system, zone, side)
+            cl = clean_lines(lines[pg], noise, title)
+            conn.execute("UPDATE pages SET rep_gr=?, system=?, zone=?, side=?, clean_json=?, clean_text=?, "
+                         "cat_by='rules', cat_state='ok' WHERE source_id=? AND page=? AND COALESCE(cat_by,'')!='owner'",
+                         (rg, system, zone, side, json.dumps(cl), clean_text(cl), sid, pg))
+            proc = conn.execute("SELECT id FROM procedures WHERE source_id=? AND page_from<=? AND page_to>=? "
+                                "ORDER BY page_from DESC, id LIMIT 1", (sid, pg, pg)).fetchone()
+            conn.execute("UPDATE figures SET section_id=?, procedure_id=?, system=?, zone=?, side=?, "
+                         "cat_by=COALESCE(cat_by,'rules'), cat_state=COALESCE(cat_state,'ok') "
+                         "WHERE source_id=? AND page=? AND COALESCE(cat_by,'')!='owner'",
+                         (sec_id, proc[0] if proc else None, system, zone, side, sid, pg))
+        # parts and where they are mentioned: legend items, the steps on their page, specs
+        conn.execute("DELETE FROM part_mentions WHERE source_id=?", (sid,))
+        touched: set[int] = set()
+        page_parts: dict[int, list[tuple[str, int]]] = {}
+
+        def part_id(name: str, code: str | None) -> int:
+            conn.execute("INSERT OR IGNORE INTO parts(name, part_code) VALUES(?,?)", (name, code))
+            return conn.execute("SELECT id FROM parts WHERE name=?", (name,)).fetchone()[0]
+
+        for lid, pg, part, code in conn.execute("SELECT id, page, part, part_code FROM legend_items WHERE source_id=?",
+                                                (sid,)).fetchall():
+            name = normalise_part(part)
+            if not name:
+                continue
+            pid = part_id(name, code)
+            touched.add(pid)
+            page_parts.setdefault(pg, []).append((name, pid))
+            conn.execute("INSERT INTO part_mentions(part_id, target, target_id, source_id, page) VALUES(?,?,?,?,?)",
+                         (pid, "legend", lid, sid, pg))
+        for st_id, pg, text in conn.execute("SELECT st.id, st.page, st.text FROM steps st JOIN procedures pr "
+                                            "ON pr.id=st.procedure_id WHERE pr.source_id=?", (sid,)).fetchall():
+            norm = f" {normalise_part(text)} "
+            for name, pid in page_parts.get(pg, []):
+                if f" {name} " in norm:
+                    conn.execute("INSERT INTO part_mentions(part_id, target, target_id, source_id, page) "
+                                 "VALUES(?,?,?,?,?)", (pid, "step", st_id, sid, pg))
+        for sp_id, pg, part in conn.execute("SELECT id, page, part FROM specs WHERE source_id=?", (sid,)).fetchall():
+            r = conn.execute("SELECT id FROM parts WHERE name=?", (normalise_part(part or ""),)).fetchone()
+            if r:
+                conn.execute("INSERT INTO part_mentions(part_id, target, target_id, source_id, page) VALUES(?,?,?,?,?)",
+                             (r[0], "spec", sp_id, sid, pg))
+        for pid in touched:  # a part's area: where most of its mentions are
+            best = conn.execute(
+                "SELECT p.system, p.zone, p.side, COUNT(*) n FROM part_mentions m JOIN pages p "
+                "ON p.source_id=m.source_id AND p.page=m.page WHERE m.part_id=? AND p.zone IS NOT NULL "
+                "GROUP BY p.system, p.zone, p.side ORDER BY n DESC LIMIT 1", (pid,)).fetchone()
+            if best:
+                conn.execute("UPDATE parts SET system=?, zone=?, side=? WHERE id=?", (*best[:3], pid))
+        conn.execute("DELETE FROM catalogue_flags WHERE source_id=? AND state='open' AND reason LIKE 'rules:%'", (sid,))
+        if missing:
+            conn.execute("INSERT INTO catalogue_flags(target, target_id, reason, source_id) VALUES('source',?,?,?)",
+                         (sid, "rules: no repair group printed on pages " + _page_ranges(missing), sid))
+        for rg in sorted(unknown):
+            conn.execute("INSERT INTO catalogue_flags(target, target_id, reason, source_id) VALUES('source',?,?,?)",
+                         (sid, f"rules: repair group {rg} is not in the systems table (Settings → Library)", sid))
+        return len(rows)
+
+    def catalogue_outdated(self) -> bool:
+        """True when a manual's pages haven't been through the current rules pass (a store from before catalogue
+        v2, or new rules): start-up runs recatalogue() in the background then."""
+        with self._lock:
+            v = self._db.execute("SELECT value FROM meta WHERE key='catalogue_version'").fetchone()
+            stale = self._db.execute(
+                "SELECT 1 FROM pages p JOIN sources s ON s.id=p.source_id WHERE s.kind='manual' AND s.status='ok' "
+                "AND p.cat_state IS NULL LIMIT 1").fetchone()
+        return stale is not None or v is None or v[0] != str(CATALOGUE_VERSION)
+
+    def recatalogue(self, rel: str | None = None, on_progress: Callable[[int, int], None] | None = None) -> dict:
+        """Re-run the catalogue rules pass from the store (one manual or all), one transaction per manual. Page SVGs
+        and figure traces a store lacks are made when the PDF is still there; otherwise they're counted as skipped
+        and the JPEG renders stay. Returns {"manuals", "pages", "svg_skipped"}."""
+        conn = self._writer()
+        out = {"manuals": 0, "pages": 0, "svg_skipped": 0}
+        with self._write_lock:
+            srcs = conn.execute("SELECT id, key, origin FROM sources WHERE kind='manual' AND status='ok'"
+                                + (" AND key=?" if rel else "") + " ORDER BY key", ((rel,) if rel else ())).fetchall()
+            for n, (sid, _key, origin) in enumerate(srcs, 1):
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if not self._fill_vectors(conn, sid, origin):
+                        out["svg_skipped"] += 1
+                    out["pages"] += self._catalogue_source(conn, sid)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+                out["manuals"] += 1
+                if on_progress:
+                    on_progress(n, len(srcs))
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('catalogue_version', ?)",
+                         (str(CATALOGUE_VERSION),))
+        return out
+
+    def _fill_vectors(self, conn: sqlite3.Connection, sid: int, origin: str | None) -> bool:
+        """Page SVGs and figure traces a manual lacks (a store from before catalogue v2). False when some are
+        missing and the PDF is gone (they stay missing; the JPEG renders are used)."""
+        need = [r[0] for r in conn.execute("SELECT page FROM pages WHERE source_id=? AND svg_sha IS NULL", (sid,))]
+        for fid, crop in conn.execute("SELECT id, crop_sha FROM figures WHERE source_id=? AND svg_sha IS NULL "
+                                      "AND crop_sha IS NOT NULL", (sid,)).fetchall():
+            path = self.media._target("local", crop, "png")
+            trace = trace_figure(path.read_bytes()) if path.exists() else None
+            if trace:
+                conn.execute("UPDATE figures SET svg_sha=? WHERE id=?",
+                             (self.media.put(trace.encode("utf-8"), "svg", "figure_svg", conn=conn), fid))
+        if not need:
+            return True
+        if not origin or not Path(origin).exists():
+            return False
+        import pymupdf as fitz
+
+        with fitz.open(origin) as doc:
+            for pg in need:
+                if 1 <= pg <= doc.page_count:
+                    data = doc[pg - 1].get_svg_image(text_as_path=False).encode("utf-8")
+                    if len(data) <= PAGE_SVG_MAX_BYTES:
+                        conn.execute("UPDATE pages SET svg_sha=? WHERE source_id=? AND page=?",
+                                     (self.media.put(data, "svg", "page_svg", conn=conn), sid, pg))
+        return True
 
     # -- search -----------------------------------------------------------
 
@@ -2890,6 +3056,24 @@ def normalise_part(name: str) -> str:
     if words and len(words[-1]) > 3 and words[-1].endswith("s") and not words[-1].endswith("ss"):
         words[-1] = words[-1][:-1]
     return " ".join(words)
+
+
+CATALOGUE_VERSION = 1  # bump when the rules pass changes: start-up re-catalogues every manual from the store
+
+
+def _page_ranges(pages: list[int]) -> str:
+    """[1, 2, 3, 7, 9, 10] -> "1-3, 7, 9-10"."""
+    out, run = [], []
+    for p in sorted(set(pages)):
+        if run and p == run[-1] + 1:
+            run.append(p)
+        else:
+            if run:
+                out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+            run = [p]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return ", ".join(out)
 
 
 PAGE_SVG_MAX_BYTES = 6_000_000  # a page SVG larger than this (huge embedded scans) keeps only the JPEG render
@@ -9185,6 +9369,13 @@ class Core:
         except Exception as e:
             print(f"warm-up: search cache failed: {_one_line(e)}", file=sys.stderr)
         times["search"] = time.perf_counter() - t
+        t = time.perf_counter()
+        try:  # catalogue v2: a store from before it (or after new rules) is re-catalogued from the store, no OCR
+            if getattr(self.library, "catalogue_outdated", lambda: False)():
+                self.library.recatalogue()
+                times["catalogue"] = time.perf_counter() - t
+        except Exception as e:
+            print(f"warm-up: re-cataloguing the manuals failed: {_one_line(e)}", file=sys.stderr)
         return times
 
     def model_pulled(self, name: str) -> threading.Thread | None:
