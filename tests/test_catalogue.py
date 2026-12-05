@@ -1,0 +1,47 @@
+"""Catalogue v2, part 1 (catalogue rules): what every page and figure is, where it is on the car, and a picture
+picker that never shows a figure from another area of the car."""
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+import app
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+# ---- Task 1: store schema v2 ----
+def test_new_store_is_schema_2(tmp_path):
+    conn = app.open_store(tmp_path / "c.db")
+    assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "2"
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(figures)")}
+    assert {"section_id", "procedure_id", "system", "zone", "side", "view", "description", "svg_sha"} <= cols
+    pcols = {r[1] for r in conn.execute("PRAGMA table_info(pages)")}
+    assert {"rep_gr", "system", "zone", "side", "kinds_json", "summary", "clean_json", "clean_text", "svg_sha",
+            "cat_by", "cat_state"} <= pcols
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"systems", "parts", "part_mentions", "catalogue_flags"} <= names
+    assert conn.execute("SELECT name, default_zone FROM systems WHERE rep_gr=19").fetchone() == (
+        "Cooling system", "engine_bay")
+    assert conn.execute("SELECT default_zone FROM systems WHERE rep_gr=55").fetchone() == (None,)
+    conn.close()
+
+
+def test_v1_store_migrates_and_keeps_rows(tmp_path):
+    path = tmp_path / "v1.db"
+    raw = sqlite3.connect(path)
+    raw.executescript((FIXTURES / "store_v1.sql").read_text())
+    raw.execute("INSERT INTO meta VALUES('schema_version','1')")
+    raw.execute("INSERT INTO sources(id, kind, key) VALUES(1,'manual','a.pdf')")
+    raw.executemany("INSERT INTO pages(source_id, page, text, diagram_text, has_images) VALUES(1,?,?,'',0)",
+                    [(i, f"page {i}") for i in (1, 2, 3)])
+    raw.commit()
+    raw.close()
+    conn = app.open_store(path)
+    assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "2"
+    assert conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0] == 3
+    assert "zone" in {r[1] for r in conn.execute("PRAGMA table_info(pages)")}
+    conn.close()
+    conn = app.open_store(path)  # reopening a migrated store is a no-op
+    assert conn.execute("SELECT COUNT(*) FROM systems").fetchone()[0] == len(app.SYSTEM_SEED)
+    conn.close()

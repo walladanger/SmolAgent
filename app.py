@@ -2236,7 +2236,7 @@ def extract_codes(text: str) -> list[tuple[str, str]]:
 # one SQLite file (carlib.db, WAL) holds every kind of car knowledge, and a content-addressed media folder holds
 # the renders, figure crops and (later) video. Everything is extracted at import; question time only reads.
 
-STORE_SCHEMA_VERSION = 1
+STORE_SCHEMA_VERSION = 2  # 2: catalogue v2 (systems, zones, parts, clean text, SVG pages)
 STORE_FILE = "carlib.db"
 SOURCE_TIERS = ("manual", "owner_data", "calculation", "datasheet", "technical_reference", "forum", "assumption")
 
@@ -2378,7 +2378,56 @@ BEGIN SELECT RAISE(ABORT, 'a video source needs an owner and a permission record
 CREATE TRIGGER IF NOT EXISTS sources_video_keeps_consent BEFORE UPDATE OF kind, owner_id, consent_id ON sources
 WHEN NEW.kind = 'video' AND (NEW.owner_id IS NULL OR NEW.consent_id IS NULL)
 BEGIN SELECT RAISE(ABORT, 'a video source needs an owner and a permission record'); END;
+CREATE TABLE IF NOT EXISTS systems(rep_gr INTEGER PRIMARY KEY, name TEXT NOT NULL, default_zone TEXT);
+CREATE TABLE IF NOT EXISTS parts(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, part_code TEXT, system TEXT, zone TEXT, side TEXT);
+CREATE TABLE IF NOT EXISTS part_mentions(
+    part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE, target TEXT NOT NULL, target_id INTEGER,
+    source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE, page INTEGER);
+CREATE INDEX IF NOT EXISTS part_mentions_part ON part_mentions(part_id);
+CREATE INDEX IF NOT EXISTS part_mentions_source ON part_mentions(source_id, page);
+CREATE TABLE IF NOT EXISTS catalogue_flags(
+    id INTEGER PRIMARY KEY, target TEXT NOT NULL, target_id INTEGER, reason TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','fixed','accepted')),
+    source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE);
 """
+
+# Catalogue v2 (schema 2): columns added to schema-1 tables, so a v1 store upgrades in place with every row kept.
+_CATALOGUE_COLUMNS = {
+    "pages": {"rep_gr": "INTEGER", "system": "TEXT", "zone": "TEXT", "side": "TEXT", "kinds_json": "TEXT",
+              "summary": "TEXT", "clean_json": "TEXT", "clean_text": "TEXT", "svg_sha": "TEXT", "cat_by": "TEXT",
+              "cat_state": "TEXT"},
+    "figures": {"section_id": "INTEGER", "procedure_id": "INTEGER", "system": "TEXT", "zone": "TEXT", "side": "TEXT",
+                "view": "TEXT", "description": "TEXT", "svg_sha": "TEXT", "cat_by": "TEXT", "cat_state": "TEXT"},
+}
+CAR_ZONES = ("front", "engine_bay", "cabin", "rear", "underbody", "roof", "wheel")
+CAR_SIDES = ("left", "right", "centre")
+# VW repair groups ("Rep. gr. NN") -> (system, default zone). None: the group covers several areas (bonnet and rear
+# lid, bumpers, lights), so section and page titles decide. A group not listed here is flagged, never guessed.
+SYSTEM_SEED: dict[int, tuple[str, str | None]] = {
+    0: ("Technical data", None), 1: ("Self-diagnosis", None), 10: ("Engine removal", "engine_bay"),
+    13: ("Crankshaft group", "engine_bay"), 15: ("Cylinder head", "engine_bay"), 17: ("Lubrication", "engine_bay"),
+    19: ("Cooling system", "engine_bay"), 20: ("Fuel supply", "underbody"), 21: ("Turbocharging", "engine_bay"),
+    24: ("Fuel injection", "engine_bay"), 26: ("Exhaust", "underbody"), 27: ("Starter and generator", "engine_bay"),
+    28: ("Ignition", "engine_bay"), 30: ("Clutch", "engine_bay"), 34: ("Gearbox", "engine_bay"),
+    39: ("Final drive", "underbody"), 40: ("Front suspension", "wheel"), 42: ("Rear suspension", "wheel"),
+    44: ("Wheels and tyres", "wheel"), 45: ("ABS", "wheel"), 46: ("Brakes mechanical", "wheel"),
+    47: ("Brakes hydraulic", "wheel"), 48: ("Steering", "engine_bay"), 50: ("Body front", "front"),
+    51: ("Body centre", "cabin"), 53: ("Body rear", "rear"), 55: ("Bonnet and lids", None),
+    57: ("Front doors", "cabin"), 58: ("Rear doors", "cabin"), 60: ("Sunroof", "roof"), 63: ("Bumpers", None),
+    64: ("Glass", None), 66: ("Exterior equipment", None), 68: ("Interior equipment", "cabin"),
+    69: ("Occupant protection", "cabin"), 70: ("Interior trim", "cabin"), 72: ("Seats", "cabin"),
+    80: ("Heating", "cabin"), 87: ("Air conditioning", "engine_bay"), 90: ("Instruments", "cabin"),
+    92: ("Wipers and washers", "front"), 94: ("Lights", None), 97: ("Wiring", None),
+}
+
+
+def _add_columns(conn: sqlite3.Connection, table: str, cols: dict[str, str]) -> None:
+    """Add the columns `table` doesn't have yet (ALTER TABLE ADD COLUMN); existing ones are left alone."""
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for name, decl in cols.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 class StoreLocationError(Exception):
@@ -2479,6 +2528,12 @@ def open_store(path: Path) -> sqlite3.Connection:
         if version > STORE_SCHEMA_VERSION:
             raise StoreLocationError(f"{path} was made by a newer SmolAgent (store schema {version}); "
                                      f"this one reads schema {STORE_SCHEMA_VERSION}.")
+        for table, cols in _CATALOGUE_COLUMNS.items():
+            _add_columns(conn, table, cols)
+        conn.executemany("INSERT OR IGNORE INTO systems(rep_gr, name, default_zone) VALUES(?,?,?)",
+                         [(g, n, z) for g, (n, z) in SYSTEM_SEED.items()])
+        if "schema_version" in got and version < STORE_SCHEMA_VERSION:
+            conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(STORE_SCHEMA_VERSION),))
         now = datetime.now(timezone.utc).isoformat()
         for k, v in (("schema_version", str(STORE_SCHEMA_VERSION)), ("embed_model", EMBED_MODEL),
                      ("embed_dim", str(EMBED_DIM)), ("created_at", now)):
