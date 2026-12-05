@@ -2876,6 +2876,22 @@ def clean_text(lines: list[list]) -> str:
     return "\n".join(str(ln[4]) for ln in lines)
 
 
+COMMON_PART_WORDS = frozenset({"bolt", "nut", "lock", "seal", "cover", "clip", "bracket", "screw", "washer",
+                               "gasket", "o-ring", "retainer"})  # on their own they say nothing about where a part is
+
+
+def normalise_part(name: str) -> str:
+    """A part name as one key: lower case, part codes (-G341-) and item numbers (-1-) removed, ® and ™ removed,
+    a plural "s" taken off the last word (not "ss"), whitespace collapsed."""
+    t = re.sub(r"-\s*[A-Z]?\d+[A-Z]?\s*-", " ", name or "")
+    t = re.sub(r"[®™]", "", t).lower()
+    t = re.sub(r"\s+", " ", t).strip()
+    words = t.split(" ") if t else []
+    if words and len(words[-1]) > 3 and words[-1].endswith("s") and not words[-1].endswith("ss"):
+        words[-1] = words[-1][:-1]
+    return " ".join(words)
+
+
 PAGE_SVG_MAX_BYTES = 6_000_000  # a page SVG larger than this (huge embedded scans) keeps only the JPEG render
 
 

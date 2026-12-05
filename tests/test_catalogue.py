@@ -156,3 +156,13 @@ def test_page_svg_and_trace_stored(legend_pdf, tmp_path):
 
 def test_trace_figure_survives_bad_input():
     assert app.trace_figure(b"not a png") is None
+
+
+# ---- Task 6: part names ----
+def test_normalise_part():
+    assert app.normalise_part("Radiator -1-") == "radiator"
+    assert app.normalise_part("Guide Pins") == "guide pin"
+    assert app.normalise_part("Left Front Body Acceleration Sensor -G341-") == "left front body acceleration sensor"
+    assert app.normalise_part("  TORX®  Bolt ") == "torx bolt"
+    assert app.normalise_part("Glass") == "glass"  # a word ending in "ss" keeps it
+    assert "lock" in app.COMMON_PART_WORDS and "radiator" not in app.COMMON_PART_WORDS
