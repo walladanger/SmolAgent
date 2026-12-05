@@ -2815,6 +2815,66 @@ def zone_for(titles: list[str], default_zone: str | None) -> tuple[str | None, s
     return (zone or default_zone, side)
 
 
+NOISE_MIN_SHARE = 0.30  # a running line: same text (digits ignored) at the same height on >= 30 % of the pages
+NOISE_MIN_PAGES = 3
+NOISE_BAND = 0.08  # ... and inside the top or bottom 8 % of the manual's text area (headers, footers, page numbers)
+_WARNING_RE = re.compile(r"^\s*(?:caution|note|warning|danger|attention)\b", re.I)
+
+
+def _noise_key(line: list) -> tuple[int, str]:
+    return round(float(line[1]) / 6), re.sub(r"\s+", " ", re.sub(r"\d+", "", str(line[4]))).strip().lower()
+
+
+def noise_keys(pages_lines: dict[int, list[list]], min_share: float = NOISE_MIN_SHARE) -> set[tuple[int, str]]:
+    """Keys of running headers, footers and page numbers: lines whose text (digits ignored) sits at the same
+    height (6 pt bands) on at least `min_share` of a manual's pages (and on at least 3), in the top or bottom band
+    of the manual's text area. Lines are [x0, y0, x1, y1, text] in PDF points."""
+    ys = [float(ln[1]) for lines in pages_lines.values() for ln in lines] + \
+         [float(ln[3]) for lines in pages_lines.values() for ln in lines]
+    if not ys or not pages_lines:
+        return set()
+    top, bottom = min(ys), max(ys)
+    band = (bottom - top) * NOISE_BAND
+    seen: dict[tuple[int, str], int] = {}
+    for lines in pages_lines.values():
+        for key in {_noise_key(ln) for ln in lines
+                    if float(ln[1]) <= top + band or float(ln[3]) >= bottom - band}:
+            seen[key] = seen.get(key, 0) + 1
+    need = max(NOISE_MIN_PAGES, min_share * len(pages_lines))
+    return {k for k, n in seen.items() if n >= need and k[1]}
+
+
+def clean_lines(lines: list[list], noise: set, title: str = "") -> list[list]:
+    """A page's lines without running headers, footers and page numbers, each tagged with its kind:
+    heading | step | legend | note | warning | body. Returns [x0, y0, x1, y1, text, kind]."""
+    out = []
+    for ln in lines:
+        if _noise_key(ln) in noise:
+            continue
+        text = str(ln[4]).strip()
+        if not text:
+            continue
+        if title and text == title.strip():
+            kind = "heading"
+        elif _STEP_MARK.match(text):
+            kind = "step"
+        elif _ITEM_RE.match(text):
+            kind = "legend"
+        elif text[:1] in _CHECKBOX:
+            kind = "note"
+        elif _WARNING_RE.match(text):
+            kind = "warning"
+        else:
+            kind = "body"
+        out.append([*ln[:4], text, kind])
+    return out
+
+
+def clean_text(lines: list[list]) -> str:
+    """The clean page as text, one line per line, in the order given (reading order of the text layer)."""
+    return "\n".join(str(ln[4]) for ln in lines)
+
+
 def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tuple],
                 ocr: Callable[[bytes], list[str]] | None) -> dict:
     """Everything the page and figure services need for one page, made once at import: the viewer's render,

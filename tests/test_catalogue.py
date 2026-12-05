@@ -64,3 +64,30 @@ def test_zone_from_titles_beats_group_default():
     assert app.zone_for(["Front left wheel housing liner"], None) == ("wheel", "left")
     assert app.zone_for(["Something"], None) == (None, None)
     assert app.zone_for(["Something"], "cabin") == ("cabin", None)
+
+
+# ---- Task 3: noise lines and clean text ----
+def test_running_header_and_page_number_are_noise():
+    pages = {i: [[43, 20, 300, 30, "Passat CC 2009 ➤"], [500, 800, 540, 810, f"Page {i}"],
+                 [43, 100, 300, 110, f"– Remove bolt -{i}-."]] for i in range(1, 11)}
+    noise = app.noise_keys(pages)
+    got = app.clean_lines(pages[3], noise)
+    assert [ln[4] for ln in got] == ["– Remove bolt -3-."] and got[0][5] == "step"
+
+
+def test_line_on_few_pages_is_kept():
+    pages = {i: [[43, 100, 300, 110, "Body"]] for i in range(1, 11)}
+    pages[1].append([43, 20, 300, 30, "Once only"])
+    assert "Once only" in app.clean_text(app.clean_lines(pages[1], app.noise_keys(pages)))
+
+
+def test_line_kinds():
+    lines = [[43, 100, 300, 110, "Radiator, removing"], [43, 120, 300, 130, "1 - Radiator"],
+             [55, 140, 300, 150, "❑ 5 Nm"], [43, 160, 300, 170, "Caution"], [43, 180, 300, 190, "Plain text."]]
+    got = app.clean_lines(lines, set(), title="Radiator, removing")
+    assert [ln[5] for ln in got] == ["heading", "legend", "note", "warning", "body"]
+
+
+def test_short_manual_has_no_noise():
+    pages = {1: [[43, 20, 300, 30, "Title"]], 2: [[43, 20, 300, 30, "Title"]]}
+    assert app.noise_keys(pages) == set()  # fewer than 3 pages with the line: nothing can be called running
