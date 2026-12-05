@@ -136,3 +136,23 @@ def test_steps_find_their_figure(two_figure_pdf):
 
 def test_figure_for_y_without_figures():
     assert app.figure_for_y([], 100.0) is None
+
+
+# ---- Task 5: vector SVG pages and traced figures ----
+def test_page_svg_and_trace_stored(legend_pdf, tmp_path):
+    media = app.MediaStore(tmp_path / "m")
+    rows = []
+    with fitz.open(legend_pdf) as doc:
+        ex = app.page_extras(doc[0], app.Page("o.pdf", 1, doc[0].get_text(), "", True), media, rows, None)
+    svg = media._target("local", ex["svg"], "svg").read_text("utf-8")
+    assert "<svg" in svg[:400]
+    assert "Cover Plate" in svg  # text stays text: sharp at any zoom, still searchable
+    assert len(ex["traces"]) == 1 and ex["traces"][0]
+    trace = media._target("local", ex["traces"][0], "svg").read_text("utf-8")
+    assert "<svg" in trace[:400]
+    assert {r[3] for r in rows} >= {"page_svg", "figure_svg"}
+    assert app._MIME["svg"] == "image/svg+xml"
+
+
+def test_trace_figure_survives_bad_input():
+    assert app.trace_figure(b"not a png") is None

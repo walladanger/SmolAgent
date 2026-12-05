@@ -23,7 +23,7 @@ hiddenimports += ["webview", "docx", "openpyxl", "segno"]  # docx, openpyxl: Set
 binaries = []
 # sqlite_vec loads its vec0 extension (a DLL next to its __init__) with SQLite's load_extension: collect it.
 # (Stage 2 removed smolagents and LiteLLM: the own loop's model calls go through app.py's own backends.)
-for pkg in ("sqlite_vec",):
+for pkg in ("sqlite_vec", "vtracer"):  # vtracer: a compiled abi3 module (catalogue v2 figure traces)
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

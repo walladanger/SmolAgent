@@ -2603,7 +2603,8 @@ def check_store_location(folder: Path) -> None:
 
 
 _MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "mp4": "video/mp4",
-         "pdf": "application/pdf", "txt": "text/plain", "json": "application/json"}
+         "pdf": "application/pdf", "txt": "text/plain", "json": "application/json",
+         "svg": "image/svg+xml"}
 
 
 class MediaStore:
@@ -2875,6 +2876,21 @@ def clean_text(lines: list[list]) -> str:
     return "\n".join(str(ln[4]) for ln in lines)
 
 
+PAGE_SVG_MAX_BYTES = 6_000_000  # a page SVG larger than this (huge embedded scans) keeps only the JPEG render
+
+
+def trace_figure(png: bytes) -> str | None:
+    """A figure crop traced to SVG line art (vtracer, black and white). None when vtracer is missing or fails:
+    the raster crop is then the only version."""
+    try:
+        import vtracer
+
+        out = vtracer.Config.bw().convert_bytes(png)
+    except Exception:  # noqa: BLE001  (a trace is a nicety)
+        return None
+    return out if isinstance(out, str) and "<svg" in out[:400] else None
+
+
 def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tuple],
                 ocr: Callable[[bytes], list[str]] | None) -> dict:
     """Everything the page and figure services need for one page, made once at import: the viewer's render,
@@ -2895,10 +2911,19 @@ def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tu
     legend = parse_legend(pdf_page, figs)
     lines = _page_lines(pdf_page)
     meta = _meta_dict(pdf_page, figs, legend, lines)
-    crops = []
+    crops, traces = [], []
     for f in figs:
         gray, png, _s = _figure_crop(pdf_page, f)
         crops.append(keep(png, "png", "figure", gray.shape[1], gray.shape[0]))
+        trace = trace_figure(png)  # vector line art for zooming past the scan's own resolution (labelled a trace)
+        traces.append(keep(trace.encode("utf-8"), "svg", "figure_svg", gray.shape[1], gray.shape[0]) if trace else None)
+    svg = None
+    try:  # the page as vector SVG: text stays text (sharp at any zoom); embedded figures keep their own resolution
+        data = pdf_page.get_svg_image(text_as_path=False).encode("utf-8")
+        if len(data) <= PAGE_SVG_MAX_BYTES:
+            svg = keep(data, "svg", "page_svg", w, h)
+    except Exception:  # the JPEG render stays the fallback
+        svg = None
     tables = []
     try:  # table detection is slow (~0.3 s a page): only where several lines carry values with units
         if sum(1 for ln in page.text.splitlines() if _SPEC_RE.search(ln)) < 2:
@@ -2909,7 +2934,8 @@ def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tu
                 tables.append({"bbox": [round(v, 2) for v in t.bbox], "rows": rows})
     except Exception:  # table detection is a nicety
         tables = []
-    return {"render": render, "figures": figs, "crops": crops, "legend": legend, "lines": lines, "meta": meta,
+    return {"render": render, "svg": svg, "traces": traces, "figures": figs, "crops": crops, "legend": legend,
+            "lines": lines, "meta": meta,
             "title": meta["title"], "tables": tables,
             "specs": extract_specs(page.text, legend, [t["rows"] for t in tables]),
             "steps": extract_steps(page.text.splitlines())}
