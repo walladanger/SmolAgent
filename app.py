@@ -7125,15 +7125,124 @@ def _meta_dict(p, figs: list[Figure], legend: list[LegendItem], lines: list[list
     }
 
 
+_ACTION_WORDS = frozenset({"remove", "removing", "install", "installing", "the", "and", "from", "with", "move",
+                           "pull", "take", "off", "out", "check", "tighten", "loosen", "replace", "fit", "disconnect",
+                           "connect", "unclip", "lift", "lower", "position", "service", "new", "old", "into", "onto",
+                           "for", "car", "vehicle", "see", "page", "then", "all"})
+
+
 def _name_score(part: str, name: str) -> float:
-    """How well a legend name matches the part a step is about (token overlap, 0..1)."""
-    a = {t for t in _tokens(part) if len(t) > 2}
-    b = {t for t in _tokens(name) if len(t) > 2}
-    if not a or not b:
+    """How well a legend name matches the part a step is about (0..1): the share of the legend name's words the
+    step names, with verbs and filler ignored. Common hardware words (bolt, nut, lock, ...) only count on their own
+    when the step names nothing else: "Remove the lock carrier" doesn't match a legend item "Lock"."""
+    stem = lambda t: t[:-1] if t.endswith("s") and not t.endswith("ss") else t  # noqa: E731
+    a = {stem(t) for t in _tokens(part) if len(t) > 2} - _ACTION_WORDS
+    b = {stem(t) for t in _tokens(name) if len(t) > 2}
+    shared = a & b
+    if not a or not b or not shared:
         return 0.0
-    stem = lambda t: t[:-1] if t.endswith("s") else t  # noqa: E731
-    a, b = {stem(t) for t in a}, {stem(t) for t in b}
-    return len(a & b) / len(b)
+    if shared <= COMMON_PART_WORDS and a - COMMON_PART_WORDS:
+        return 0.3  # only a common word in common, while the step names something else
+    weight = lambda ws: sum(0.25 if w in COMMON_PART_WORDS else 1.0 for w in ws)  # noqa: E731
+    return weight(shared) / weight(b)
+
+
+PICK_MIN_SCORE = 0.5
+
+
+def area_for(library: "Library", text: str) -> dict | None:
+    """The car area a text is about, from the longest catalogued part name it contains:
+    {"system", "zone", "side", "part"}; None when it names no known part (or the part has no area)."""
+    norm = f" {normalise_part(text)} "
+    with library._lock:
+        rows = library._db.execute("SELECT name, system, zone, side FROM parts WHERE zone IS NOT NULL").fetchall()
+    best = max((r for r in rows if f" {r[0]} " in norm), key=lambda r: len(r[0]), default=None)
+    return {"part": best[0], "system": best[1], "zone": best[2], "side": best[3]} if best else None
+
+
+def pick_figure(library: "Library", file: str, page: int | None, part: str, step_text: str = "") -> dict | None:
+    """The manual figure for a step, from the catalogue (catalogue v2). Tiers, first hit wins: the figure the
+    step's own line belongs to (step) → the step's own page (page) → the step's procedure (procedure) → pages the
+    procedure points to, e.g. "see page 24" (cross_ref) → the same section (section) → for a manual without
+    bookmarks, pages within 8 of the step's (nearby) → the same system and zone anywhere in the library (area). Outside cross-references, a figure from another zone than the step's is never returned; no match
+    means no figure. Returns {file, page, figure, item, legend, why} or None."""
+    text = " ".join(t for t in (part, step_text) if t)
+    with library._lock:
+        db = library._db
+        src = db.execute("SELECT id FROM sources WHERE key=? AND kind='manual'", (file,)).fetchone()
+        sid = src[0] if src else None
+        here = db.execute("SELECT zone, system FROM pages WHERE source_id=? AND page=?",
+                          (sid, page)).fetchone() if sid and page else None
+        zone = here[0] if here and here[0] else None
+        system = here[1] if here else None
+        if zone is None:
+            a = area_for(library, text)
+            zone, system = (a["zone"], a["system"]) if a else (None, system)
+        proc = db.execute("SELECT id, section_id FROM procedures WHERE source_id=? AND page_from<=? AND page_to>=? "
+                          "ORDER BY page_from DESC, id LIMIT 1", (sid, page, page)).fetchone() if sid and page else None
+        tiers: list[tuple[str, list]] = []
+        fig_cols = "f.id, f.source_id, s.key, f.page, f.idx, f.zone"
+        if sid and page:
+            tiers.append(("page", db.execute(
+                f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.source_id=? AND f.page=? "
+                "ORDER BY f.idx", (sid, page)).fetchall()))
+        if proc:
+            want = (step_text or "").strip()[:24]
+            st = db.execute("SELECT figure_id FROM steps WHERE procedure_id=? AND page=? AND substr(text,1,?)=?",
+                            (proc[0], page, len(want), want)).fetchone() if want else None
+            if st and st[0]:
+                tiers.append(("step", db.execute(f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id "
+                                                 "WHERE f.id=?", (st[0],)).fetchall()))
+            tiers.append(("procedure", db.execute(
+                f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.procedure_id=? "
+                "ORDER BY f.page, f.idx", (proc[0],)).fetchall()))
+        if sid:
+            refs = step_refs(step_text) + [r for (rj,) in (db.execute(
+                "SELECT refs_json FROM steps WHERE procedure_id=?", (proc[0],)).fetchall() if proc else [])
+                for r in json.loads(rj or "[]")]
+            ref_pages = []
+            for r in refs:
+                if "page" in r:
+                    lab = db.execute("SELECT page FROM pages WHERE source_id=? AND label=?",
+                                     (sid, str(r["page"]))).fetchone()
+                    ref_pages.append(lab[0] if lab else r["page"])
+            if ref_pages:
+                marks = ",".join("?" * len(ref_pages))
+                tiers.append(("cross_ref", db.execute(
+                    f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.source_id=? "
+                    f"AND f.page IN ({marks}) ORDER BY f.page, f.idx", (sid, *ref_pages)).fetchall()))
+            if proc and proc[1]:
+                tiers.append(("section", db.execute(
+                    f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.section_id=? "
+                    "ORDER BY f.page, f.idx", (proc[1],)).fetchall()))
+        if sid and page and not (proc and proc[1]):  # no bookmarks: the overview pages just before (as v0.3 did)
+            tiers.append(("nearby", db.execute(
+                f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.source_id=? "
+                "AND f.page BETWEEN ? AND ? ORDER BY ABS(f.page-?), f.idx", (sid, max(1, page - 8), page + 8, page)
+            ).fetchall()))
+        if zone and system:
+            tiers.append(("area", db.execute(
+                f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.zone=? AND f.system=? "
+                "ORDER BY s.key=? DESC, f.page, f.idx", (zone, system, file)).fetchall()))
+        order = ("step", "page", "procedure", "cross_ref", "section", "nearby", "area")
+        tiers.sort(key=lambda t: order.index(t[0]))
+        for why, figs in tiers:
+            best = None
+            for fid, _sid, key, pg, idx, fzone in figs:
+                if why != "cross_ref" and zone and fzone and fzone != zone:
+                    continue  # never another area of the car
+                items = db.execute("SELECT item, part, notes_json, torque_nm FROM legend_items WHERE figure_id=? "
+                                   "ORDER BY id", (fid,)).fetchall()
+                legend = [{"n": int(i) if str(i).isdigit() else i, "name": p, "notes": json.loads(nj or "[]"),
+                           "torque_nm": t} for i, p, nj, t in items]
+                for item in legend:
+                    sc = _name_score(text, item["name"])
+                    if sc >= PICK_MIN_SCORE and (best is None or sc > best[0]):
+                        best = (sc, {"file": key, "page": pg, "figure": idx, "item": item, "legend": legend,
+                                     "why": why})
+            if best:
+                return best[1]
+    return None
 
 
 def find_figure(library: "Library", file: str, part: str, near: int | None = None, max_pages: int = 12,
@@ -12947,7 +13056,11 @@ class Server:
                         part = (q.get("part") or [""])[0][:120]
                         near = (q.get("near") or [""])[0]
                         try:
-                            got = find_figure(server.core.library, f, part, int(near) if near.isdigit() else None)
+                            lib = server.core.library
+                            step = (q.get("step") or [""])[0][:400]
+                            got = (pick_figure(lib, f, int(near) if near.isdigit() else None, part, step)
+                                   if hasattr(lib, "catalogue_outdated") else
+                                   find_figure(lib, f, part, int(near) if near.isdigit() else None))
                         except Exception as e:
                             return self._json({"error": _one_line(e)}, 500)
                         return self._json({"found": got})

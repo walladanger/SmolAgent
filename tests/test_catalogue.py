@@ -284,3 +284,54 @@ def test_warm_up_recatalogues_an_outdated_store():
     lib.catalogue_outdated = lambda: False
     app.Core.warm_up(types.SimpleNamespace(library=lib))
     assert calls == [1]
+
+
+# ---- Task 8: the picture picker ----
+STEP_LOCK = "Move lock carrier to service position, see page 3."
+
+
+def test_radiator_steps_never_get_the_rear_lid(lib_with_radiator):
+    for part in ["Lock carrier", "Move lock carrier to service position", "Bolt", "Radiator", "Remove the lock",
+                 "Lock"]:
+        got = app.pick_figure(lib_with_radiator, "radiator.pdf", 1, part, STEP_LOCK)
+        assert got is None or got["page"] != 2, part
+
+
+def test_cross_reference_page_allowed(lib_with_radiator):
+    got = app.pick_figure(lib_with_radiator, "radiator.pdf", 1, "Lock carrier", STEP_LOCK)
+    assert got["page"] == 3 and got["why"] == "cross_ref" and got["item"]["name"] == "Lock carrier"
+
+
+def test_procedure_figure_first(lib_with_radiator):
+    got = app.pick_figure(lib_with_radiator, "radiator.pdf", 1, "Remove bolts", "Remove bolts -2-.")
+    assert (got["page"], got["why"], got["item"]["name"]) == (1, "step", "Bolt")
+
+
+def test_rear_lid_question_gets_the_rear_lid(lib_with_radiator):
+    got = app.pick_figure(lib_with_radiator, "radiator.pdf", 2, "Lock", "Remove lock -1-.")
+    assert got["page"] == 2
+
+
+def test_no_page_uses_the_area_of_the_part(lib_with_radiator):
+    got = app.pick_figure(lib_with_radiator, "radiator.pdf", None, "Radiator", "")
+    assert got["page"] == 1 and got["why"] == "area"
+    assert app.area_for(lib_with_radiator, "Remove the radiator")["zone"] == "engine_bay"
+    assert app.area_for(lib_with_radiator, "Adjust the gizmo") is None
+
+
+def test_common_word_alone_does_not_match():
+    assert app._name_score("Remove the lock carrier", "Lock") < 0.5
+    assert app._name_score("Remove bolts", "Bolt") >= 0.5
+    assert app._name_score("Move lock carrier to service position", "Lock carrier") >= 0.5
+    assert app._name_score("Remove the radiator from the car", "Radiator") >= 0.5
+
+
+def test_manual_without_bookmarks_uses_nearby_pages(lib_with_radiator):
+    lib = lib_with_radiator
+    w = lib._writer()
+    w.execute("UPDATE procedures SET section_id=NULL")
+    w.execute("UPDATE figures SET section_id=NULL")
+    got = app.pick_figure(lib, "radiator.pdf", 3, "Bolt", "")  # p.3 has a Bolt; p.2's rear-lid Bolt is another area
+    assert got["page"] == 3
+    got = app.pick_figure(lib, "radiator.pdf", 1, "Lock", "")
+    assert got is None or got["page"] != 2
