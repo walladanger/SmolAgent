@@ -9,7 +9,7 @@
 
 - [ ] Stage 0: Performance meter and stress test (baseline first) (built on build/v0.4; waiting for the owner's baseline run)
 - [ ] Stage 1: Logs panel: two telemetry streams, levels, location, exports (built on build/v0.4; waiting for the owner's check from the exe)
-- [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands) (both loops built; bake-off scorecard waits for the owner's PC: check set from his manuals)
+- [ ] Stage 2: AgentLoop contract and the harness bake-off (own loop vs Strands) (both loops built; bake-off runner built (T2.2); check set (T2.1) and the run (T2.3) wait for the owner's PC)
 - [ ] Stage 3: Live answers: tokens, thinking, tool activity, Stop (built; waiting for the owner's check with a real model)
 - [ ] Stage 4: Free chat and follow-ups; step cards, diagrams and job help on demand (built; waiting for the owner's check with a real model; check-set numbers come with the Stage 2 check set)
 - [ ] Stage 5: Vision: models see manual pages, figures and photos (built; waiting for the owner's check with a vision model; check-set numbers come with the Stage 2 check set)
@@ -480,6 +480,29 @@ parallel tools, budgets, cancel. Pick the default adapter by measurement.
 the installed app. Settings → Models → **Agent loop** picks the loop per question: Own loop (default), Strands
 (Strands' own model clients), or Strands on the app's backends (only the loop differs). Loops are registered in
 `AGENT_LOOPS`; a new loop is one adapter class that emits the contract events.
+
+**Bake-off runner (T2.2, built 2026-12-06).** `Bakeoff` in the BAKE-OFF section of `app.py`; Settings → Performance →
+**Agent loop bake-off** (loop tickboxes, all on, at least one; vision model; step-card questions 0–5; uses the models
+ticked for the stress test) and `--bakeoff --loops own,strands,strands-app --models … --vision-model … --step-questions N`.
+How each column is measured, per loop, on the first local model ticked:
+- **Thinking on / off, num_ctx:** every local request goes through `WireTap`, a recording proxy in front of the engine,
+  so the `think` switch and `options.num_ctx` are read off the request bodies the engine actually received, not
+  trusted to the adapter. A model without the "thinking" capability is marked "model can't think".
+- **Tool images:** the vision model is asked to `view_page` page 1 of the first manual; "yes" only when a request
+  after the tool call carries the image.
+- **Step cards:** `structured_answer()` (the app's real path, also used by the stress test) on up to 5 fixed how-to
+  questions; % schema-valid.
+- **First token / short answer:** median over the thinking-on and thinking-off runs of one look-up question.
+- **Stop latency:** Stop is pressed at the first streamed word of a long question; seconds until the loop ends.
+- **Check set:** `checkset/manual-v1.json` scored by `score_case(case, {"text", "read", "ok"}) -> {"pass", "why"}`
+  (T2.1); follow-ups are asked in the same conversation. Until T2.1 lands the column reads "waiting for T2.1".
+- **R1:** with 2 local + 2 cloud models picked, all four answer at once through the loop; pass when all four
+  stream and finish.
+- **Extra install MB, import s, adapter lines:** the loop's own dependency closure minus the rest of
+  `requirements.txt` (from source; the exe shows "n/a", CI's numbers apply), a fresh-interpreter import of
+  Strands, and the source lines of the adapter's classes and helpers.
+Output: `perf/<run>/bakeoff.json` + `bakeoff.html`, opened from Past runs like a stress-test report; the CLI prints
+the same scorecard. Every bake-off request is in the Models log (`purpose: bake-off`).
 
 **Done when.** All answers go through the AgentLoop; the default adapter is chosen by the scorecard;
 smolagents and LiteLLM are gone; no check-set case and no stress-test number worse than baseline.
@@ -1030,3 +1053,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-06 | 10b | (this commit) | Owner chose catalogue v2 as the base (T10b.0a): merged `V4.20-Catalogue-rules-0bc36`; T10b.0's `page_tags` tagging and system filter taken out; its search extras rebuilt on the catalogue's zones and systems (area from the search words or the question, follow-ups inherit it, engine bay + front as neighbours, `zone`/`system` arguments, relax when nothing matches, "left out" line, area in the tool timeline). Owner check: on his manuals, ask a radiator how-to and a follow-up ("what torque for that one?"); no rear-lid page or figure, timeline reads "N hits · engine bay, front". |
 | 2026-12-06 | 10b | (this commit) | Owner, option 1: keyword tags as a second layer under catalogue v2 (T10b.0b): page-text keywords fill a blank system (no repair group printed) or zone, marked `filled_by`; up to two extra systems per page that search matches ("also Body"); rules, titles and owner edits always win; catalogue version 2 re-runs on start-up. Owner check: Library → after start-up re-catalogue, pages without a "Rep. Gr." header carry a system and zone; a radiator search still never shows a rear-lid page. |
 | 2026-12-06 | — | (this commit) | Owner: merge every completed branch and package with an auto start. Merged the code review notes; recorded `V4.21-Spec-decode-bakeoff`, `build/v0.4-store`, `docs/production-guide` and `main` as merged (their changes were already here); `Deepseek_4_version` stays separate (owner). Added `Start SmolAgent.bat` (Python 3.12 via winget if missing, `.venv`, packages only when requirements change, prewarm, desktop shortcut) and `Start SmolAgent with Windows.bat` (log-in start on/off). Windows CI still blocked by the Actions budget. |
+| 2026-12-06 | 2 | (this commit) | T2.2 bake-off runner built: Settings → Performance → Agent loop bake-off and `--bakeoff`; on-the-wire checks through a recording proxy (think on/off, num_ctx), tool images, step cards %, first token, Stop latency, check set (waits for T2.1), R1 (2 local + 2 cloud), extra install MB, import s, adapter lines; scorecard `perf/<run>/bakeoff.html` + `.json`. `perf_app_answer` now calls the shared `structured_answer()`. 13 new tests. Owner check (OC-2): Settings → Performance, tick your models (and a vision model), Run bake-off, open the scorecard. |

@@ -11796,20 +11796,18 @@ def perf_agent_run(library: "Library") -> dict:
 PERF_APP_QUESTION = "How do I replace the front brake pads? Give the steps and the torque values."
 
 
-def perf_app_answer(library: "Library", s: Settings, base: str, model: str) -> dict:
+def structured_answer(library: "Library", model: "ChatModel", harness: str, question: str,
+                      stop: threading.Event | None = None) -> dict:
     """One structured answer through the app's real path (the agent loop, the backend, step-card JSON and the
-    format pass): wall time, model requests and whether the JSON parsed. Stage 0 measured the v0.3 path here."""
-    s2 = replace(s, provider="ollama", ollama_url=base, thorough_provider="local", thorough_model=model,
-                 thorough_think=False)
-    out = {"model": model, "ok": True, "error": "", "wall_s": None, "agent_steps": None, "json_ok": None,
-           "answer_steps": None}
+    format pass): wall time, model requests and whether the step cards came out schema-valid. Used by the stress
+    test (one harness) and the bake-off (each harness)."""
+    out = {"model": model.model, "harness": harness, "ok": True, "error": "", "wall_s": None, "agent_steps": None,
+           "json_ok": None, "answer_steps": None}
     t0 = time.perf_counter()
     try:
-        model = build_model(s2, "thorough", engine_url=base, can_think=False)
-        loop = build_agent(library, model, structured=True, harness=s.harness)
-        out["harness"] = s.harness
+        loop = build_agent(library, model, structured=True, harness=harness)
         raw, read, requests_ = "", set(), 0
-        for ev in loop.run(model, [{"role": "user", "content": PERF_APP_QUESTION}], loop_budget(model)):
+        for ev in loop.run(model, [{"role": "user", "content": question}], loop_budget(model), stop):
             if ev.kind == "error":
                 raise ev.data.get("exception") or RuntimeError(ev.text)
             if ev.kind == "usage":
@@ -11818,7 +11816,7 @@ def perf_app_answer(library: "Library", s: Settings, base: str, model: str) -> d
                 raw, read = ev.text, set(ev.data.get("read") or ())
         blob = _json_blob(raw)
         if blob is None or not (blob.get("steps") or blob.get("kind")):
-            raw = model.complete(FORMAT_PROMPT.format(question=PERF_APP_QUESTION, answer=raw[:12000]),
+            raw = model.complete(FORMAT_PROMPT.format(question=question, answer=raw[:12000]),
                                  fmt=ANSWER_SCHEMA, think=False, purpose="format")
             requests_ += 1
         parsed = parse_answer(raw, library.page_counts(), read)
@@ -11827,6 +11825,21 @@ def perf_app_answer(library: "Library", s: Settings, base: str, model: str) -> d
     except Exception as e:  # noqa: BLE001 - recorded in the report
         out.update(ok=False, error=_one_line(e))
     out["wall_s"] = round(time.perf_counter() - t0, 2)
+    return out
+
+
+def perf_app_answer(library: "Library", s: Settings, base: str, model: str) -> dict:
+    """One structured answer through the app's real path with the harness picked in Settings. Stage 0 measured
+    the v0.3 path here."""
+    s2 = replace(s, provider="ollama", ollama_url=base, thorough_provider="local", thorough_model=model,
+                 thorough_think=False)
+    try:
+        cm = build_model(s2, "thorough", engine_url=base, can_think=False)
+    except Exception as e:  # noqa: BLE001 - recorded in the report
+        return {"model": model, "harness": s.harness, "ok": False, "error": _one_line(e), "wall_s": 0.0,
+                "agent_steps": None, "json_ok": None, "answer_steps": None}
+    out = structured_answer(library, cm, s.harness, PERF_APP_QUESTION)
+    out["model"] = model
     return out
 
 
@@ -11846,22 +11859,39 @@ def save_perf_report(report: dict, root: Path | None = None) -> str:
         n += 1
         d = root / f"{rid}_{n}"
     d.mkdir(parents=True)
+    if report.get("kind") == "bakeoff":  # T2.2: perf/<run>/bakeoff.json + bakeoff.html
+        (d / "bakeoff.json").write_text(json.dumps(report, indent=1, default=str), "utf-8")
+        (d / "bakeoff.html").write_text(bakeoff_report_html(report), "utf-8")
+        return d.name
     (d / "report.json").write_text(json.dumps(report, indent=1), "utf-8")
     (d / "report.html").write_text(perf_report_html(report), "utf-8")
     return d.name
+
+
+def perf_report_file(rid: str, root: Path | None = None) -> Path | None:
+    """The HTML page of a stress-test or bake-off run, or None."""
+    if not re.fullmatch(r"[0-9_-]{10,40}", rid or ""):
+        return None
+    d = (root or perf_root()) / rid
+    for name in ("report.html", "bakeoff.html"):
+        if (d / name).is_file():
+            return d / name
+    return None
 
 
 def list_perf_runs(root: Path | None = None) -> list[dict]:
     root = root or perf_root()
     out = []
     for d in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True):
+        f = d / "report.json" if (d / "report.json").is_file() else d / "bakeoff.json"
         try:
-            r = json.loads((d / "report.json").read_text("utf-8"))
+            r = json.loads(f.read_text("utf-8"))
         except (OSError, ValueError):
             continue
-        out.append({"id": d.name, "started": r.get("started"), "tests": r.get("tests", []),
-                    "models": r.get("models", []), "aborted": r.get("aborted"), "error": r.get("error", ""),
-                    "summary": r.get("summary", [])})
+        out.append({"id": d.name, "kind": r.get("kind", "stress"), "started": r.get("started"),
+                    "tests": r.get("tests", []), "models": r.get("models", []), "aborted": r.get("aborted"),
+                    "error": r.get("error", ""), "summary": r.get("summary", []),
+                    **({"loops": [x.get("label") for x in r.get("rows") or []]} if r.get("kind") == "bakeoff" else {})})
     return out
 
 
@@ -12023,7 +12053,7 @@ class PerfControl:
     def __init__(self, core: "Core") -> None:
         self.core = core
         self.meter = PerfMeter(core._base_url)
-        self.test: StressTest | None = None
+        self.test: "StressTest | Bakeoff | None" = None
 
     @property
     def busy(self) -> bool:
@@ -12075,6 +12105,53 @@ class PerfControl:
         threading.Thread(target=run, name="perf-run", daemon=True).start()
         return None
 
+    def build_bakeoff(self, req: dict) -> "Bakeoff":
+        s = self.core.get_settings()
+        specs = [PerfModel.parse(str(x).strip()) for x in (req.get("models") or []) if str(x).strip()][:8]
+        loops = [x for x in (req["loops"] if "loops" in req else list(AGENT_LOOPS)) or [] if x in AGENT_LOOPS]
+        try:
+            nq = int(req.get("step_questions", BAKEOFF_STEP_DEFAULT))
+        except (TypeError, ValueError):
+            nq = BAKEOFF_STEP_DEFAULT
+        try:
+            cap = int(req.get("cloud_cap") or s.perf_cloud_cap)
+        except (TypeError, ValueError):
+            cap = s.perf_cloud_cap
+        env = {"platform": sys.platform, "backend": s.provider, "kv cache": s.kv_cache,
+               "gpus": ", ".join(g.name for g in self.core.gpus()) or ("CPU only" if s.cpu_only else "none")}
+        return Bakeoff(base=self.core._base_url(), library=self.core.library, settings=s, loops=loops,
+                       local=[m.name for m in specs if m.provider == "local"],
+                       vision=str(req.get("vision") or "").strip(),
+                       cloud=[m for m in specs if m.provider != "local"],
+                       cloud_ok=[p for p in (req.get("cloud_ok") or []) if p in CLOUD_IDS],
+                       step_questions=nq, cloud_cap=cap, env=env)
+
+    def bakeoff_plan(self, req: dict) -> dict:
+        return self.build_bakeoff(req).plan()
+
+    def start_bakeoff(self, req: dict, root: Path | None = None) -> str | None:
+        """T2.2: starts a bake-off in the background (one perf run at a time); a message when it can't start."""
+        if self.busy:
+            return "A stress test or bake-off is already running."
+        b = self.build_bakeoff(req)
+        problems = b.plan()["problems"]
+        if problems:
+            return " ".join(problems)
+        self.test = b
+
+        def run() -> None:
+            report = b.run()
+            try:
+                b.progress["report_id"] = save_perf_report(report, root)
+            except OSError as e:
+                b.progress["error"] = (b.progress["error"] + " " if b.progress["error"] else "") + \
+                    f"Report not saved: {_one_line(e)}"
+            b.progress["report"] = report
+            b.progress["saved"] = True
+
+        threading.Thread(target=run, name="bakeoff-run", daemon=True).start()
+        return None
+
     def stop(self) -> None:
         if self.test is not None:
             self.test.stop("Stopped by you.")
@@ -12084,11 +12161,753 @@ class PerfControl:
         if t is None:
             return {"running": False, "progress": None}
         with t._lock:
-            return {"running": self.busy, "progress": dict(t.progress, log=list(t.progress["log"][-60:])),
+            return {"running": self.busy, "progress": dict({k: v for k, v in t.progress.items() if k != "report"},
+                                                           log=list(t.progress["log"][-60:])),
                     "state": dict(t.state), "calls": list(t.calls[-80:]), "samples": list(t.samples[-180:]),
-                    "cloud_used": t.cloud_used}
+                    "cloud_used": t.cloud_used,
+                    **({"rows": [dict(r) for r in t.rows]} if isinstance(t, Bakeoff) else {})}
 
 
+
+# ===== BAKE-OFF =====
+# Roadmap v0.4 Stage 2 step 6 (task T2.2): the same questions through each agent loop (own, strands,
+# strands-app) on the owner's PC, scored side by side. Local requests go through a recording proxy (WireTap) so the
+# think switch, num_ctx and tool images are checked on the wire, not trusted to the adapter. The ruling (T2.3) is
+# made from this scorecard.
+import importlib.metadata as _imeta  # noqa: E402
+
+BAKEOFF_SHORT_Q = ("What is the tightening torque for the front brake caliper guide bolts? Search the manuals, "
+                   "open the page and cite it.")
+BAKEOFF_LONG_Q = ("Explain in full detail how to bleed the whole brake system after replacing the master cylinder: "
+                  "every step, the order of the wheels, the tools and the checks. Search the manuals first.")
+BAKEOFF_VISION_Q = ("Use view_page to look at page {page} of {file}, then say in one sentence what the main figure "
+                    "on that page shows.")
+BAKEOFF_STEP_QS = (
+    "How do I replace the front brake pads? Give the steps and the torque values.",
+    "How do I remove and refit the rear brake caliper? Give the steps and the torque values.",
+    "How do I drain and refill the engine coolant? Give the steps, the quantities and the checks.",
+    "How do I replace the serpentine (ribbed V-) belt? Give the steps.",
+    "How do I check and top up the brake fluid level? Give the steps.",
+)
+BAKEOFF_STEP_DEFAULT = 3
+BAKEOFF_CLOUD_EST = 25_000  # tokens one short agent answer may use on a cloud model, at most (plan check)
+BAKEOFF_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("label", "Loop"),
+    ("think_on", "Thinking on, on the wire"),
+    ("think_off", "Thinking off, on the wire"),
+    ("num_ctx", "num_ctx on every request"),
+    ("images", "Tool images reach the model"),
+    ("steps", "Step cards schema-valid"),
+    ("ttft_s", "First token (s, median)"),
+    ("answer_s", "Short answer (s, median)"),
+    ("stop_s", "Stop latency (s)"),
+    ("checkset", "Check set"),
+    ("r1", "R1: 2 local + 2 cloud"),
+    ("extra_mb", "Extra install (MB)"),
+    ("import_s", "Import (s)"),
+    ("lines", "Adapter lines of code"),
+)
+BAKEOFF_ADAPTER_CODE: dict[str, tuple[str, ...]] = {  # what each loop adds to the app, for its line count
+    "own": ("OwnLoop",),
+    "strands": ("StrandsLoop", "strands_model", "_strands_kit", "from_strands_messages"),
+    "strands-app": ("StrandsLoop", "strands_model", "_strands_kit", "from_strands_messages"),
+}
+BAKEOFF_DIST = {"own": None, "strands": "strands-agents", "strands-app": "strands-agents"}
+_NO_THINK = object()  # a request body without a "think" key
+
+
+def checkset_path() -> Path:
+    """checkset/manual-v1.json next to app.py (or in the bundle): the T2.1 manual check set."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "checkset" / "manual-v1.json"
+
+
+def load_checkset(path: Path | None = None) -> list[dict]:
+    """The check-set cases, or [] while T2.1 hasn't committed them."""
+    path = path or checkset_path()
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    cases = data.get("cases") if isinstance(data, dict) else data
+    return [c for c in cases or [] if isinstance(c, dict) and c.get("question")]
+
+
+def wire_summary(body: dict) -> dict:
+    """What the bake-off checks in one /api/chat request: the think switch, num_ctx, images and where they sit."""
+    msgs = body.get("messages") or []
+    img_total, after_tool, seen_tool = 0, 0, False
+    for m in msgs:
+        n = len(m.get("images") or [])
+        img_total += n
+        if m.get("role") == "tool":
+            seen_tool = True
+        if n and seen_tool and m.get("role") in ("tool", "user"):
+            after_tool += n
+    return {"model": body.get("model"), "think": body.get("think", _NO_THINK),
+            "num_ctx": (body.get("options") or {}).get("num_ctx"), "images": img_total,
+            "tool_images": after_tool, "tools": len(body.get("tools") or []), "format": bool(body.get("format")),
+            "stream": body.get("stream"), "keep_alive": body.get("keep_alive"), "t": time.time()}
+
+
+class WireTap:
+    """A recording proxy in front of an Ollama-compatible engine: every request is passed through unchanged
+    (streams included) and each /api/chat body is summarised (wire_summary) for the bake-off's on-the-wire checks.
+    Bound to 127.0.0.1 on a free port; close() stops it."""
+
+    def __init__(self, target: str) -> None:
+        self.target = target.rstrip("/")
+        self.bodies: list[dict] = []
+        self._lock = threading.Lock()
+        tap = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"  # the response ends when the connection closes: streams pass as they come
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+            def _forward(self, method: str) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                data = self.rfile.read(n) if n else None
+                if method == "POST" and self.path.startswith("/api/chat") and data:
+                    with contextlib.suppress(ValueError):
+                        b = json.loads(data)
+                        if isinstance(b, dict):
+                            with tap._lock:
+                                tap.bodies.append(wire_summary(b))
+                try:
+                    r = requests.request(method, tap.target + self.path, data=data, stream=True,
+                                         headers={"Content-Type": self.headers.get("Content-Type") or
+                                                  "application/json"}, timeout=(10, 3600))
+                except requests.RequestException as e:
+                    raw = json.dumps({"error": f"bake-off proxy: {_one_line(e)}"}).encode()
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                try:
+                    self.send_response(r.status_code)
+                    self.send_header("Content-Type", r.headers.get("Content-Type") or "application/json")
+                    self.end_headers()
+                    for chunk in r.iter_content(chunk_size=None):
+                        if chunk:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                except OSError:  # the client stopped reading (Stop): drop the upstream stream too
+                    pass
+                finally:
+                    r.close()
+
+            def do_GET(self) -> None:
+                self._forward("GET")
+
+            def do_POST(self) -> None:
+                self._forward("POST")
+
+            def do_DELETE(self) -> None:
+                self._forward("DELETE")
+
+        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self._srv.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        threading.Thread(target=self._srv.serve_forever, name="bakeoff-tap", daemon=True).start()
+
+    def mark(self) -> int:
+        with self._lock:
+            return len(self.bodies)
+
+    def since(self, i: int) -> list[dict]:
+        with self._lock:
+            return list(self.bodies[i:])
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._srv.shutdown()
+            self._srv.server_close()
+
+
+def adapter_lines(loop_id: str) -> int | None:
+    """Source lines the loop's adapter adds to app.py (classes and functions in BAKEOFF_ADAPTER_CODE)."""
+    total = 0
+    for name in BAKEOFF_ADAPTER_CODE.get(loop_id, ()):
+        obj = globals().get(name)
+        if obj is None:
+            continue
+        try:
+            total += len(inspect.getsourcelines(obj)[0])
+        except (OSError, TypeError):
+            return None
+    return total or None
+
+
+def _dist_closure(name: str, extras: tuple[str, ...] = ()) -> set[str]:
+    """`name` and every distribution it needs (with `extras`), installed ones only, lower-case."""
+    seen: set[str] = set()
+    todo: list[tuple[str, tuple[str, ...]]] = [(name, extras)]
+    while todo:
+        n, ex = todo.pop()
+        key = re.sub(r"[-_.]+", "-", n).lower()
+        if key in seen:
+            continue
+        try:
+            reqs = _imeta.requires(n) or []
+        except _imeta.PackageNotFoundError:
+            continue
+        seen.add(key)
+        for r in reqs:
+            m = re.match(r"\s*([A-Za-z0-9_.\-]+)(\[[^\]]*\])?", r)
+            if not m:
+                continue
+            marker = r.split(";", 1)[1] if ";" in r else ""
+            want = re.findall(r"extra\s*==\s*['\"]([^'\"]+)['\"]", marker)
+            if want and not set(want) & set(ex):
+                continue
+            if marker and not want:
+                with contextlib.suppress(Exception):
+                    from packaging.markers import Marker  # pip's vendored copy is not importable; packaging usually is
+                    if not Marker(marker).evaluate():
+                        continue
+            sub = tuple(x.strip() for x in (m.group(2) or "[]")[1:-1].split(",") if x.strip())
+            todo.append((m.group(1), sub))
+    return seen
+
+
+def _dist_mb(names: set[str]) -> float:
+    total = 0
+    for n in names:
+        with contextlib.suppress(Exception):
+            d = _imeta.distribution(n)
+            for f in d.files or []:
+                with contextlib.suppress(OSError):
+                    total += Path(d.locate_file(f)).stat().st_size
+    return round(total / 1e6, 1)
+
+
+def extra_install_mb(loop_id: str) -> float | None:
+    """Installed size of what only this loop needs: its package's dependency closure minus everything the rest of
+    the app needs. 0 for the own loop; None when the package metadata isn't there (the exe: see CI's numbers)."""
+    dist = BAKEOFF_DIST.get(loop_id)
+    if dist is None:
+        return 0.0
+    if getattr(sys, "frozen", False):  # the bundle has no requirements.txt to subtract: an overcount, so none
+        return None
+    try:
+        _imeta.distribution(dist)
+    except _imeta.PackageNotFoundError:
+        return None
+    req = Path(__file__).resolve().parent / "requirements.txt"
+    others: set[str] = set()
+    try:
+        lines = req.read_text("utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        m = re.match(r"\s*([A-Za-z0-9_.\-]+)(\[[^\]]*\])?", line.split("#", 1)[0])
+        if not m or re.sub(r"[-_.]+", "-", m.group(1)).lower() == dist:
+            continue
+        ex = tuple(x.strip() for x in (m.group(2) or "[]")[1:-1].split(",") if x.strip())
+        others |= _dist_closure(m.group(1), ex)
+    mine = _dist_closure(dist, ("ollama", "openai", "anthropic", "gemini"))
+    return _dist_mb(mine - others)
+
+
+def import_seconds(loop_id: str) -> float | None:
+    """Seconds to import what only this loop needs, in a fresh interpreter (the exe: the first import in this run,
+    or None when it was already imported)."""
+    if BAKEOFF_DIST.get(loop_id) is None:
+        return 0.0
+    code = ("import time;t=time.perf_counter();import strands, strands.models.ollama;"
+            "print(round(time.perf_counter()-t,3))")
+    if not getattr(sys, "frozen", False):
+        try:
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180,
+                               **_no_window())
+            return float(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else None
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            return None
+    if "strands" in sys.modules:
+        return None
+    t0 = time.perf_counter()
+    try:
+        _strands_kit()
+    except Exception:  # noqa: BLE001 - reported as unknown
+        return None
+    return round(time.perf_counter() - t0, 3)
+
+
+def _no_window() -> dict:
+    return {"creationflags": 0x08000000} if sys.platform == "win32" else {}  # CREATE_NO_WINDOW
+
+
+def _yes(v: bool | None, ok: str = "yes", bad: str = "NO") -> str:
+    return "–" if v is None else (ok if v else bad)
+
+
+class Bakeoff:
+    """One bake-off run (T2.2): every ticked loop answers the same questions on the same models. run() blocks; call it
+    in a thread and read `progress`. stop() ends it within one request (streams are closed). Same shape as
+    StressTest (progress, state, calls, samples, cloud_used) so Settings → Performance shows either."""
+
+    def __init__(self, *, base: str | None, library: "Library", settings: Settings, loops: list[str],
+                 local: list[str], vision: str = "", cloud: list[PerfModel] | None = None,
+                 cloud_ok: list[str] | None = None, step_questions: int = BAKEOFF_STEP_DEFAULT,
+                 cloud_cap: int = PERF_CLOUD_TOKEN_CAP, keys: Callable[[str], str | None] = cloud_key,
+                 cloud_urls: dict | None = None, checkset: list[dict] | None = None,
+                 scorer: Callable[[dict, dict], dict] | None = None,
+                 caps: Callable[[str], list[str] | None] | None = None,
+                 make_loop: Callable[[str, "ChatModel"], Any] | None = None,
+                 static: bool = True, env: dict | None = None) -> None:
+        self.base = base.rstrip("/") if base else None
+        self.library = library
+        self.settings = settings
+        self.loops = [x for x in AGENT_LOOPS if x in (loops or [])]
+        self.local = list(dict.fromkeys(m for m in local if m))
+        self.vision = vision or ""
+        self.cloud = list(dict.fromkeys(cloud or []))
+        self.cloud_ok = set(cloud_ok or [])
+        self.n_steps = max(0, min(int(step_questions), len(BAKEOFF_STEP_QS)))
+        self.cloud_cap = int(cloud_cap)
+        self.keys = keys
+        self.cloud_urls = cloud_urls or {}
+        self.checkset = load_checkset() if checkset is None else checkset
+        self.scorer = scorer or globals().get("score_case")
+        self.caps = caps or self._caps
+        self.make_loop = make_loop or (lambda lid, model: build_agent(self.library, model, harness=lid))
+        self.static = static
+        self.env = env or {}
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self.reason = ""
+        self.cloud_used = 0
+        self.samples: list[dict] = []
+        self.calls: list[dict] = []
+        self.state: dict[str, str] = {AGENT_LOOPS[x][0]: "queued" for x in self.loops}
+        self.details: dict[str, dict] = {}
+        self.rows: list[dict] = []
+        self.progress = {"phase": "", "step": 0, "of": 0, "log": [], "finished": False, "aborted": False,
+                         "error": "", "report_id": None, "kind": "bakeoff"}
+        self.tap: WireTap | None = None
+
+    # ---- plan ----
+    def _cloud_estimate(self) -> int:
+        return BAKEOFF_CLOUD_EST * len(self.cloud) * len(self.loops) if self._r1_ready() else 0
+
+    def _r1_ready(self) -> bool:
+        return len(self.local) >= 2 and len(self.cloud) >= 2
+
+    def plan(self) -> dict:
+        problems: list[str] = []
+        if not self.loops:
+            problems.append("Tick at least one agent loop.")
+        if not self.local:
+            problems.append("Pick a model on this PC: the bake-off runs every loop on it.")
+        if self.local and not self.base:
+            problems.append("The engine isn't running, so local models can't be tested.")
+        if self.library is None or not self.library.page_counts():
+            problems.append("Add your manuals first: every question searches them.")
+        for m in self.cloud:
+            if m.provider not in self.cloud_ok:
+                problems.append(f"{CLOUD_PROVIDERS[m.provider].label} isn't switched on for this run.")
+            elif not self.keys(m.provider):
+                problems.append(f"No {CLOUD_PROVIDERS[m.provider].label} API key saved.")
+        est = self._cloud_estimate()
+        if est > self.cloud_cap:
+            problems.append(f"The R1 check would use about {est:,} cloud tokens; the cap is {self.cloud_cap:,}.")
+        notes = []
+        if not self._r1_ready():
+            notes.append("R1 is skipped: pick 2 models on this PC and 2 cloud models to run it.")
+        if not self.vision:
+            notes.append("Tool images are skipped: pick a vision model to check them.")
+        if not self.checkset:
+            notes.append("Check set: waiting for T2.1 (questions from your manuals).")
+        return {"loops": [AGENT_LOOPS[x][0] for x in self.loops], "models": self.local + [m.label for m in self.cloud],
+                "vision": self.vision, "step_questions": self.n_steps, "checkset": len(self.checkset),
+                "cloud_tokens": est, "cloud_cap": self.cloud_cap, "problems": problems, "notes": notes}
+
+    # ---- control ----
+    def stop(self, reason: str = "Stopped.") -> None:
+        if not self._stop.is_set():
+            self.reason = reason
+            self._stop.set()
+
+    def _check(self) -> None:
+        if self._stop.is_set():
+            raise PerfAborted(self.reason)
+
+    def _log(self, text: str) -> None:
+        TELEMETRY.app("perf", text)
+        with self._lock:
+            self.progress["log"].append(f"{time.strftime('%H:%M:%S')}  {text}")
+            del self.progress["log"][:-200]
+
+    def _set(self, label: str, st: str) -> None:
+        with self._lock:
+            self.state[label] = st
+
+    def _caps(self, model: str) -> list[str] | None:
+        try:
+            r = requests.post(self.base + "/api/show", json={"model": model}, timeout=15)
+            return list(r.json().get("capabilities") or []) if r.status_code < 400 else None
+        except (requests.RequestException, ValueError):
+            return None
+
+    # ---- models ----
+    def _local_model(self, name: str, think: bool | None, vision: bool = False, base: str | None = None) -> "ChatModel":
+        return ChatModel(OllamaBackend(base or (self.tap.url if self.tap else self.base),
+                                       num_ctx=self.settings.num_ctx), name, role="bakeoff", think=think,
+                         vision=vision)
+
+    def _cloud_model(self, m: PerfModel) -> "ChatModel":
+        return _cloud_model(m.provider, m.name, self.keys(m.provider) or "", "bakeoff",
+                            base=self.cloud_urls.get(m.provider))
+
+    # ---- one answer ----
+    def _answer(self, lid: str, model: "ChatModel", question: str, *, stop: threading.Event | None = None,
+                stop_on_first: bool = False, history: list[dict] | None = None) -> dict:
+        """One answer through loop `lid`: first token, wall time, requests, tool calls, read pages, the text and,
+        with stop_on_first, how long the loop took to end after Stop was pressed at the first streamed word."""
+        stop = stop or threading.Event()
+        relay = threading.Event()  # the run's Stop also stops this answer
+
+        def watch() -> None:
+            while not relay.wait(0.05):
+                if self._stop.is_set():
+                    stop.set()
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+        out = {"ok": True, "error": "", "ttft_s": None, "seconds": None, "requests": 0, "tool_calls": 0, "text": "",
+               "read": [], "tools": [], "stop_s": None, "stopped": False, "tokens_in": 0, "tokens_out": 0}
+        msgs = list(history or []) + [{"role": "user", "content": question}]
+        t0 = time.perf_counter()
+        t_stop = None
+        try:
+            loop = self.make_loop(lid, model)
+            for ev in loop.run(model, msgs, loop_budget(model, self.settings), stop):
+                now = time.perf_counter()
+                if ev.kind in ("delta", "thinking") and ev.text:
+                    if out["ttft_s"] is None:
+                        out["ttft_s"] = round(now - t0, 3)
+                    if stop_on_first and t_stop is None:
+                        t_stop = now
+                        stop.set()
+                elif ev.kind == "usage":
+                    out["requests"] += 1
+                    out["tokens_in"] += int(ev.data.get("tokens_in") or 0)
+                    out["tokens_out"] += int(ev.data.get("tokens_out") or 0)
+                elif ev.kind == "tool_end":
+                    out["tool_calls"] += 1
+                    out["tools"].append({"name": ev.text, "ok": bool(ev.data.get("ok", True))})
+                elif ev.kind == "error":
+                    out.update(ok=False, error=ev.text)
+                elif ev.kind == "answer":
+                    out["text"] = ev.text
+                    out["read"] = sorted([list(x) for x in ev.data.get("read") or ()])
+                    out["stopped"] = bool(ev.data.get("stopped"))
+            if t_stop is not None:
+                out["stop_s"] = round(time.perf_counter() - t_stop, 3)
+        except Exception as e:  # noqa: BLE001 - one failed answer is a scorecard entry, not a crash
+            out.update(ok=False, error=_one_line(e))
+        finally:
+            relay.set()
+        out["seconds"] = round(time.perf_counter() - t0, 2)
+        row = {"label": AGENT_LOOPS[lid][0], "model": model.model, "provider": model.provider, "ok": out["ok"],
+               "error": out["error"], "ttft_s": out["ttft_s"], "total_s": out["seconds"], "started": time.time() -
+               out["seconds"], "ended": time.time(), "gen_tps": None, "test": "bakeoff"}
+        TELEMETRY.emit("models", "info" if out["ok"] else "error", "request",
+                       f"bake-off {lid} · {model.model}: " + (f"{out['seconds']} s" if out["ok"] else out["error"]),
+                       {"purpose": "bake-off", "loop": lid, **{k: v for k, v in out.items() if k != "text"}})
+        with self._lock:
+            self.calls.append(row)
+            if model.provider != "local":
+                self.cloud_used += out["tokens_in"] + out["tokens_out"]
+        if self._stop.is_set():
+            raise PerfAborted(self.reason)
+        return out
+
+    # ---- per-loop phases ----
+    def _p_wire(self, lid: str, d: dict) -> None:
+        """Short answer with thinking on and off: the switch and num_ctx as they reach the engine; first token."""
+        name = self.local[0]
+        caps = self.caps(name)
+        can_think = caps is not None and "thinking" in caps
+        runs = []
+        for think in ((True, False) if can_think else (None,)):
+            i = self.tap.mark()
+            r = self._answer(lid, self._local_model(name, think), BAKEOFF_SHORT_Q)
+            bodies = [b for b in self.tap.since(i) if b["model"] == name]
+            want = _NO_THINK if think is None else think
+            seen = bool(bodies) and all(b["think"] is want or b["think"] == want for b in bodies)
+            runs.append({"think": think, "answer": r, "requests_seen": len(bodies), "think_ok": seen,
+                         "think_sent": sorted({repr(b["think"]) if b["think"] is not _NO_THINK else "absent"
+                                               for b in bodies}),
+                         "num_ctx_ok": sum(1 for b in bodies if b["num_ctx"] == self.settings.num_ctx),
+                         "num_ctx_seen": sorted({str(b["num_ctx"]) for b in bodies})})
+            self._log(f"{AGENT_LOOPS[lid][0]} · thinking {'on' if think else 'off' if think is False else 'n/a'}: "
+                      f"{len(bodies)} requests, first token {r['ttft_s']} s" + (f" — {r['error']}" if r["error"] else ""))
+        d["wire"] = {"model": name, "can_think": can_think, "runs": runs}
+
+    def _p_steps(self, lid: str, d: dict) -> None:
+        rows = []
+        for q in BAKEOFF_STEP_QS[:self.n_steps]:
+            self._check()
+            r = structured_answer(self.library, self._local_model(self.local[0], False), lid, q, self._stop)
+            rows.append({"question": q, **r})
+            self._log(f"{AGENT_LOOPS[lid][0]} · step cards: {'valid' if r['json_ok'] else 'not valid'} "
+                      f"({r['wall_s']} s)" + (f" — {r['error']}" if r["error"] else ""))
+        d["steps"] = rows
+
+    def _vision_target(self) -> tuple[str, int] | None:
+        counts = self.library.page_counts()
+        for f, n in sorted(counts.items()):
+            if n:
+                return f, 1
+        return None
+
+    def _p_images(self, lid: str, d: dict) -> None:
+        tgt = self._vision_target()
+        if not self.vision or tgt is None:
+            d["images"] = {"skipped": "no vision model picked" if not self.vision else "no manuals"}
+            return
+        i = self.tap.mark()
+        r = self._answer(lid, self._local_model(self.vision, False, vision=True),
+                         BAKEOFF_VISION_Q.format(file=tgt[0], page=tgt[1]))
+        bodies = [b for b in self.tap.since(i) if b["model"] == self.vision]
+        looked = [t for t in r["tools"] if t["name"] in ("view_page", "view_figure", "zoom") and t["ok"]]
+        reached = any(b["tool_images"] for b in bodies)
+        d["images"] = {"model": self.vision, "looked": len(looked), "reached": reached, "requests_seen": len(bodies),
+                       "answer": r["text"][:300], "error": r["error"]}
+        self._log(f"{AGENT_LOOPS[lid][0]} · tool images: " + (
+            "reached the model" if reached else "the model didn't call a look tool" if not looked
+            else "a look tool ran but no image was in the next request"))
+
+    def _p_stop(self, lid: str, d: dict) -> None:
+        r = self._answer(lid, self._local_model(self.local[0], False), BAKEOFF_LONG_Q, stop_on_first=True)
+        d["stop"] = {"stop_s": r["stop_s"], "stopped": r["stopped"], "error": r["error"],
+                     "note": "" if r["stop_s"] is not None else "the answer ended before its first streamed word"}
+        self._log(f"{AGENT_LOOPS[lid][0]} · Stop: " + (f"ended {r['stop_s']} s after Stop" if r["stop_s"] is not None
+                                                        else d["stop"]["note"]))
+
+    def _p_checkset(self, lid: str, d: dict) -> None:
+        if not self.checkset or self.scorer is None:
+            d["checkset"] = {"waiting": "T2.1: the check set from your manuals isn't committed yet"}
+            return
+        rows = []
+        for case in self.checkset:
+            self._check()
+            hist: list[dict] = []
+            r = self._answer(lid, self._local_model(self.local[0], False), case["question"])
+            hist += [{"role": "user", "content": case["question"]}, {"role": "assistant", "content": r["text"]}]
+            for fu in case.get("follow_ups") or []:
+                self._check()
+                r = self._answer(lid, self._local_model(self.local[0], False), fu, history=hist)
+                hist += [{"role": "user", "content": fu}, {"role": "assistant", "content": r["text"]}]
+            try:
+                score = self.scorer(case, {"text": r["text"], "read": r["read"], "ok": r["ok"]})
+            except Exception as e:  # noqa: BLE001 - a scorer bug fails the case, visibly
+                score = {"pass": False, "why": f"scorer error: {_one_line(e)}"}
+            rows.append({"id": case.get("id"), "pass": bool(score.get("pass")), "why": score.get("why", ""),
+                         "seconds": r["seconds"]})
+        d["checkset"] = {"cases": rows, "passed": sum(1 for x in rows if x["pass"]), "total": len(rows)}
+        self._log(f"{AGENT_LOOPS[lid][0]} · check set: {d['checkset']['passed']} / {len(rows)} passed")
+
+    def _p_r1(self, lid: str, d: dict) -> None:
+        if not self._r1_ready():
+            d["r1"] = {"skipped": "pick 2 models on this PC and 2 cloud models"}
+            return
+        members = [("local", n) for n in self.local[:2]] + [("cloud", m) for m in self.cloud[:2]]
+        res: list[dict | None] = [None] * len(members)
+
+        def one(k: int) -> None:
+            kind, m = members[k]
+            model = self._local_model(m, False) if kind == "local" else self._cloud_model(m)
+            label = m if kind == "local" else m.label
+            try:
+                res[k] = {"member": label, **self._answer(lid, model, BAKEOFF_SHORT_Q)}
+            except PerfAborted:
+                res[k] = {"member": label, "ok": False, "error": "stopped"}
+        t0 = time.perf_counter()
+        ts = [threading.Thread(target=one, args=(k,), daemon=True) for k in range(len(members))]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self._check()
+        wall = round(time.perf_counter() - t0, 2)
+        mem = [{k: v for k, v in (r or {}).items() if k in ("member", "ok", "error", "ttft_s", "seconds", "requests",
+                                                            "tool_calls")} for r in res]
+        starts = all(r and r.get("ttft_s") is not None for r in res)
+        d["r1"] = {"wall_s": wall, "members": mem, "pass": all(r and r.get("ok") for r in res) and starts}
+        self._log(f"{AGENT_LOOPS[lid][0]} · R1: {'pass' if d['r1']['pass'] else 'FAIL'} in {wall} s")
+
+    PHASES = (("wire", "Thinking switch and num_ctx on the wire"), ("steps", "Step cards"),
+              ("images", "Tool images"), ("stop", "Stop latency"), ("checkset", "Check set"), ("r1", "R1 check"))
+
+    # ---- scorecard ----
+    def _row(self, lid: str) -> dict:
+        d = self.details.get(lid, {})
+        row: dict = {"loop": lid, "label": AGENT_LOOPS[lid][0], "errors": d.get("errors", [])}
+        w = d.get("wire") or {}
+        runs = w.get("runs") or []
+        on = next((r for r in runs if r["think"] is True), None)
+        off = next((r for r in runs if r["think"] is False), None)
+        if w and not w.get("can_think"):
+            row["think_on"] = row["think_off"] = "model can't think"
+        else:
+            row["think_on"] = _yes(on["think_ok"] if on else None) if on is None or on["requests_seen"] else "no requests"
+            row["think_off"] = _yes(off["think_ok"] if off else None) if off is None or off["requests_seen"] else \
+                "no requests"
+        seen = sum(r["requests_seen"] for r in runs)
+        row["num_ctx"] = f"{sum(r['num_ctx_ok'] for r in runs)} / {seen}" if seen else "–"
+        row["num_ctx_ok"] = bool(seen) and sum(r["num_ctx_ok"] for r in runs) == seen
+        ttfts = [r["answer"]["ttft_s"] for r in runs]
+        row["ttft_s"] = _med(ttfts)
+        row["answer_s"] = _med([r["answer"]["seconds"] for r in runs if r["answer"]["ok"]])
+        im = d.get("images") or {}
+        row["images"] = ("skipped: " + im["skipped"]) if im.get("skipped") else ("–" if not im else
+                         "yes" if im.get("reached") else "no look-tool call" if not im.get("looked") else "NO")
+        st = d.get("steps")
+        if st:
+            ok = sum(1 for x in st if x.get("json_ok"))
+            row["steps"] = f"{round(100 * ok / len(st))} % ({ok} / {len(st)})"
+            row["steps_pct"] = round(100 * ok / len(st))
+        else:
+            row["steps"] = "–"
+        sp = d.get("stop") or {}
+        row["stop_s"] = sp.get("stop_s") if sp.get("stop_s") is not None else (sp.get("note") or "–")
+        cs = d.get("checkset") or {}
+        row["checkset"] = ("waiting for T2.1" if cs.get("waiting") else
+                           f"{cs['passed']} / {cs['total']}" if cs.get("total") else "–")
+        r1 = d.get("r1") or {}
+        row["r1"] = ("skipped" if r1.get("skipped") else
+                     (("pass" if r1.get("pass") else "FAIL") + f" ({r1.get('wall_s')} s)") if r1 else "–")
+        row["extra_mb"] = d.get("extra_mb", "–") if d.get("extra_mb") is not None else "n/a (see CI)"
+        row["import_s"] = d.get("import_s") if d.get("import_s") is not None else "n/a"
+        row["lines"] = d.get("lines") if d.get("lines") is not None else "–"
+        return row
+
+    def _report(self, started: float) -> dict:
+        self.rows = [self._row(x) for x in self.loops if x in self.details]
+        return {"kind": "bakeoff", "started": started, "ended": time.time(), "loops": self.loops,
+                "tests": ["bake-off"], "models": self.local + [m.label for m in self.cloud], "vision": self.vision,
+                "env": self.env, "num_ctx": self.settings.num_ctx, "columns": [list(c) for c in BAKEOFF_COLUMNS],
+                "rows": self.rows, "details": self.details, "aborted": self.progress["aborted"],
+                "error": self.progress["error"], "log": list(self.progress["log"]),
+                "summary": [{"label": r["label"], "ttft_s": r["ttft_s"]} for r in self.rows]}
+
+    def run(self) -> dict:
+        started = time.time()
+        problems = self.plan()["problems"]
+        if problems:
+            self.progress.update(finished=True, aborted=True, error=" ".join(problems))
+            return self._report(started)
+        self.progress["of"] = len(self.loops) * len(self.PHASES)
+        TELEMETRY.app("perf", "Bake-off started", loops=self.loops, models=self.local, vision=self.vision,
+                      cloud=[m.label for m in self.cloud], step_questions=self.n_steps, checkset=len(self.checkset))
+        self.tap = WireTap(self.base) if self.base else None
+        step = 0
+        try:
+            for lid in self.loops:
+                label = AGENT_LOOPS[lid][0]
+                d = self.details.setdefault(lid, {"errors": []})
+                if self.static:
+                    d.update(lines=adapter_lines(lid), extra_mb=extra_install_mb(lid), import_s=import_seconds(lid))
+                self._log(f"— {label} —")
+                self._set(label, "running")
+                for key, name in self.PHASES:
+                    self._check()
+                    step += 1
+                    self.progress.update(phase=f"{label}: {name}", step=step)
+                    try:
+                        getattr(self, f"_p_{key}")(lid, d)
+                    except PerfAborted:
+                        raise
+                    except Exception as e:  # noqa: BLE001 - one broken phase doesn't end the run
+                        d["errors"].append(f"{name}: {_one_line(e)}")
+                        self._log(f"{label} · {name} failed: {_one_line(e)}")
+                self._set(label, "done")
+        except PerfAborted as e:
+            self.progress.update(aborted=True, error=str(e) or "Stopped.")
+            self._log(f"Ended early: {e}")
+        finally:
+            if self.tap:
+                self.tap.close()
+            self.progress["finished"] = True
+        report = self._report(started)
+        TELEMETRY.app("perf", "Bake-off finished", aborted=self.progress["aborted"],
+                      rows=[{k: v for k, v in r.items() if k != "errors"} for r in self.rows])
+        return report
+
+
+def bakeoff_table_text(report: dict) -> str:
+    """The scorecard as plain text, one block per loop (the CLI prints this)."""
+    out = []
+    for r in report.get("rows") or []:
+        out.append(r["label"])
+        for key, name in BAKEOFF_COLUMNS[1:]:
+            out.append(f"  {name:<32} {r.get(key, '–')}")
+        for e in r.get("errors") or []:
+            out.append(f"  ! {e}")
+    return "\n".join(out)
+
+
+def bakeoff_report_html(r: dict) -> str:
+    """The scorecard page: loops side by side, then the details per loop."""
+    rows = r.get("rows") or []
+    cols = [tuple(c) for c in r.get("columns") or BAKEOFF_COLUMNS]
+
+    def cell(v) -> str:
+        t = "–" if v is None else str(v)
+        bad = t.startswith("NO") or t.startswith("FAIL")
+        good = t.startswith("yes") or t.startswith("pass")
+        cls = ' class="bad"' if bad else ' class="good"' if good else ""
+        return f"<td{cls}>{_h(t)}</td>"
+    head = "".join(f"<th>{_h(r_['label'])}</th>" for r_ in rows)
+    body = "".join(f"<tr><th>{_h(name)}</th>{''.join(cell(x.get(key)) for x in rows)}</tr>" for key, name in cols[1:])
+    det = []
+    for lid, d in (r.get("details") or {}).items():
+        label = AGENT_LOOPS.get(lid, (lid,))[0]
+        parts = [f"<h2>{_h(label)}</h2>"]
+        for e in d.get("errors") or []:
+            parts.append(f'<p class="bad">{_h(e)}</p>')
+        for run in (d.get("wire") or {}).get("runs") or []:
+            a = run["answer"]
+            parts.append(f"<p>Thinking {_h({True: 'on', False: 'off', None: 'n/a'}[run['think']])}: "
+                         f"{run['requests_seen']} requests; think sent {_h(', '.join(run['think_sent']) or '–')}; "
+                         f"num_ctx {_h(', '.join(run['num_ctx_seen']) or '–')}; first token {_h(a['ttft_s'])} s; "
+                         f"{_h(a['seconds'])} s; {a['tool_calls']} tool calls"
+                         + (f'; <span class="bad">{_h(a["error"])}</span>' if a["error"] else "") + "</p>")
+        if d.get("steps"):
+            parts.append("<table><tr><th>Step-card question</th><th>Valid</th><th>Steps</th><th>Requests</th>"
+                         "<th>s</th></tr>" + "".join(
+                             f"<tr><td>{_h(x['question'])}</td>{cell('yes' if x['json_ok'] else 'NO')}"
+                             f"<td>{_h(x['answer_steps'])}</td><td>{_h(x['agent_steps'])}</td><td>{_h(x['wall_s'])}</td>"
+                             f"</tr>" for x in d["steps"]) + "</table>")
+        r1 = d.get("r1") or {}
+        if r1.get("members"):
+            parts.append("<table><tr><th>R1 member</th><th>OK</th><th>First token s</th><th>s</th></tr>" + "".join(
+                f"<tr><td>{_h(m.get('member'))}</td>{cell('yes' if m.get('ok') else 'NO')}"
+                f"<td>{_h(m.get('ttft_s'))}</td><td>{_h(m.get('seconds'))}</td></tr>" for m in r1["members"])
+                + "</table>")
+        cs = d.get("checkset") or {}
+        if cs.get("cases"):
+            parts.append("<table><tr><th>Check-set case</th><th>Pass</th><th>Why</th></tr>" + "".join(
+                f"<tr><td>{_h(c['id'])}</td>{cell('yes' if c['pass'] else 'NO')}<td>{_h(c['why'])}</td></tr>"
+                for c in cs["cases"]) + "</table>")
+        det.append("".join(parts))
+    when = datetime.fromtimestamp(r.get("started") or time.time()).strftime("%Y-%m-%d %H:%M")
+    env = ", ".join(f"{k} {v}" for k, v in (r.get("env") or {}).items())
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Bake-off {_h(when)}</title><style>
+body{{font:14px/1.5 system-ui,sans-serif;margin:24px;max-width:1100px;color:#222}}table{{border-collapse:collapse;margin:8px 0 16px}}
+th,td{{border:1px solid #ddd;padding:4px 8px;text-align:left;vertical-align:top}}th{{background:#f6f6f6}}
+.good{{color:#1e7a46}}.bad{{color:#b3261e;font-weight:600}}p.m{{color:#666}}
+@media(prefers-color-scheme:dark){{body{{background:#1b1b1b;color:#ddd}}th{{background:#2a2a2a}}th,td{{border-color:#444}}}}
+</style></head><body><h1>Agent loop bake-off</h1><p class="m">{_h(when)} · models {_h(', '.join(r.get('models') or []))}
+{(' · vision ' + _h(r['vision'])) if r.get('vision') else ''} · context {_h(r.get('num_ctx'))} · {_h(env)}</p>
+{('<p class="bad">Ended early: ' + _h(r.get('error')) + '</p>') if r.get('aborted') else ''}
+<table><tr><th></th>{head}</tr>{body}</table>{''.join(det)}</body></html>"""
 
 # ===== SERVER =====
 # The HTML UI (ui/index.html, app.css, app.js) talks to Core through this small local HTTP API.
@@ -13577,8 +14396,8 @@ class Server:
                         return self._json({"runs": list_perf_runs()})
                     if url.path.startswith("/api/perf/report/"):
                         rid = url.path[len("/api/perf/report/"):]
-                        f = perf_root() / rid / "report.html"
-                        if not re.fullmatch(r"[0-9_-]{10,40}", rid) or not f.is_file():
+                        f = perf_report_file(rid)
+                        if f is None:
                             return self._json({"error": "no such report"}, 404)
                         return self._send(200, f.read_bytes(), "text/html; charset=utf-8")
                     if url.path == "/api/logs/sessions":
@@ -13714,17 +14533,25 @@ class Server:
                         return self._json(server.perf.plan(body))
                     err = server.perf.start(body)
                     return self._json({"error": err}, 400) if err else self._json({"ok": True})
+                if url.path in ("/api/perf/bakeoff", "/api/perf/bakeoff/plan"):
+                    if not isinstance(body, dict):
+                        return self._json({"error": "bad request"}, 400)
+                    if url.path.endswith("/plan"):
+                        return self._json(server.perf.bakeoff_plan(body))
+                    err = server.perf.start_bakeoff(body)
+                    return self._json({"error": err}, 400) if err else self._json({"ok": True})
                 if url.path == "/api/perf/stop":
                     server.perf.stop()
                     return self._json({"ok": True})
                 if url.path == "/api/perf/open":
                     rid = str(body.get("id") or "") if isinstance(body, dict) else ""
-                    if not re.fullmatch(r"[0-9_-]{10,40}", rid) or not (perf_root() / rid / "report.html").is_file():
+                    if perf_report_file(rid) is None:
                         return self._json({"error": "no such report"}, 404)
                     link = f"http://127.0.0.1:{server.port}/api/perf/report/{rid}?t={server.token}"
                     if server.open_window is None:
                         return self._json({"opened": False, "url": link})
-                    server.open_window(link, f"Performance report {rid}")
+                    title = "Bake-off" if perf_report_file(rid).name == "bakeoff.html" else "Performance report"
+                    server.open_window(link, f"{title} {rid}")
                     return self._json({"opened": True})
                 if url.path == "/api/ask":
                     question = str(body.get("question") or "").strip() if isinstance(body, dict) else ""
@@ -13982,6 +14809,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cloud", default="", help="--stress cloud providers allowed to run, comma list")
     p.add_argument("--install", action="store_true",
                    help="--stress: install the built-in engine and download missing local models first (CI)")
+    p.add_argument("--bakeoff", action="store_true",
+                   help="run the agent-loop bake-off (roadmap v0.4 Stage 2, T2.2) and write a scorecard")
+    p.add_argument("--loops", default=",".join(AGENT_LOOPS),
+                   help="--bakeoff loops, comma list of: " + ",".join(AGENT_LOOPS))
+    p.add_argument("--vision-model", default="", help="--bakeoff: a local vision model for the tool-image check")
+    p.add_argument("--step-questions", type=int, default=BAKEOFF_STEP_DEFAULT,
+                   help=f"--bakeoff: step-card questions per loop (0-{len(BAKEOFF_STEP_QS)})")
     p.add_argument("--store-bench", type=int, default=0, metavar="N",
                    help="build a synthetic knowledge store of N chunks in a temp folder, time searches, write a "
                         "JSON report (roadmap v0.4 Stage 7, scale check)")
@@ -14587,6 +15421,62 @@ def _stress_cli(args: argparse.Namespace, core: "Core | None" = None, root: Path
     return 0
 
 
+def _bakeoff_cli(args: argparse.Namespace, core: "Core | None" = None, root: Path | None = None) -> int:
+    """--bakeoff: run every chosen loop on the chosen models, print the scorecard, write bakeoff.json + .html."""
+    if core is None:
+        core = Core()
+        try:
+            return _bakeoff_cli(args, core, root)
+        finally:
+            core.shutdown()
+    s = core.get_settings()
+    split = lambda v: [x.strip() for x in (v or "").split(",") if x.strip()]  # noqa: E731
+    models = split(args.models)
+    if s.provider == "engine" and not core.engine.running():
+        with contextlib.suppress(Exception):
+            core.start_engine()
+    if not models:
+        for r in ROLES:
+            prov, model, _ = role(s, r)
+            if model and prov not in CLOUD_IDS and model not in models:
+                models.append(model)
+    req = {"loops": split(args.loops), "models": models, "vision": args.vision_model, "cloud_ok": split(args.cloud),
+           "step_questions": args.step_questions}
+    ctl = PerfControl(core)
+    plan = ctl.bakeoff_plan(req)
+    print(f"Bake-off: {', '.join(plan['loops']) or 'no loops'} on {', '.join(plan['models']) or 'no models'}"
+          + (f", vision {plan['vision']}" if plan["vision"] else ""))
+    for n in plan["notes"]:
+        print(n)
+    err = ctl.start_bakeoff(req, root)
+    if err:
+        print(err)
+        return 2
+    seen = 0
+    try:
+        while not ctl.test.progress.get("saved"):
+            log = ctl.test.progress["log"]
+            for line in log[seen:]:
+                print(line)
+            seen = len(log)
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        ctl.stop()
+        while not ctl.test.progress.get("saved"):
+            time.sleep(0.2)
+    p = ctl.test.progress
+    for line in p["log"][seen:]:
+        print(line)
+    print()
+    print(bakeoff_table_text(p.get("report") or {}))
+    if p.get("report_id"):
+        print(f"\nScorecard: {(root or perf_root()) / p['report_id'] / 'bakeoff.html'}")
+    if p.get("aborted"):
+        print(f"Ended early: {p.get('error')}")
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_std_streams()
     args = parse_args(argv)
@@ -14605,6 +15495,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.stress:
             return _stress_cli(args)
+        if args.bakeoff:
+            return _bakeoff_cli(args)
         return _run_app(args)
     finally:
         TELEMETRY.stop()
