@@ -134,6 +134,17 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 ### Stage 6 (more tools)
 - [x] T6.1 `calculate` and `engineering` tools, calculations under the answer (V4.18, 0fa5329, 2026-12-04; pushed with this guide)
 - [~] T6.2 Data: CSV attachments, `log_stats`, `log_chart`, charts in answers (Claude, 2026-12-04: module drafted, not yet in app.py)
+
+### Stage 9 (moved up by the owner 2026-12-06: next after T6.2, ahead of the rest of Stage 6)
+- [ ] T9.1 `LlamaCppEngine` + `LlamaCppBackend`
+- [ ] T9.2 Engine pool (one Ollama per GPU group; llama.cpp per-model devices)
+- [ ] T9.3 GPU inventory + fit estimate
+- [ ] T9.4 `plan_placement()` pure function + tests (1, 2, 4, 6 GPUs)
+- [ ] T9.5 Admission control + concurrency
+- [ ] T9.6 GGUF library (Hugging Face search/download, image-encoder pairing)
+- [ ] T9.7 Speculative decoding bake-off: optional draft model per panel on llama.cpp, draft off/on on the 3090s (roadmap Stage 12 step 6); result = per-panel Draft model setting, Off by default
+
+### Stage 6, continued (after Stage 9)
 - [ ] T6.3 Sandboxed Python `analyze` + Settings → Tools → Analysis (Formulas only / Formulas + Python)
 - [ ] T6.4 Web tools: `web_search`, `fetch_page`, `fetch_pdf` with guards, quotes kept for checking
 - [ ] T6.5 Images on fetched pages to vision models (same path as manual figures; `mark_part` on them)
@@ -150,14 +161,6 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 - [ ] T8.1 Model profiles (capabilities, context, family, measured VRAM, tool-call and council reliability, recommended budget)
 - [ ] T8.2 Specialist system prompt + engineering method + per-family variants
 - [ ] T8.3 Thinking per model and per question ("think harder")
-
-### Stage 9
-- [ ] T9.1 `LlamaCppEngine` + `LlamaCppBackend`
-- [ ] T9.2 Engine pool (one Ollama per GPU group; llama.cpp per-model devices)
-- [ ] T9.3 GPU inventory + fit estimate
-- [ ] T9.4 `plan_placement()` pure function + tests (1, 2, 4, 6 GPUs)
-- [ ] T9.5 Admission control + concurrency
-- [ ] T9.6 GGUF library (Hugging Face search/download, image-encoder pairing)
 
 ### Stage 10
 - [ ] T10.1 Model panels (one by default, "+" adds), Load model picker grouped Local·Ollama / Local·llama.cpp / Cloud
@@ -345,10 +348,12 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
   variants. Tests: profile parsing from recorded `/api/show` fixtures; recommended budget computed from fake
   check-set curves.
 
-### T9.1–T9.6 Engines and GPU placement
+### T9.1–T9.7 Engines, GPU placement and the draft-model bake-off
 - See roadmap Stage 9 (files, steps and tests listed there). `plan_placement` is a pure function with tests for
   1, 2, 4 and 6 simulated GPUs, splits, queue reasons, and no over-commit across two engines. Owner check: two
   local models (one per 3090) + two cloud at once on Ollama, llama.cpp and mixed.
+- T9.7: roadmap Stage 12 step 6. Needs T9.1 (llama-server draft options) and T9.4 (the draft counts in the
+  placement plan). Verify: stress-test report with draft off/on for each pairing; check-set answers unchanged.
 
 ### T10.1–T10.4 Model panels
 - See roadmap Stage 10. Includes removing the regex router (`route()`); the model panels decide which model

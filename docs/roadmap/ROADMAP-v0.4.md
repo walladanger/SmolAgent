@@ -26,7 +26,8 @@
 
 Branch: `build/v0.4` (off `build/v0.3` at d3f1223). Current stage pointer: **Stage 6** (Stages 0, 1, 3, 4, 5 and 7 built, Stage 2 bake-off waiting for the owner's PC; owner checks pending).
 **Build order** (owner, 2026-12-01): Stage 0 → Stage 1 → **Stage 7 (P1, P2)** → Stages 2–6 → **Stage 7b (P3, P4)** →
-Stages 8–13. Knowledge store design: `docs/superpowers/specs/2026-12-01-knowledge-store-design.md`; plan:
+Stages 8–13. **Owner, 2026-12-06: Stage 9 moved up to run right after T6.2** (llama.cpp needed for the
+speculative decoding bake-off, Stage 12 step 6, tracked as T9.7). Knowledge store design: `docs/superpowers/specs/2026-12-01-knowledge-store-design.md`; plan:
 `docs/superpowers/plans/2026-12-01-knowledge-store-p1-p2.md`.
 
 ---
@@ -1010,3 +1011,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 5 | (this commit) | Stage 5 built: view_page, view_figure, zoom, mark_part for vision models; image ids and 0–1000 coordinates; model marks drive the step ring and are drawn on the user's photo; image budget (default 4, Settings → Chat) in both loops; phone photos by QR (LAN-only link, 15 min, token); photo prompt compares with figures. 569 tests pass. |
 | 2026-12-05 | 10b | (this commit) | Owner, after vLLM Semantic Router v0.5: a decision model before everything (D11: CPU and RAM by default, GPU optional; auto-loads the model it picks). Stage 10b added. Built now (T10b.0, "just build"): car-system and area tags on every manual page (rules at import and once on older stores, `page_tags`), search keeps to the question's system with relaxation and a "left out" count, `system` argument on the search tool, follow-ups inherit the system, tool timeline shows it. Owner check: ask a radiator how-to on his manuals; the trunk-lid page must not appear, and the tool line should read "N hits · cooling". |
 | 2026-12-06 | 12 | (this commit) | Owner: add speculative decoding as a bake-off. Stage 9 step 1: optional draft model on `LlamaCppEngine`; Stage 12 step 6: draft off/on bake-off on the 3090s (same card, other card, CPU; draft lengths; acceptance rate; answers unchanged; under R1 load). NVIDIA Model Optimizer reviewed and not taken (TensorRT-only output, FP8/FP4 need newer GPUs). |
+| 2026-12-06 | 9 | (this commit) | Owner: move Stage 9 (llama.cpp, engine pool, placement, admission control) ahead, right after T6.2; speculative decoding bake-off tracked as T9.7. |
