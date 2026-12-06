@@ -134,7 +134,7 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 
 ### Stage 6 (more tools)
 - [x] T6.1 `calculate` and `engineering` tools, calculations under the answer (V4.18, 0fa5329, 2026-12-04; pushed with this guide)
-- [~] T6.2 Data: CSV attachments, `log_stats`, `log_chart`, charts in answers (Claude, 2026-12-04: module drafted, not yet in app.py)
+- [~] in progress (Claude, session_011a2h23, 2026-12-06) T6.2 Data: CSV attachments, `log_stats`, `log_chart`, charts in answers (Claude, 2026-12-04: module drafted, not yet in app.py)
   - Stopped at: the draft (`read_table`, `_mask`, `data_tools`, sandbox runner) and `tests/test_data.py` are on branch `wip/T6.2-data`, based on V4.18; not wired into `build_agent`, not tested, and older than V4.26. Next agent: rebase or port it onto the integration branch, then follow the T6.2 card.
 
 ### Stage 9 (moved up by the owner 2026-12-06: next after T6.2, ahead of the rest of Stage 6)
