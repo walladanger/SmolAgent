@@ -135,6 +135,7 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 ### Stage 6 (more tools)
 - [x] T6.1 `calculate` and `engineering` tools, calculations under the answer (V4.18, 0fa5329, 2026-12-04; pushed with this guide)
 - [~] T6.2 Data: CSV attachments, `log_stats`, `log_chart`, charts in answers (Claude, 2026-12-04: module drafted, not yet in app.py)
+  - Stopped at: the draft (`read_table`, `_mask`, `data_tools`, sandbox runner) and `tests/test_data.py` are on branch `wip/T6.2-data`, based on V4.18; not wired into `build_agent`, not tested, and older than V4.26. Next agent: rebase or port it onto the integration branch, then follow the T6.2 card.
 
 ### Stage 9 (moved up by the owner 2026-12-06: next after T6.2, ahead of the rest of Stage 6)
 - [ ] T9.1 `LlamaCppEngine` + `LlamaCppBackend`
@@ -307,67 +308,332 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
 - **Verify.** A scripted answer citing a fetched page shows the link and tier; screenshot.
 
 ### T6.5 Images from fetched pages
-- **Steps.** `fetch_page(..., images=True)` returns up to 4 large images as `VisionBook` entries (`kind="web"`,
-  `url`), so `zoom` and `mark_part` work on them; marks on web images drawn like photo marks with the source URL.
-- **Tests.** Image extraction from a fake page; mark on a web image lands in `data["web_marks"]`.
+- **Goal.** Pictures on vendor pages (compressor maps, dyno charts, wiring diagrams) reach vision models the same
+  way manual figures do, so they can be read, zoomed and marked.
+- **Depends on.** T6.4.
+- **Files.** `app.py` (`fetch_page(..., images=True)`, `VisionImage.kind="web"` with `url`, `_marks_data` adds
+  `web_marks`), `ui/app.js` (`photoHtml` generalised to draw web-image marks with the source URL under each),
+  `tests/test_webtools.py`.
+- **Steps.**
+  1. While extracting a fetched HTML page, collect `<img>`/`<picture>` sources; keep at most 4, largest first by
+     declared size, skip icons (< 200 px), SVG trackers and data URIs over 2 MB.
+  2. Download each through the same guarded fetcher as T6.4 (private-address check on every redirect, 5 MB,
+     15 s); decode with PIL; drop anything that is not an image.
+  3. Register each in the answer's `VisionBook` as `kind="web"`, `url`, `box=[0,0,1,1]`; return them as
+     `ToolResult.images` (vision models only) with ids `imageN` and the page title + URL in the text.
+  4. `zoom` crops a web image like a photo; `mark_part` on it appends to `book.marks` with `url`, so
+     `_marks_data` returns `web_marks: [{url, box, label, step}]`.
+  5. UI: web marks render like photo marks but the image is loaded through a new `/api/webimg?u=` proxy that
+     serves only URLs fetched in this answer (cached bytes in the book, never refetched by the browser).
+- **Tests.** Fake HTTP server page with 3 images (one icon): 2 returned; redirect of an image to 127.0.0.1 is
+  refused; `zoom` on a web image crops the right pixels; `mark_part` → `data["web_marks"]`; `/api/webimg` refuses
+  a URL not in the book.
+- **Verify.** Screenshot of an answer with a mark on a fetched compressor-map image.
+- **Done when.** Tests pass on Linux and Windows CI, screenshot sent, pushed, ticked.
 
 ### T6.6 Car notes
-- **Goal.** Owner ruling: ask each time ("Save to car notes?" chip); nothing stored until ticked.
-- **Files.** `app.py` (`car_notes.json` under `data_dir()`, `remember(key, value, source)` proposes →
-  `data["note_proposals"]`; `recall()` returns confirmed notes; notes injected as a short system reminder),
-  `/api/notes` GET/POST/DELETE, `ui/app.js` (chips under the answer; Settings → Car notes table to edit/delete).
-- **Tests.** Proposal not stored until confirmed; confirm stores; recall returns it; delete removes it; reminder
-  appears in the next request's messages.
-- **Verify.** Screenshot of the chip and the settings table.
+- **Goal.** Owner ruling: ask each time ("Save to car notes?" chip); nothing stored until ticked. The notes then
+  ground every later answer (engine code, mods, tune, measurements).
+- **Files.** `app.py` (`car_notes.json` under `data_dir()`, `CarNotes` load/save/confirm/delete with a lock,
+  `remember(key, value, source)` proposes → `data["note_proposals"]`; `recall()` returns confirmed notes; notes
+  injected as a short block after the system prompt, stable order so the KV cache holds), `/api/notes`
+  GET/POST/DELETE, `ui/app.js` (chips under the answer; Settings → Car notes table to edit/delete),
+  `tests/test_notes.py`.
+- **Steps.**
+  1. Schema: `{"car": "2014 VW CC 2.0T", "notes": [{"key", "value", "source", "added", "confirmed": true}]}`;
+     one car for now, the file shaped for several later.
+  2. `remember` never writes: it returns "proposed, waiting for the owner" and adds the proposal to the book.
+  3. Chip "Save to car notes? Engine code: CCZB ✓ ✗" under the answer; ✓ POSTs `/api/notes`, ✗ dismisses.
+  4. `recall(key?)` reads confirmed notes; the injected block is ≤ 600 characters (oldest dropped with a note).
+  5. Settings → Car notes: table (key, value, source, date), edit in place, delete, "Add note".
+  6. Private chats (Stage 3) may still propose; confirming from a private chat asks once more.
+- **Tests.** Proposal not stored until confirmed; confirm stores; duplicate key replaces the value; recall
+  returns it; delete removes it; the block appears in the next request's messages; file survives a restart;
+  corrupt file → backed up and started fresh.
+- **Verify.** Screenshots of the chip and the settings table; ask "what's my engine code?" in a new chat and see
+  it answered from notes.
+- **Done when.** Tests pass, screenshots sent, pushed, ticked.
 
 ### T6.7 Manual tools
-- **Steps.** `search(..., manual=)` filter; `read_pages(file, from, to)` (≤ 6 pages, spilled); `find_in_manual(
-  phrase, manual?)` exact phrase via FTS5; `table(evidence_id)` → rows; `follow_refs(file, page)` resolves "see
-  page N" / "→ Chapter" references from the store's procedures to page ids.
-- **Tests.** Each against the sample store; `follow_refs` finds a reference in a fixture page.
+- **Goal.** The model can read a whole procedure, find exact phrases and follow "see page N" references, so the
+  D10 skeleton is complete.
+- **Files.** `app.py` (`store_tools`), `tests/test_store_tools.py`.
+- **Steps.**
+  1. `search(..., manual=)`: restrict hits to one manual file (exact or unique substring), error lists manuals.
+  2. `read_pages(file, from, to)`: up to 6 consecutive pages, text spilled like `read_page`, citations per page.
+  3. `find_in_manual(phrase, manual?)`: exact phrase via FTS5 phrase query, ≤ 20 hits with page and a 200-char
+     window; case-insensitive; quotes inside the phrase escaped.
+  4. `table(evidence_id)`: rows of a table the store already extracted (header + rows), else "no table here".
+  5. `follow_refs(file, page)`: parse "see page N", "→ page N", "Chapter X", "Rep. gr. NN" from the page text and
+     resolve to page ids in the same or another manual via the catalogue; return the list with titles.
+  6. Step labels in `_step_text` for each.
+- **Tests.** Each against the sample store; `follow_refs` resolves a reference in a fixture page to the right
+  page; `find_in_manual` with punctuation; `read_pages` limit; unknown manual errors.
+- **Verify.** A scripted answer that uses `follow_refs` shows the referenced page cited.
+- **Done when.** Tests pass, pushed, ticked.
 
 ### T6.8 Settings → Tools
-- **Steps.** `Settings.tools_off: list[str]`; `build_agent` filters them; page lists every tool with a one-line
-  description and a toggle; Analysis choice (T6.3) at the top; web tools greyed when Web is off.
-- **Tests.** A disabled tool is absent from the specs sent to the model.
-- **Verify.** Screenshot.
+- **Goal.** One page that turns any tool on or off and holds the Analysis choice (owner ruling: one shared GUI).
+- **Files.** `app.py` (`Settings.tools_off: list[str]`, validated against the registry; `build_agent` filters),
+  `ui/app.js` (Settings section `tools`), `tests/test_settings.py`.
+- **Steps.**
+  1. Page lists every tool grouped (Manuals · Vision · Calculation · Data · Web · Car notes) with its one-line
+     description and a toggle; Analysis choice (T6.3) at the top.
+  2. Web tools greyed with "Web is off" while the Web switch is off; vision tools greyed with "needs a vision
+     model" when the current model has none.
+  3. `final_answer`/required tools cannot be switched off.
+- **Tests.** A disabled tool is absent from the specs sent to the model (both loops); unknown names rejected;
+  web tools absent while Web is off even if enabled here.
+- **Verify.** Screenshot of the page.
+- **Done when.** Tests pass, screenshot sent, pushed, ticked.
 
 ### T6.9 Off-manual check set v1 + D10 tags
-- **Steps.** `checkset/offmanual-v1.json` with the made-up case: "Fit an IS38-style turbo to the 2014 CC 2.0T
-  (CCZB)": expected D10 shape (manual skeleton from the turbo removal/installation procedure, fitment check,
-  researched differences, engineering check with `engineering` calls, merged torque table). Step cards get the
-  D10 tag (Manual · Manual, changed · New · Dropped) in `ANSWER_SCHEMA` and the UI. Replace with the owner's
-  screenshot case when OC-T arrives.
-- **Tests.** Schema accepts the tags; UI renders them; the case scores by code.
+- **Goal.** The first off-manual case is answered as a D10 job and scored by code.
+- **Files.** `checkset/offmanual-v1.json`, `app.py` (`ANSWER_SCHEMA` step `d10` tag, scorer), `ui/app.js`
+  (tag chip on step cards), `tests/test_checkset.py`.
+- **Steps.**
+  1. Case: "Fit an IS38-style turbo to the 2014 CC 2.0T (CCZB)", made-up product listing (flange, oil/coolant
+     lines, max airflow). Expected shape: manual skeleton from the turbo removal/installation procedure; fitment
+     check; researched differences; `engineering` calls (airflow, pressure ratio, injector duty); merged torque
+     table where every value names its source.
+  2. Step cards get the D10 tag: Manual · Manual, changed · New · Dropped; in `ANSWER_SCHEMA`, the format pass
+     prompt and the UI (chip colour per tag).
+  3. Scorer by code: required steps present (by keyword), every torque value has a source, at least one
+     re-runnable calculation, tags present.
+  4. Replace the made-up case with the owner's screenshot case when OC-T arrives.
+- **Tests.** Schema accepts the tags; UI renders them; the case scores by code on a scripted answer (pass and
+  fail versions).
+- **Verify.** Screenshot of a scripted D10 answer.
+- **Done when.** Tests pass, screenshot sent, pushed, ticked.
 
-### T7b.1 Video in the store / T7b.2 Revline pack export
-- Follow `docs/superpowers/specs/2026-12-01-knowledge-store-design.md` phases P3 and P4: transcript segments
-  with start/end, keyframes every N s or on scene change, `open_segment`, citation format, 3 s lead-in; pack
-  export with a parity test (export → import → identical query results).
+### T7b.1 Video in the knowledge store
+- **Goal.** Workshop videos become searchable evidence with exact clip citations (spec phase P3).
+- **Read first.** `docs/superpowers/specs/2026-12-01-knowledge-store-design.md` (P3).
+- **Files.** `app.py` (store schema: `media`, `segments`, `keyframes` tables; importer; `open_segment` tool;
+  citation parser), `ui/app.js` (clip player opening at start − 3 s), `tests/test_store_video.py`.
+- **Steps.**
+  1. Import a video file with a transcript (`.srt`/`.vtt` beside it, or a local Whisper pass if installed and
+     switched on); segments of 20–40 s with start/end and text into the text index.
+  2. Keyframes every N s (default 10) or on scene change (frame difference threshold), stored as JPEG and
+     indexed in the image-capable index.
+  3. `open_segment(id)` returns segment id, start–end, transcript quote and 1–3 keyframes (vision models).
+  4. Citations "video X @ 03:12–03:40" with a verbatim transcript quote; the quote check covers them.
+  5. UI: clicking a video citation opens the player at start − 3 s (3 s lead-in).
+- **Tests.** Segmenting from a fixture `.vtt`; keyframe count for a 60 s synthetic clip; `open_segment` output;
+  citation parse and quote check; lead-in time.
+- **Verify.** Screenshot of an answer citing a clip and the player at the right time.
+- **Done when.** Tests pass on both CIs, pushed, ticked; owner check added to §2.
 
-### T8.1–T8.3 Model profiles, specialist prompt, thinking
-- See roadmap Stage 8. Profiles stored per model (JSON in `data_dir()`), filled from the engine's `/api/show`,
-  cloud specs, the stress test and check set. The prompt is short and stable (KV-cache friendly), with per-family
-  variants. Tests: profile parsing from recorded `/api/show` fixtures; recommended budget computed from fake
-  check-set curves.
+### T7b.2 Revline pack export
+- **Goal.** Export the store as a pack Revline can import (spec phase P4).
+- **Files.** `app.py` (`export_pack`, `import_pack`), `tests/test_pack.py` (extend).
+- **Steps.** Versioned pack (manifest, SQLite tables, figures, keyframes); export from Settings → Library;
+  import into an empty store.
+- **Tests.** Parity: export → import → the same 20 queries return identical hits and citations.
+- **Done when.** Parity test passes, pushed, ticked.
 
-### T9.1–T9.7 Engines, GPU placement and the draft-model bake-off
-- See roadmap Stage 9 (files, steps and tests listed there). `plan_placement` is a pure function with tests for
-  1, 2, 4 and 6 simulated GPUs, splits, queue reasons, and no over-commit across two engines. Owner check: two
-  local models (one per 3090) + two cloud at once on Ollama, llama.cpp and mixed.
-- T9.7: roadmap Stage 12 step 6. Needs T9.1 (llama-server draft options) and T9.4 (the draft counts in the
-  placement plan). Verify: stress-test report with draft off/on for each pairing; check-set answers unchanged.
+### T8.1 Model profiles
+- **Goal.** Each model has a profile the app uses for defaults: capabilities, context, family, measured VRAM,
+  speed, tool-call and council reliability, recommended tool budget.
+- **Files.** `app.py` (`ModelProfile` dataclass, `profiles.json` under `data_dir()`, `profile_for(model)`;
+  filled from `/api/show`, cloud specs, the stress test and the check set), `ui/app.js` (profile details on the
+  model picker), `tests/test_profiles.py`, recorded `/api/show` fixtures under `tests/fixtures/`.
+- **Steps.**
+  1. On first load read `/api/show` (capabilities, context, family, template, think style); store.
+  2. After a load, record measured VRAM per card (from the monitor) into the profile.
+  3. Stress test and check set write speed and accuracy curves per model and budget.
+  4. Recommended tool budget = the smallest max-tool-calls value where check-set accuracy stops improving
+     (within 1 point); fills the D3 slider default for that model.
+- **Tests.** Profile parsing from recorded fixtures (qwen, llama, gemma, mistral); budget computed from fake
+  curves; missing data falls back to the global defaults.
+- **Verify.** Screenshot of the profile details.
+- **Done when.** Tests pass, pushed, ticked.
 
-### T10.1–T10.4 Model panels
-- See roadmap Stage 10. Includes removing the regex router (`route()`); the model panels decide which model
-  answers. Verify with screenshots of a 1-model set-up, researcher + 3 checkers, and a 4-member council.
+### T8.2 Specialist system prompt + engineering method
+- **Goal.** One short, stable VW/Audi-specialist prompt (KV-cache friendly), with the engineering method for
+  off-manual questions and per-family variants only where a family needs them.
+- **Files.** `app.py` (`SYSTEM_PROMPT`, `ENGINEERING_METHOD`, `PROMPT_VARIANTS`), `tests/test_agent.py`.
+- **Steps.** Rewrite per roadmap Stage 8 item 2; keep the prefix byte-identical between requests; variants keyed
+  by profile family.
+- **Tests.** Prefix identical across two requests; variant picked by family; method text present for off-manual.
+- **Verify.** Check-set run shows no regression (owner, OC-8).
+- **Done when.** Tests pass, pushed, ticked.
 
-### T11.1–T11.4 The council
-- See roadmap Stage 11 protocol (steps 1–10) and its test list; every test there must exist in
-  `tests/test_council.py` before the stage is ticked.
+### T8.3 Thinking per model and per question
+- **Files.** `app.py` (profile think default + switch style; `think` per request), `ui/app.js` ("Think harder"
+  on diagnosis answers and in the composer), tests in `tests/test_live.py`.
+- **Steps.** Default from the profile; owner toggle per model; "Think harder" re-asks with thinking on.
+- **Tests.** Think flag reaches the backend in each style (Ollama `think`, llama.cpp `chat_template_kwargs`,
+  cloud reasoning); re-ask keeps history.
+- **Done when.** Tests pass, pushed, ticked.
 
-### T12.1 Speed pass / T13.1 Acceptance
-- See roadmap Stages 12 and 13. The owner creates the `v0.4.0` release; `build/v0.4*` → `main` only when he says.
+### T9.1 `LlamaCppEngine` + `LlamaCppBackend`
+- **Goal.** llama-server as a second local engine (E1), headless like Ollama.
+- **Files.** `app.py` (ENGINE: `LlamaCppEngine(Engine)`; BACKENDS: `LlamaCppBackend`), `tests/test_llamacpp.py`
+  with a fake llama-server.
+- **Steps.**
+  1. Download a pinned llama.cpp release on first use (CUDA build on Windows), checksum-verified, renamed binary,
+     own port, Job Object so it dies with the app.
+  2. Start per model with context, KV type, devices/split and optional draft-model options.
+  3. Backend: OpenAI-compatible chat with tools, `chat_template_kwargs` for thinking, JSON schema output, images
+     via the model's image-encoder (mmproj) file, timings into the meter.
+- **Tests.** Fake server: start args built correctly; tool calls and streaming parsed; JSON schema; images sent;
+  process killed on stop.
+- **Verify.** Owner check OC-9: one GGUF answers on his PC.
+- **Done when.** Tests pass on both CIs, pushed, ticked.
+
+### T9.2 Engine pool
+- **Files.** `app.py` (`EnginePool`), `tests/test_placement.py`.
+- **Steps.** Any number of engine processes; Ollama one instance per GPU group (`CUDA_VISIBLE_DEVICES`, own
+  port, shared model folder); llama.cpp per-model devices; pool lists, starts and stops them.
+- **Tests.** Fake engines: two Ollama instances get distinct ports and device masks; stop all on exit.
+- **Done when.** Tests pass, pushed, ticked; both pinning methods checked by the owner (OC-9).
+
+### T9.3 GPU inventory + fit estimate
+- **Files.** `app.py` (`detect_gpus` extended with PCIe link; `estimate_fit(model, ctx, kv_type)`).
+- **Steps.** Inventory = detected cards + the owner's ticked cards + CPU; fit = weights + KV cache for context and
+  KV type + image encoder + overhead; replaced by measured VRAM from the profile after first load.
+- **Tests.** `nvidia-smi` output fixtures (1, 2, 3 cards, mixed sizes); fit estimate against known models within
+  10 %.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T9.4 `plan_placement()`
+- **Files.** `app.py` (PLACEMENT: `Placement`, `plan_placement(models, inventory)` pure), `tests/test_placement.py`.
+- **Steps.** One model per GPU when it fits; split only when it fits no single card; CPU only when chosen;
+  reasons for anything that can't start (queued, needs swap, won't fit).
+- **Tests.** Simulated inventories of 1, 2, 4 and 6 GPUs (24 GB and mixed): 6 local placed one per card on 6
+  GPUs; a too-big model split; reasons; never over-commits across two engines.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T9.5 Admission control + concurrency
+- **Steps.** Before every load check free VRAM on every card across engines; unload LRU only when swapping is
+  allowed, else queue with the reason shown; models on different cards run in parallel, on one card queue; cloud
+  always parallel within provider rate limits.
+- **Tests.** Fake engines: no over-commit; queue reason surfaced; two cards answer concurrently (timing test).
+- **Verify.** Owner OC-9: 2 local (one per 3090) + 2 cloud at once (R1).
+- **Done when.** Tests pass, pushed, ticked.
+
+### T9.6 GGUF library
+- **Steps.** Hugging Face search and download of GGUF files (quant choice, size, resume), image-encoder pairing,
+  test whether llama.cpp loads Ollama's downloaded blobs.
+- **Tests.** Mocked HF API: search results, download resume, mmproj pairing by name.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T9.7 Speculative decoding bake-off
+- **Depends on.** T9.1, T9.4.
+- **Steps.** Roadmap Stage 12 step 6: draft off/on for the 27B on one 3090 and split over both; draft on the same
+  card vs the other 3090 (GPU only); a few draft lengths; measure tokens/s, first token, acceptance rate, extra
+  VRAM and check-set answers (must be identical).
+- **Result.** Per-panel Draft model setting, Off by default; best pairing stored in the profile.
+- **Verify.** Stress-test report with draft off/on for each pairing (owner's PC).
+- **Done when.** Report in the roadmap, setting shipped, pushed, ticked.
+
+### T10.1 Model panels
+- **Files.** `app.py` (`Panel` settings, migration), `ui/index.html`, `ui/app.js`, `ui/app.css`,
+  `tests/test_panels.py`.
+- **Steps.** One open panel by default; Load model picker grouped Local · Ollama / Local · llama.cpp / Cloud; a
+  collapsed "+" adds a panel; each shows engine, placement, a VRAM bar and the reason when it can't start; ×
+  removes.
+- **Tests.** Settings round-trip of N panels; picker grouping from fake engines; placement reason shown.
+- **Verify.** Screenshots: 1 panel, 4 panels.
+- **Done when.** Tests pass, screenshots sent, pushed, ticked.
+
+### T10.2 Purposes + Consensus
+- **Steps.** Purpose per panel (Researcher / Checker / Council member); one Researcher unless consensus is on;
+  Consensus Off · Auto · Always.
+- **Tests.** Purpose rules (two researchers refused unless consensus); routing of a question by purpose.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T10.3 Budgets, panel sets, migration
+- **Steps.** D3 sliders per panel with the model's recommended value marked; saved panel sets replace presets;
+  v0.3 settings migrate (old presets → panel sets).
+- **Tests.** Migration from a v0.3 settings fixture; budgets reach `loop_budget` per panel.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T10.4 Regex router removed
+- **Steps.** Delete `route()` and its callers; the panels (and later the decision router) decide.
+- **Tests.** Grep test: no `route(` left; every former route test rewritten against panels.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T10b.1 Router model + decision schema
+- **Files.** `app.py` (`ROUTE_SCHEMA`, `Router.decide(question, history)`), `tests/test_router.py`.
+- **Steps.** Structured output with probabilities for system, area, type, difficulty, needs, think, council,
+  vehicle; small model on CPU by default (Settings → Router → Device), loaded at session start, freed on close.
+- **Tests.** Fake backend returning a decision; malformed output → default route; probabilities normalised.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T10b.2 Rules over panels + auto-load
+- **Depends on.** T9.4, T10.1.
+- **Steps.** Rules choose among the owner's panels (easy look-up → fastest capable; hard/diagnosis/off-manual →
+  largest with thinking; vision need → a vision panel; council when Consensus is Auto and `council` is yes);
+  low confidence → default panel; the placement manager loads the choice.
+- **Tests.** Rule table cases; low confidence → default; swap off → picks among loaded models and says so.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T10b.3 Small-first escalation
+- **Steps.** Escalate to the next bigger panel when the completion check fails after fix-ups, the tool-error rate
+  passes a threshold, or the model says it can't answer; shown in the timeline.
+- **Tests.** Each trigger with fake backends; no escalation loop past the largest panel.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T10b.4 Route chip + Settings → Router + log
+- **Steps.** Chip on every answer (system, type, model, think, why); click re-runs with another model or route;
+  Settings → Router (on/off, device, model, threshold, escalation); every decision to the Models log
+  (`purpose: route`).
+- **Tests.** Log entry shape; override recorded; settings validation.
+- **Verify.** Screenshot of the chip and the settings page.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T10b.5 Routing set
+- **Steps.** ~100 questions from the owner's manuals labelled with system, area, type, needs, difficulty;
+  confirmed by him; scored by code; the stress test measures routing time on CPU and GPU.
+- **Done when.** System ≥ 95 %, type ≥ 90 %, ≤ 2 s on CPU once loaded (owner's PC), recorded in the roadmap.
+
+### T11.1 Claims + Core verification
+- **Files.** `app.py` (`CLAIM_SCHEMA`, `extract_claims`, `verify_claim`), `tests/test_council.py`.
+- **Steps.** Roadmap Stage 11 protocol steps 1–2: claims with value/unit/range and evidence; a quote counts only
+  if that member opened/fetched the source and it matches; a calculation only if Core re-runs it to the same
+  result with traced inputs; departures from manual data flagged.
+- **Tests.** Fake quote rejected; ballot without a source-open call doesn't count; calculation that doesn't re-run
+  rejected; input with no source or assumption rejected; departure without reason flagged.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T11.2 Alignment, blind re-check, debate, tally
+- **Steps.** Protocol steps 3–6: numeric alignment in code; blind re-check with anonymised verified quotes only;
+  evidence-only debate on split claims; flips without new evidence rejected; yields recorded; tally by code
+  (evidence × tier × reliability); at most three rounds.
+- **Tests.** Every test listed under roadmap Stage 11 "Tests" exists in `tests/test_council.py`, including the
+  8-member council on a simulated 6-GPU inventory.
+- **Done when.** Tests pass, pushed, ticked.
+
+### T11.3 Progress panel + result views + exports
+- **Steps.** Protocol steps 7–8 and 10: one row per member, round x/3, settled/disputed counters, budget bars,
+  live debate room, estimate before start, Stop keeps settled claims; agreed view and side-by-side view; Models
+  log and exports.
+- **Verify.** Screenshots of a scripted 4-member council: agreed and split.
+- **Done when.** Tests pass, screenshots sent, pushed, ticked.
+
+### T11.4 Checker purpose; v0.3 code removed
+- **Steps.** Checker runs steps 2–3 on the researcher's answer and applies only quoted corrections; delete
+  `_two_answers`, `diff_answers`, `_debate`, `vote_supported`, `_review` and their tests.
+- **Tests.** Checker applies a quoted correction and ignores an unquoted one; grep test that the old functions are
+  gone.
+- **Done when.** Tests pass, pushed, ticked; owner check OC-11 added to §2.
+
+### T12.1 Speed pass
+- **Steps.** Roadmap Stage 12 items 1–5: stable prompt prefixes, no reloads within a session, compact tool
+  results, per-model context/KV choices, lazy imports, installer size and launch time reported per CI build.
+- **Tests.** Prefix stability test; no-reload test across 5 requests on a fake engine; CI prints size and launch
+  time.
+- **Verify.** Stress test against the Stage 0 baseline on the owner's PC: first token ≤ 3 s once loaded, look-ups
+  ≤ 10 s.
+- **Done when.** Numbers recorded in the roadmap, pushed, ticked.
+
+### T13.1 Acceptance and release
+- **Steps.** Write `docs/ACCEPTANCE-v0.4.md` covering every item in roadmap Stage 13; the owner runs it, the
+  stress test and the check set; fix what fails (each fix its own tracker line).
+- **Release.** Only the owner creates `v0.4.0`; the PR `build/v0.4*` → `main` is opened only when he says.
+- **Done when.** The owner signs off in §2.
 
 ---
 
