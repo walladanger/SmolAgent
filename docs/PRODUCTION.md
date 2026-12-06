@@ -142,7 +142,7 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 - [ ] T9.4 `plan_placement()` pure function + tests (1, 2, 4, 6 GPUs)
 - [ ] T9.5 Admission control + concurrency
 - [ ] T9.6 GGUF library (Hugging Face search/download, image-encoder pairing)
-- [ ] T9.7 Speculative decoding bake-off: optional draft model per panel on llama.cpp, draft off/on on the 3090s (roadmap Stage 12 step 6); result = per-panel Draft model setting, Off by default
+- [ ] T9.7 Speculative decoding bake-off: optional draft model per panel on llama.cpp, draft off/on on the 3090s, GPU only, sharing a card with a main model (roadmap Stage 12 step 6); result = per-panel Draft model setting, Off by default
 
 ### Stage 6, continued (after Stage 9)
 - [ ] T6.3 Sandboxed Python `analyze` + Settings → Tools → Analysis (Formulas only / Formulas + Python)

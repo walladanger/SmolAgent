@@ -938,7 +938,8 @@ session is not a target (R5).
    model from the same family (same tokenizer, e.g. a 0.6–1.7B Qwen for a 27B Qwen) proposes tokens and the
    big model checks them in one pass, so output is unchanged and only speed moves. Stress-test workloads,
    each run with the draft off and on: the single-3090 27B and the 27B split over both 3090s; draft on the
-   same card vs the other 3090 vs CPU; a few draft lengths. Measured: generation tokens/s, time to first
+   same card as its model vs the other 3090 (GPU only: the owner never runs a draft on CPU, 2026-12-06); a few
+   draft lengths; VRAM left over on each card, so spare VRAM goes to the draft or to more context, never wasted. Measured: generation tokens/s, time to first
    token, the draft's acceptance rate, extra VRAM, and the same check-set answers (any change is a bug).
    It runs alongside the other GPU loads in the R1 set-up (2 local + 2 cloud) to show whether the gain holds
    when a card is shared. Result: a per-panel **Draft model** setting (Off by default) with the measured
@@ -1013,3 +1014,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-06 | 12 | (this commit) | Owner: add speculative decoding as a bake-off. Stage 9 step 1: optional draft model on `LlamaCppEngine`; Stage 12 step 6: draft off/on bake-off on the 3090s (same card, other card, CPU; draft lengths; acceptance rate; answers unchanged; under R1 load). NVIDIA Model Optimizer reviewed and not taken (TensorRT-only output, FP8/FP4 need newer GPUs). |
 | 2026-12-06 | 9 | (this commit) | Owner: move Stage 9 (llama.cpp, engine pool, placement, admission control) ahead, right after T6.2; speculative decoding bake-off tracked as T9.7. |
 | 2026-12-06 | 2 | (this commit) | Owner: Stage 2 bake-off (T2.1–T2.3) is the next project, ahead of T6.2 and Stage 9. |
+| 2026-12-06 | 12 | (this commit) | Owner: drafts run on GPU only, sharing a card with a main model; bake-off reports VRAM left over per card. |
