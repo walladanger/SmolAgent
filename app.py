@@ -4477,7 +4477,8 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
 
 
 def build_agent(library: "Library", model: "ChatModel | None" = None, structured: bool = False,
-                harness: str = "own", book: "VisionBook | None" = None) -> "OwnLoop | StrandsLoop":
+                harness: str = "own", book: "VisionBook | None" = None,
+                data_files: dict | None = None) -> "OwnLoop | StrandsLoop":
     """The agent for an answer: the loop picked in Settings (AGENT_LOOPS; the own loop by default, D1') with the
     store tools, the system prompt (plus the step-card format for the HTML UI) and the completion check (R4: cite
     only pages you opened). Every loop takes the same tools and check and emits the same events."""
@@ -4486,6 +4487,8 @@ def build_agent(library: "Library", model: "ChatModel | None" = None, structured
     make = AGENT_LOOPS.get(harness, AGENT_LOOPS["own"])[1]
     book = book if book is not None else VisionBook()
     tools = store_tools(library) + vision_tools(library, book) + calc_tools(book)
+    if data_files:  # Stage 6 (T6.2): the chat's attached CSV logs
+        tools += data_tools(book, data_files)
     return make(tools, system=prompt, check=answer_check(library, structured))
 
 
@@ -8131,6 +8134,8 @@ class VisionBook:
         self.images: dict[str, VisionImage] = {}
         self.marks: list[dict] = []
         self.calcs: list[dict] = []  # Stage 6: calculate / engineering / analyze calls with inputs and outputs
+        self.charts: list[dict] = []  # Stage 6 (T6.2): charts for the answer (log_chart)
+        self.tables: list[dict] = []  # Stage 6: tables for the answer (analyze, T6.3)
         self._lock = threading.Lock()
         for d in preset or []:
             self.add(**d)
@@ -8304,7 +8309,7 @@ def vision_tools(library: "Library", book: VisionBook) -> list[AgentTool]:
 def _marks_data(book: VisionBook) -> dict:
     """The marks a model placed (mark_part), split for the UI: rings on manual pages and rings on the user's photos."""
     return {"marks": [m for m in book.marks if "file" in m], "photo_marks": [m for m in book.marks if "photo" in m],
-            "calcs": list(book.calcs)}
+            "calcs": list(book.calcs), "charts": list(book.charts), "tables": list(book.tables)}
 
 
 # ---- calculation and engineering tools (roadmap Stage 6, D7) ----
@@ -8675,6 +8680,251 @@ def calc_tools(book: "VisionBook") -> list[AgentTool]:
     ]
 
 
+# ---- owner data: CSV logs, statistics and charts (roadmap Stage 6, T6.2, D7) ----
+DATA_MAX_ROWS = 500_000
+DATA_MAX_FILES = 4  # CSV logs per message
+CHART_MAX_POINTS = 600
+CHART_MAX = 6  # charts per answer
+
+
+def _num(x: str):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if np.isfinite(v) else None
+
+
+def _is_num_col(vals: list) -> bool:
+    return bool(vals) and isinstance(next((v for v in vals if v is not None), ""), float)
+
+
+def read_table(path: str | Path, max_rows: int = DATA_MAX_ROWS) -> dict:
+    """A CSV log as columns: {"columns": [...], "rows": n, "data": {col: list}, "truncated": bool}. A column whose
+    filled cells all parse as numbers becomes floats (blank cells → None), otherwise strings. Delimiter sniffed
+    (semicolon, tab, comma); decimal commas handled for semicolon files; leading comment lines (#), title lines and
+    a units row under the header skipped; duplicate headers get a suffix; at most max_rows rows."""
+    import csv
+
+    with open(path, "rb") as f:
+        raw = f.read(200 * 1024 * 1024)
+    if b"\x00" in raw[:4096]:
+        raise ValueError("it isn't a text CSV")
+    text = raw.decode("utf-8-sig", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    lines = [ln for ln in lines if not ln.lstrip().startswith("#")] or lines
+    if not lines:
+        raise ValueError("the file is empty")
+    delim = ","
+    for d in (";", "\t", ","):  # ; and tab first: a comma inside them is a decimal comma
+        counts = [ln.count(d) for ln in lines[:50]]
+        tail = counts[len(counts) // 2:] or counts  # title lines at the top may have none
+        if tail and min(tail) >= 1 and max(tail) - min(tail) <= max(1, min(tail) // 4):
+            delim = d
+            break
+    rows = list(csv.reader(lines[:max_rows + 25], delimiter=delim))
+    lens = [len(r) for r in rows[:200]]
+    width = max(set(lens), key=lambda n: (lens.count(n), n))  # the data rows' width (title lines differ)
+    start = next((i for i, r in enumerate(rows[:20]) if len(r) == width and all(c.strip() for c in r)),
+                 next(i for i, r in enumerate(rows) if len(r) == width))
+    head = [c.strip() or f"col{i + 1}" for i, c in enumerate(rows[start])]
+    seen: dict[str, int] = {}
+    for i, h in enumerate(head):
+        if h in seen:
+            seen[h] += 1
+            head[i] = f"{h}_{seen[h]}"
+        else:
+            seen[h] = 1
+    body = [r for r in rows[start + 1:] if len(r) == width]
+    fix = (lambda c: c.replace(",", ".")) if delim == ";" else (lambda c: c)
+    if len(body) > 1 and all(_num(fix(c.strip())) is None for c in body[0]) and \
+            any(_num(fix(c.strip())) is not None for c in body[1]):
+        body = body[1:]  # a units row under the header (s, rpm, bar)
+    truncated = len(body) > max_rows
+    body = body[:max_rows]
+    cols: dict[str, list] = {}
+    for j, h in enumerate(head):
+        cells = [r[j].strip() for r in body]
+        conv = [_num(fix(c)) if c else None for c in cells]
+        numeric = any(v is not None for v in conv) and all(v is not None or not c for v, c in zip(conv, cells))
+        cols[h] = conv if numeric else cells
+    return {"columns": head, "rows": len(body), "data": cols, "truncated": truncated}
+
+
+def table_preview(t: dict, n: int = 5) -> str:
+    """What the model is told about an attached log: row count, columns with their kinds, the first rows."""
+    kinds = ", ".join(f"{c} ({'number' if _is_num_col(t['data'][c]) else 'text'})" for c in t["columns"][:60])
+    more = f" (+{len(t['columns']) - 60} more)" if len(t["columns"]) > 60 else ""
+    rows = [", ".join("" if t["data"][c][i] is None else f"{t['data'][c][i]:g}" if isinstance(t["data"][c][i], float)
+                      else str(t["data"][c][i]) for c in t["columns"][:12]) for i in range(min(n, t["rows"]))]
+    cap = " (cut at the row limit)" if t.get("truncated") else ""
+    return f"{t['rows']:,} rows{cap}. Columns: {kinds}{more}\nFirst rows: " + " | ".join(rows)
+
+
+_COND = re.compile(r"^\s*(.+?)\s*(>=|<=|==|!=|=|>|<)\s*(-?\d+(?:\.\d+)?)\s*$")
+
+
+def _col(t: dict, name: str) -> str:
+    """A column by name: exact, case-insensitive, then a unique partial match."""
+    want = str(name).strip()
+    if want in t["data"]:
+        return want
+    low = want.lower()
+    for c in t["columns"]:
+        if c.lower() == low:
+            return c
+    near = [c for c in t["columns"] if low and low in c.lower()]
+    if len(near) == 1:
+        return near[0]
+    hint = f" Did you mean one of: {', '.join(near[:8])}?" if near else ""
+    raise ValueError(f"No column {name!r}.{hint} Columns: {', '.join(t['columns'][:60])}")
+
+
+def _arr(t: dict, col: str):
+    vals = t["data"][col]
+    if not _is_num_col(vals):
+        raise ValueError(f"column {col!r} is text, not numbers")
+    return np.array([np.nan if v is None else v for v in vals], dtype=float)
+
+
+def _mask(t: dict, where: str):
+    """Rows matching conditions like "RPM > 3000 and Throttle >= 90" (columns by name, case-insensitive; joined by
+    and / && / commas). Empty → every row."""
+    keep = np.ones(t["rows"], dtype=bool)
+    if not (where or "").strip():
+        return keep
+    for part in re.split(r"\s+and\s+|\s*&&\s*|\s*,\s*", where.strip(), flags=re.I):
+        m = _COND.match(part)
+        if not m:
+            raise ValueError(f"Can't read the condition {part!r}: use e.g. RPM > 3000 and Throttle >= 90")
+        v = _arr(t, _col(t, m.group(1)))
+        op, x = m.group(2), float(m.group(3))
+        with np.errstate(invalid="ignore"):
+            keep &= {">": v > x, "<": v < x, ">=": v >= x, "<=": v <= x, "==": v == x, "=": v == x,
+                     "!=": v != x}[op]
+    return keep
+
+
+def _downsample(x, ys: list, n: int = CHART_MAX_POINTS):
+    """Evenly spaced points, first and last kept, so a long log draws quickly."""
+    if len(x) <= n:
+        return x, ys
+    idx = np.linspace(0, len(x) - 1, n).round().astype(int)
+    return x[idx], [y[idx] for y in ys]
+
+
+def _r6(v) -> float | None:
+    return None if v is None or not np.isfinite(v) else round(float(v), 6)
+
+
+def data_tools(book: "VisionBook", files: dict[str, dict]) -> list[AgentTool]:
+    """log_stats and log_chart over the user's attached CSV logs (data1, data2 …: {"path", "name"}). Every call goes
+    to book.calcs with its arguments (re-runnable, shown under the answer); charts go to book.charts."""
+    cache: dict[str, dict] = {}
+
+    def table(name) -> tuple[str, dict]:
+        name = str(name or "").strip() or (next(iter(files)) if len(files) == 1 else "")
+        if name not in files:
+            raise ValueError(f"No data file {name!r}. Attached: {', '.join(files) or 'none'}"
+                             + (" (say which with data)" if len(files) > 1 else ""))
+        if name not in cache:
+            try:
+                cache[name] = read_table(files[name]["path"])
+            except OSError:
+                raise ValueError(f"{name} ({files[name]['name']}) is no longer on this computer") from None
+            except ValueError as e:
+                raise ValueError(f"{name} ({files[name]['name']}) could not be read: {e}") from None
+        return name, cache[name]
+
+    def log_stats(args: dict, ctx: LoopContext) -> ToolResult:
+        try:
+            name, t = table(args.get("data"))
+            keep = _mask(t, args.get("where") or "")
+            want = args.get("columns") or []
+            cols = [_col(t, c) for c in (want if isinstance(want, list) else [want])] or \
+                [c for c in t["columns"] if _is_num_col(t["data"][c])][:20]
+            ok = [c for c in cols if _is_num_col(t["data"][c])]
+            if not ok:
+                raise ValueError(f"no number columns among {', '.join(cols)}")
+        except ValueError as e:
+            return ToolResult(f"ERROR: {e}")
+        where = str(args.get("where") or "").strip()
+        lines = [f"{name} ({files[name]['name']}): {int(keep.sum()):,} of {t['rows']:,} rows"
+                 + (f" where {where}" if where else "")]
+        stats = {}
+        for c in ok:
+            v = _arr(t, c)[keep]
+            v = v[np.isfinite(v)]
+            if not len(v):
+                lines.append(f"{c}: no values")
+                continue
+            p = np.percentile(v, [5, 50, 95])
+            stats[c] = {"min": float(v.min()), "p5": float(p[0]), "median": float(p[1]), "mean": float(v.mean()),
+                        "p95": float(p[2]), "max": float(v.max()), "n": int(len(v))}
+            lines.append(f"{c}: min {_fmt(v.min())}, p5 {_fmt(p[0])}, median {_fmt(p[1])}, mean {_fmt(v.mean())}, "
+                         f"p95 {_fmt(p[2])}, max {_fmt(v.max())} (n={len(v):,})")
+        skipped = [c for c in cols if c not in ok]
+        if skipped:
+            lines.append(f"(text columns skipped: {', '.join(skipped)})")
+        text = "\n".join(lines) + f"\nCite this as (data: {files[name]['name']})."
+        book.add_calc("log_stats", {k: v for k, v in args.items() if v not in (None, "", [])}, text, stats)
+        return ToolResult(text)
+
+    def log_chart(args: dict, ctx: LoopContext) -> ToolResult:
+        try:
+            name, t = table(args.get("data"))
+            keep = _mask(t, args.get("where") or "")
+            xc = _col(t, args.get("x") or t["columns"][0])
+            ys_in = args.get("y") or []
+            ycs = [_col(t, y) for y in (ys_in if isinstance(ys_in, list) else [ys_in])][:6]
+            if not ycs:
+                raise ValueError("give y: the columns to draw against x")
+            x = _arr(t, xc)[keep]
+            ys = [_arr(t, y)[keep] for y in ycs]
+        except ValueError as e:
+            return ToolResult(f"ERROR: {e}")
+        if args.get("sort"):
+            order = np.argsort(x, kind="stable")
+            x, ys = x[order], [y[order] for y in ys]
+        fin = np.isfinite(x)
+        x, ys = x[fin], [y[fin] for y in ys]
+        if not len(x):
+            return ToolResult("ERROR: no rows to draw" + (" (the condition matched none)" if args.get("where") else ""))
+        xs, yd = _downsample(x, ys)
+        title = str(args.get("title") or f"{', '.join(ycs)} vs {xc}")[:100]
+        with book._lock:
+            if len(book.charts) >= CHART_MAX:
+                return ToolResult(f"ERROR: {CHART_MAX} charts is the limit for one answer.")
+            book.charts.append({"title": title, "xlabel": xc, "x": [_r6(v) for v in xs],
+                                "series": [{"name": n, "y": [_r6(v) for v in y]} for n, y in zip(ycs, yd)],
+                                "source": files[name]["name"], "points": int(len(x))})
+        book.add_calc("log_chart", {k: v for k, v in args.items() if v not in (None, "", [])},
+                      f"chart: {title} ({len(x):,} rows of {files[name]['name']})")
+        return ToolResult(f"Chart added to the answer: {title} ({len(x):,} rows, drawn with up to "
+                          f"{CHART_MAX_POINTS} points). Say in your answer what it shows; cite (data: {files[name]['name']}).")
+
+    data_arg = {"type": "string", "description": "data file id (data1, data2 …); can be left out with one file"}
+    return [
+        AgentTool("log_stats", "Statistics of the user's attached data (a CSV datalog): min, p5, median, mean, p95 and "
+                  "max per column, optionally only for rows that match a condition.",
+                  {"type": "object", "properties": {
+                      "data": data_arg,
+                      "columns": {"type": "array", "items": {"type": "string"},
+                                  "description": "columns to summarise; default: every number column"},
+                      "where": {"type": "string", "description": "e.g. RPM > 3000 and Throttle >= 90"}},
+                   "required": []}, log_stats),
+        AgentTool("log_chart", "Draw columns of the user's attached data against another (e.g. boost and target vs RPM, "
+                  "or against time) as a line chart in the answer. At most 6 charts per answer.",
+                  {"type": "object", "properties": {
+                      "data": data_arg, "x": {"type": "string", "description": "x column (default: the first column)"},
+                      "y": {"type": "array", "items": {"type": "string"}, "description": "up to 6 columns to draw"},
+                      "where": {"type": "string", "description": "only rows matching, e.g. Throttle >= 90"},
+                      "title": {"type": "string"},
+                      "sort": {"type": "boolean", "description": "sort by x (for x = RPM rather than time)"}},
+                   "required": ["y"]}, log_chart),
+    ]
+
+
 def enforce_image_budget(messages: list[dict], budget: int) -> None:
     """Keep the newest `budget` tool images visible (Stage 5); older ones become a placeholder line. The user's own
     photos (in user messages) always stay."""
@@ -8694,7 +8944,7 @@ def enforce_image_budget(messages: list[dict], budget: int) -> None:
 # ---- attachments and point-and-ask (roadmap Stage 10) ----
 UPLOAD_MAX = 25 * 1024 * 1024
 UPLOAD_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "application/pdf": ".pdf"}
-_UPLOAD_ID = re.compile(r"^[0-9a-f]{12}\.(jpg|png|webp|pdf)$")
+_UPLOAD_ID = re.compile(r"^[0-9a-f]{12}\.(jpg|png|webp|pdf|csv)$")
 NO_VISION_TEXT = ("None of your models can see photos. Pick a vision model (for example inkling-2-mini) for "
                   "Thorough or as the two-model check partner in Settings → Models, or use a cloud model.")
 PHOTO_PROMPT = """The user attached {n} photo(s) of a car part (the first image{s}). Identify the part in the photo, then
@@ -8711,13 +8961,26 @@ the page, and answer with kind "check": one step per value, "title" = the item, 
 <value>", "chips" = ["Match"] or ["Mismatch"] (or ["Not in the manual"]), and the page you read."""
 
 
-def save_upload(chat: str, data: bytes, ctype: str) -> str:
-    """Store an attachment under data_dir()/uploads/<chat>/; returns its id (file name)."""
+def upload_kind(uid: str) -> str:
+    return "pdf" if uid.endswith(".pdf") else "csv" if uid.endswith(".csv") else "image"
+
+
+CSV_TYPES = ("text/csv", "application/csv", "application/vnd.ms-excel", "text/plain", "application/octet-stream", "")
+
+
+def save_upload(chat: str, data: bytes, ctype: str, name: str = "") -> str:
+    """Store an attachment under data_dir()/uploads/<chat>/; returns its id (file name). CSV logs (Stage 6) are
+    recognised by type or, since Windows browsers send CSV as Excel or plain text, by a .csv name."""
     if not re.fullmatch(r"[0-9a-f]{12}", chat or ""):
         raise ValueError("unknown chat")
-    ext = UPLOAD_TYPES.get((ctype or "").split(";")[0].strip().lower())
+    ct = (ctype or "").split(";")[0].strip().lower()
+    ext = UPLOAD_TYPES.get(ct)
+    if ct in ("text/csv", "application/csv") or (name.lower().endswith(".csv") and ct in CSV_TYPES):
+        ext = ".csv"
+        if b"\x00" in data[:4096]:
+            raise ValueError("That file isn't a text CSV.")
     if ext is None:
-        raise ValueError("Attach a photo (JPEG, PNG, WebP) or a PDF.")
+        raise ValueError("Attach a photo (JPEG, PNG, WebP), a PDF or a CSV log.")
     if not data or len(data) > UPLOAD_MAX:
         raise ValueError("Attachments must be under 25 MB.")
     if ext == ".pdf" and not data.startswith(b"%PDF"):
@@ -9182,6 +9445,7 @@ class ChatSession:
         self.stop = threading.Event()  # Stop (Stage 3): ends the current answer's loop
         self.header = ""  # who answered last (Keep going continues with the same model)
         self.summarising = False  # older turns are being summarised in the background
+        self.data_files: dict[str, dict] = {}  # Stage 6: CSV logs attached in this chat (data1 …), kept for follow-ups
 
 
 SUMMARY_AT = 0.7  # summarise the oldest turns past this share of the context (Stage 4.6)
@@ -10067,15 +10331,28 @@ class Core:
         return (self._model_for(role_name, base, can_think, vision=caps is not None and "vision" in caps),
                 self._header(role_name, can_think))
 
-    def _task_for(self, question: str, attachments: list[dict] | None, refs: list[dict] | None):
-        """(task text, PIL images, image meta for VisionBook) for a question with attachments and pointed-at things
-        (Stage 10; meta: Stage 5, so tools can zoom into and mark the same images)."""
+    def _task_for(self, question: str, attachments: list[dict] | None, refs: list[dict] | None, data_n0: int = 0):
+        """(task text, PIL images, meta) for a question with attachments and pointed-at things (Stage 10). meta: image
+        entries for VisionBook (Stage 5, so tools can zoom into and mark the same images) and, for CSV logs (Stage 6),
+        {"kind": "data", "id": "data<n>", "path", "name"} numbered after the chat's data_n0 earlier logs."""
         from PIL import Image
 
         extra, images, meta = [], [], []
         for r in (refs or [])[:6]:
             extra.append(point_text(self.library, r))
         photos = [a for a in attachments or [] if a.get("kind") == "image"]
+        logs = [a for a in attachments or [] if a.get("kind") == "csv"][:DATA_MAX_FILES]
+        for i, a in enumerate(logs, 1):
+            did = f"data{data_n0 + i}"  # numbered after the chat's earlier logs, so data1 stays data1 in follow-ups
+            name = a.get("name") or f"{did}.csv"
+            meta.append({"kind": "data", "id": did, "path": a["path"], "name": name})  # numbered even if unreadable
+            try:
+                prev = table_preview(read_table(a["path"]))
+            except Exception as e:
+                extra.append(f"(The attached CSV {name} could not be read: {_one_line(e)}.)")
+                continue
+            extra.append(f"Attached data {did} = {name}: {prev}\nUse log_stats and log_chart on it; cite results as "
+                         f"(data: {name}).")
         for a in attachments or []:
             if a.get("kind") == "pdf":
                 try:
@@ -10097,7 +10374,8 @@ class Core:
                 images.extend(c[3] for c in cands)
                 meta.extend({"kind": "page", "box": c[4], "file": c[0], "page": c[1]} for c in cands)
             extra.append(PHOTO_PROMPT.format(n=len(photos[:4]), s="s" if len(photos) > 1 else "", cands=caption))
-        task = question.strip() or ("Explain this." if refs else "What is this?" if photos else "Check this against the manual.")
+        task = question.strip() or ("Explain this." if refs else "What is this?" if photos else
+                                    "Look at this log: what stands out?" if logs else "Check this against the manual.")
         return (task + ("\n\n" + "\n\n".join(extra) if extra else "")), images, meta
 
     def _candidate_figures(self, question: str, n: int = 3) -> list[tuple]:
@@ -10181,11 +10459,16 @@ class Core:
         preset: list[dict] = []
         if attachments or refs:
             try:
-                question, images, preset = self._task_for(question, attachments, refs)
+                question, images, preset = self._task_for(question, attachments, refs, len(session.data_files))
             except Exception as e:
                 yield Event("error", f"Couldn't read the attachment: {_one_line(e)}")
                 return
-        if structured and self.settings.check_mode in ("review", "consensus") and not images:
+            for d in preset:  # Stage 6: CSV logs stay with the chat, so follow-ups can still chart them
+                if d["kind"] == "data":
+                    session.data_files[d["id"]] = {"path": d["path"], "name": d["name"]}
+            preset = [d for d in preset if d["kind"] != "data"]
+        if structured and self.settings.check_mode in ("review", "consensus") and not images \
+                and not session.data_files:  # the v0.3 two-model check has no data tools
             yield from self._ask_checked(question, session, mode)
             return
         role_name = route(question, mode)
@@ -10238,7 +10521,7 @@ class Core:
             info: dict = {"load_s": prep_s if prep_s >= 0.5 else None}  # loading the model happens in _prepare
             book = VisionBook(preset if images else None)
             answer, read, usage = yield from self._run_loop(model, msgs, structured, stop=session.stop, info=info,
-                                                            book=book)
+                                                            book=book, data_files=session.data_files)
             if info["stopped"] and answer:  # keep what was written so a follow-up knows about it
                 msgs.append({"role": "assistant", "content": answer + " [stopped by the user]"})
             session.messages = compact_history(msgs)
@@ -10358,13 +10641,14 @@ class Core:
 
     def _run_loop(self, model: "ChatModel", msgs: list[dict], structured: bool, label: str = "",
                   stop: threading.Event | None = None, info: dict | None = None,
-                  budget: "Budget | None" = None, book: "VisionBook | None" = None):
+                  budget: "Budget | None" = None, book: "VisionBook | None" = None,
+                  data_files: dict | None = None):
         """Run the agent loop for one answer: yields Events, returns (answer, pages read, last usage). `msgs`
         (history + the new question) is extended with the turn's messages. Events: step lines for the v0.3 UI
         (tool lines carry data {"tool": True}), and the Stage 3 live ones: delta and thinking text as it streams,
         tool start/end with times and a short result, meter (budget use). `info` gets thinking, stopped,
         budget_hit and the footer numbers."""
-        loop = build_agent(self.library, model, structured, self.settings.harness, book=book)
+        loop = build_agent(self.library, model, structured, self.settings.harness, book=book, data_files=data_files)
         budget = budget or loop_budget(model, self.settings)
         answer, read, usage = None, set(), {}
         info = info if info is not None else {}
@@ -10500,6 +10784,11 @@ class Core:
                     else f'calculated {str(args.get("expression", ""))[:60]}')
         if name == "engineering":
             return f'worked out {args.get("formula", "")}'
+        if name == "log_stats":
+            return f'summarised {args.get("data") or "the log"}' + (f' where {args["where"]}' if args.get("where") else "")
+        if name == "log_chart":
+            ys = args.get("y") or []
+            return f'charted {", ".join(ys) if isinstance(ys, list) else ys} vs {args.get("x") or "the first column"}'
         return None
 
     def _pages_for(self, answer: str) -> list[tuple[str, int, Path]]:
@@ -13446,6 +13735,11 @@ class Chats:
         for m in run.messages:
             if m.get("who") == "me":
                 q = str(m.get("text") or "")
+                logs = [a for a in m.get("att") or [] if a.get("kind") == "csv"][:DATA_MAX_FILES]
+                for a in logs:  # Stage 6: the chat's CSV logs stay usable as data1, data2 … (numbered as when asked)
+                    path = upload_path(run.id, str(a.get("id") or ""))  # None if deleted: the tool says so
+                    run.session.data_files[f"data{len(run.session.data_files) + 1}"] = \
+                        {"path": str(path or ""), "name": str(a.get("name") or "log.csv")}
             elif m.get("who") == "bot" and q is not None:
                 d = m.get("data") or {}
                 run.session.history.append((q[-300:], f"{d.get('title') or 'Answer'}: {(d.get('intro') or '')[:200]}"))
@@ -13643,8 +13937,9 @@ class Chats:
                         if focus:
                             msg["focus"] = focus
                         if refs or attachments:
-                            msg["badge"] = ("Pointed question" if refs else "Photo"
-                                            if any(a["kind"] == "image" for a in attachments or []) else "Spec sheet")
+                            kinds = {a["kind"] for a in attachments or []}
+                            msg["badge"] = ("Pointed question" if refs else "Photo" if "image" in kinds
+                                            else "Spec sheet" if "pdf" in kinds else "Datalog")
                         run.messages.append(msg)
                         run.push({"kind": "answer", **msg})
                         TELEMETRY.app("chat", f"Answer in {msg['secs']} s: {ev.header}",
@@ -14345,7 +14640,7 @@ class Server:
                         if path is None:
                             return self._json({"error": "no such attachment"}, 404)
                         ctype = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
-                                 ".pdf": "application/pdf"}[path.suffix]
+                                 ".pdf": "application/pdf", ".csv": "text/csv; charset=utf-8"}[path.suffix]
                         return self._send(200, path.read_bytes(), ctype)
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
@@ -14517,10 +14812,10 @@ class Server:
                     chat = (q.get("chat") or [""])[0]
                     name = Path((q.get("name") or ["attachment"])[0]).name[:120] or "attachment"
                     try:
-                        uid = save_upload(chat, data, self.headers.get("Content-Type") or "")
+                        uid = save_upload(chat, data, self.headers.get("Content-Type") or "", name)
                     except ValueError as e:
                         return self._json({"error": str(e)}, 400)
-                    return self._json({"id": uid, "name": name, "kind": "pdf" if uid.endswith(".pdf") else "image"})
+                    return self._json({"id": uid, "name": name, "kind": upload_kind(uid)})
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
@@ -14572,7 +14867,7 @@ class Server:
                         if path is None:
                             return self._json({"error": "attachment not found: upload it to this chat first"}, 400)
                         atts.append({"id": uid, "path": str(path), "name": str(a.get("name") or uid)[:120],
-                                     "kind": "pdf" if path.suffix == ".pdf" else "image"})
+                                     "kind": upload_kind(path.name)})
                     refs = [r for r in (body.get("refs") or []) if isinstance(r, dict)][:6] \
                         if isinstance(body.get("refs"), list) else []
                     server.chats.ask(run, question[:4000], mode, atts, refs, keep_going=bool(body.get("keep_going")))

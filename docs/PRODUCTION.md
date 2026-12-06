@@ -275,6 +275,15 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
   produces `data["charts"]`; non-CSV text rejected.
 - **Verify.** Screenshot: a boost-vs-RPM chart and a stats answer from a sample log; attach chip shows CSV.
 - **Done when.** Tests pass, screenshots sent, pushed, ticked.
+- **Built (2026-12-06, ported from `wip/T6.2-data` onto V4.28).** `read_table` (delimiter sniffed by the data rows'
+  width so VCDS title lines are skipped; BOM; binary refused), `table_preview`, `_col` (exact, case-insensitive,
+  unique partial), `_mask` (`and` / `&&` / commas; `=` too), `data_tools(book, files)` → `log_stats`, `log_chart`
+  (tool errors go back to the model as text). CSV logs keep their number for the whole chat
+  (`ChatSession.data_files`, rebuilt when a saved chat is reopened), up to 4 per message; the v0.3 two-model check
+  is skipped when a chat has logs (it has no data tools). Answer badge "Datalog". UI: CSV chip, `chartHtml`
+  (inline SVG, nice ticks, up to 6 series, legend, hover guide with values), `tableHtml` (ready for T6.3).
+  The sandbox (`analyze`, `run_sandbox`, Settings → Tools → Analysis) from the same draft stays on `wip/T6.2-data`
+  for T6.3. Tests: `tests/test_data.py` (17).
 
 ### T6.3 Sandboxed Python `analyze` + Analysis setting
 - **Goal.** Owner ruling 2026-12-04: both "formulas only" and "formulas + sandboxed Python", chosen in one

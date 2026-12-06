@@ -656,3 +656,19 @@ body.dens-compact .msgs{gap:8px}body.dens-compact .msgs .work,body.dens-compact 
 .calcs{margin:10px 0 4px;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
 .calcs summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--mute)}
 .calcs pre{font:12px/1.45 'JetBrains Mono',monospace;white-space:pre-wrap;margin:8px 0 0;padding:8px;background:var(--bg2,rgba(0,0,0,.03));border-radius:6px}
+/* Stage 6 (T6.2): charts and tables from the user's data */
+.chart{max-width:760px;margin:10px 0 4px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--panel)}
+.chart figcaption{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;font-size:13px;margin-bottom:4px}
+.chart figcaption span{color:var(--mute);font-size:12px}
+.chw{position:relative}
+.chsvg{display:block;width:100%;height:auto;font:11px 'JetBrains Mono',monospace;fill:var(--mute)}
+.chsvg .cg{stroke:var(--line);stroke-width:1;opacity:.6}.chsvg .ca{stroke:var(--mute);stroke-width:1}.chsvg .cl{fill:var(--ink);font-weight:600}
+.chsvg .chv{stroke:var(--mute);stroke-dasharray:3 3}
+.chtip{position:absolute;top:6px;display:flex;flex-direction:column;gap:2px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);font:12px 'JetBrains Mono',monospace;pointer-events:none;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+.chtip span,.chl span{display:flex;align-items:center;gap:6px}
+.chtip i,.chl i{width:10px;height:3px;border-radius:2px;display:inline-block}
+.chl{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--mute);margin-top:2px}
+.dtab{margin:10px 0 4px;overflow:auto;max-height:320px;border:1px solid var(--line);border-radius:8px}
+.dtab table{border-collapse:collapse;font:12px 'JetBrains Mono',monospace;width:100%}
+.dtab th,.dtab td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:left}
+.dtab th{position:sticky;top:0;background:var(--panel2)}
