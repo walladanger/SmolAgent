@@ -822,6 +822,17 @@ first) the `search` tool now:
   pages from other areas it left out;
 - shows the area in the tool timeline ("8 hits · engine bay, front").
 
+**Keyword tags as a second layer (T10b.0b, owner 2026-12-06, "option 1": one main tag per page, plus extras).**
+- The repair group and titles still decide a page's main system and zone. Only where they leave a blank do words
+  in the page's own clean text fill it: the system only when the page prints no repair group (an unknown group is
+  flagged, never guessed); the zone from the zone words in the text (two or more hits, a clear winner), else the
+  keyword system's usual zone. `pages.filled_by` says which fields the keywords set.
+- Up to two extra systems per page (`pages.systems_extra`, each at least half the score of the strongest), e.g.
+  the radiator page also covers Body (bumper, lock carrier). Search's `systems` filter and the search tool match
+  them; they never change the main tag, the zone or the picture picker. Hits show them as "also Body".
+- Owner edits (`cat_by='owner'`) win over both; `CATALOGUE_VERSION` 2 re-runs the rules pass on start-up, so
+  existing libraries get the layer without re-importing.
+
 **Steps (router, T10b.1–T10b.5).**
 1. **Decision schema** (structured output; every field with a probability): `system` (set, the same tags as
    `CAR_SYSTEMS`), `area` (choice), `type` (spec look-up · how-to · where-is · diagnosis · off-manual /
@@ -1017,3 +1028,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-06 | 2 | (this commit) | Owner: Stage 2 bake-off (T2.1–T2.3) is the next project, ahead of T6.2 and Stage 9. |
 | 2026-12-06 | 12 | (this commit) | Owner: drafts run on GPU only, sharing a card with a main model; bake-off reports VRAM left over per card. |
 | 2026-12-06 | 10b | (this commit) | Owner chose catalogue v2 as the base (T10b.0a): merged `V4.20-Catalogue-rules-0bc36`; T10b.0's `page_tags` tagging and system filter taken out; its search extras rebuilt on the catalogue's zones and systems (area from the search words or the question, follow-ups inherit it, engine bay + front as neighbours, `zone`/`system` arguments, relax when nothing matches, "left out" line, area in the tool timeline). Owner check: on his manuals, ask a radiator how-to and a follow-up ("what torque for that one?"); no rear-lid page or figure, timeline reads "N hits · engine bay, front". |
+| 2026-12-06 | 10b | (this commit) | Owner, option 1: keyword tags as a second layer under catalogue v2 (T10b.0b): page-text keywords fill a blank system (no repair group printed) or zone, marked `filled_by`; up to two extra systems per page that search matches ("also Body"); rules, titles and owner edits always win; catalogue version 2 re-runs on start-up. Owner check: Library → after start-up re-catalogue, pages without a "Rep. Gr." header carry a system and zone; a radiator search still never shows a rear-lid page. |

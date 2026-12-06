@@ -1229,6 +1229,7 @@ class Hit:
     citation: str = ""  # how to cite it: (File.pdf, p.N), (Diagnostic data: VAG fault codes), ...
     system: str = ""  # catalogue v2: the page's system (Rep. gr.) and zone on the car
     zone: str = ""
+    systems_extra: list = field(default_factory=list)  # other systems the page covers (keyword layer, T10b.0b)
 
 
 @dataclass
@@ -1837,11 +1838,16 @@ class Library:
             system, default_zone = systems.get(rg, (None, None)) if rg is not None else (None, None)
             sec_id, chain = section_of(pg)
             zone, side = zone_for(chain + [title], default_zone)
-            area[pg] = (sec_id, system, zone, side)
             cl = clean_lines(lines[pg], noise, title)
+            ctext = clean_text(cl)
+            system, zone, extras, filled = keyword_fill(system, zone, ctext or text, " ".join(chain + [title]),
+                                                        group_printed=rg is not None)
+            area[pg] = (sec_id, system, zone, side)
             conn.execute("UPDATE pages SET rep_gr=?, system=?, zone=?, side=?, clean_json=?, clean_text=?, "
-                         "cat_by='rules', cat_state='ok' WHERE source_id=? AND page=? AND COALESCE(cat_by,'')!='owner'",
-                         (rg, system, zone, side, json.dumps(cl), clean_text(cl), sid, pg))
+                         "systems_extra=?, filled_by=?, cat_by='rules', cat_state='ok' "
+                         "WHERE source_id=? AND page=? AND COALESCE(cat_by,'')!='owner'",
+                         (rg, system, zone, side, json.dumps(cl), ctext, json.dumps(extras) if extras else None,
+                          ",".join(filled) or None, sid, pg))
             proc = conn.execute("SELECT id FROM procedures WHERE source_id=? AND page_from<=? AND page_to>=? "
                                 "ORDER BY page_from DESC, id LIMIT 1", (sid, pg, pg)).fetchone()
             conn.execute("UPDATE figures SET section_id=?, procedure_id=?, system=?, zone=?, side=?, "
@@ -2123,7 +2129,7 @@ class Library:
                 part = ids[i:i + 500]
                 for r in self._sdb.execute(
                         "SELECT c.id, c.source_id, c.page, c.kind, c.text, c.segment_id, s.key, s.title, s.tier, "
-                        "o.name, c.ref, p.system, p.zone FROM chunks c JOIN sources s ON s.id=c.source_id "
+                        "o.name, c.ref, p.system, p.zone, p.systems_extra FROM chunks c JOIN sources s ON s.id=c.source_id "
                         "LEFT JOIN owners o ON o.id=s.owner_id LEFT JOIN pages p ON p.source_id=c.source_id AND "
                         f"p.page=c.page WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
                     rows[r[0]] = r
@@ -2150,8 +2156,8 @@ class Library:
                 continue
             if tiers and r[8] not in tiers:
                 continue
-            if systems and r[11] not in systems:
-                continue
+            if systems and r[11] not in systems and not set(systems) & set(json.loads(r[13] or "[]")):
+                continue  # an extra system (keyword layer) counts as a match too
             if zones and r[12] not in zones:
                 continue
             if vehicle:
@@ -2170,7 +2176,7 @@ class Library:
                 ranked.sort(key=lambda rs: 1 if rs[0][12] and rs[0][12] not in want else 0)
         hits = []
         for rank, (r, sc) in enumerate(ranked[:k], 1):
-            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref, system, zone = r
+            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref, system, zone, extra = r
             if page is not None:
                 ev, cite = f"pg:{sid}:{page}", f"({key}, p.{page})"
             elif ref:
@@ -2180,7 +2186,7 @@ class Library:
             hits.append(Hit(rank, key, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc,
                             evidence_id=ev, source_title=title or key, tier=tier, owner=owner or "",
                             attribution=f"{owner}" if owner else "", citation=cite, system=system or "",
-                            zone=zone or ""))
+                            zone=zone or "", systems_extra=json.loads(extra or "[]")))
         return hits
 
     # -- lookups ----------------------------------------------------------
@@ -2659,7 +2665,7 @@ CREATE TABLE IF NOT EXISTS catalogue_flags(
 _CATALOGUE_COLUMNS = {
     "pages": {"rep_gr": "INTEGER", "system": "TEXT", "zone": "TEXT", "side": "TEXT", "kinds_json": "TEXT",
               "summary": "TEXT", "clean_json": "TEXT", "clean_text": "TEXT", "svg_sha": "TEXT", "cat_by": "TEXT",
-              "cat_state": "TEXT"},
+              "cat_state": "TEXT", "systems_extra": "TEXT", "filled_by": "TEXT"},
     "figures": {"section_id": "INTEGER", "procedure_id": "INTEGER", "system": "TEXT", "zone": "TEXT", "side": "TEXT",
                 "view": "TEXT", "description": "TEXT", "svg_sha": "TEXT", "cat_by": "TEXT", "cat_state": "TEXT"},
 }
@@ -3079,6 +3085,154 @@ def zone_for(titles: list[str], default_zone: str | None) -> tuple[str | None, s
     return (zone or default_zone, side)
 
 
+# ---- keyword tags: the second layer (Stage 10b, T10b.0b, owner 2026-12-06 "option 1") ----
+# The repair group and titles above decide a page's system and zone. Only where they leave a blank do words in the
+# page's own text fill it (pages.filled_by says which); a page that also covers other systems gets up to two of them
+# as extras (pages.systems_extra), which search can match but which never change the page's main tag or the
+# picture picker. Owner edits and the vision pass win over both.
+KEYWORD_TAGS_VERSION = 1
+
+# keyword system -> (name as the catalogue writes it, default zone, words)
+KEYWORD_SYSTEMS: dict[str, tuple[str, str | None, tuple[str, ...]]] = {
+    "engine": ("Engine mechanical", "engine_bay", (
+        "cylinder head", "cylinder block", "engine block", "crankshaft", "camshaft", "timing chain", "timing belt",
+        "chain tensioner", "ribbed belt", "poly v-belt", "valve cover", "cylinder head cover", "piston",
+        "connecting rod", "balance shaft", "engine mount", "engine support", "tappet", "rocker arm", "valve timing",
+        "sealing flange")),
+    "lubrication": ("Lubrication", "engine_bay", (
+        "oil pump", "oil filter", "oil pan", "oil sump", "oil cooler", "oil pressure", "engine oil", "oil level",
+        "oil drain plug", "oil separator", "crankcase ventilation")),
+    "cooling": ("Cooling system", "engine_bay", (
+        "radiator", "coolant", "coolant pump", "water pump", "thermostat", "coolant hose", "expansion tank",
+        "coolant reservoir", "radiator fan", "cooling fan", "fan shroud", "coolant temperature", "antifreeze",
+        "cooling system")),
+    "fuel": ("Fuel supply", None, (
+        "fuel pump", "fuel tank", "fuel filter", "fuel rail", "injector", "injection valve", "high-pressure pump",
+        "high pressure pump", "fuel pressure", "fuel line", "fuel supply", "activated charcoal", "filler neck")),
+    "intake": ("Turbocharging", "engine_bay", (
+        "turbocharger", "turbo", "intercooler", "charge air", "charge pressure", "wastegate", "boost pressure",
+        "intake manifold", "air filter", "air cleaner", "throttle valve", "throttle body", "mass air flow",
+        "air mass meter", "diverter valve", "recirculating air valve")),
+    "exhaust": ("Exhaust", "underbody", (
+        "exhaust", "catalytic converter", "catalyst", "muffler", "silencer", "downpipe", "exhaust manifold",
+        "oxygen sensor", "lambda probe", "lambda sensor", "exhaust gas recirculation", "particulate filter")),
+    "starting_charging": ("Starter and generator", "engine_bay", (
+        "starter", "alternator", "generator", "battery", "voltage regulator", "battery terminal")),
+    "ignition": ("Ignition", "engine_bay", ("spark plug", "ignition coil", "glow plug", "knock sensor")),
+    "clutch": ("Clutch", "engine_bay", (
+        "clutch", "pressure plate", "clutch disc", "release bearing", "clutch slave cylinder",
+        "clutch master cylinder", "dual-mass flywheel", "dual mass flywheel", "flywheel")),
+    "transmission": ("Gearbox", "engine_bay", (
+        "gearbox", "transmission", "dsg", "dual clutch", "selector lever", "gear selector", "shift mechanism",
+        "selector mechanism", "mechatronic", "final drive", "differential", "atf", "gear oil", "selector cable")),
+    "driveshafts": ("Drive shafts", "wheel", (
+        "drive shaft", "driveshaft", "drive axle", "cv joint", "constant velocity joint", "propshaft", "prop shaft",
+        "joint boot")),
+    "suspension": ("Suspension", "wheel", (
+        "shock absorber", "suspension strut", "strut", "coil spring", "control arm", "wishbone", "ball joint",
+        "anti-roll bar", "stabilizer bar", "stabiliser bar", "subframe", "wheel bearing", "wheel hub",
+        "coupling rod", "trailing arm", "transverse link", "wheel alignment", "camber")),
+    "wheels": ("Wheels and tyres", "wheel", (
+        "wheel bolt", "tyre", "tire", "tyre pressure", "tire pressure", "rim", "spare wheel", "wheel change")),
+    "brakes": ("Brakes mechanical", "wheel", (
+        "brake", "brakes", "caliper", "brake pad", "brake pads", "brake disc", "brake rotor", "brake fluid",
+        "brake booster", "brake servo", "abs", "handbrake", "parking brake", "brake line", "brake hose",
+        "brake carrier", "bleeding")),
+    "steering": ("Steering", "engine_bay", (
+        "steering", "tie rod", "track rod", "steering rack", "steering gear", "steering column", "steering wheel",
+        "power steering")),
+    "body": ("Body", None, (
+        "bumper", "bonnet", "hood", "fender", "wing", "lock carrier", "grille", "radiator grille", "door",
+        "tailgate", "trunk lid", "boot lid", "rear lid", "luggage compartment lid", "sunroof", "exterior mirror",
+        "windscreen", "windshield", "window regulator", "sill", "wheel housing liner", "underbody", "noise insulation",
+        "sealing strip", "door lock", "spoiler", "hinge")),
+    "interior": ("Interior trim", "cabin", (
+        "seat", "seats", "trim panel", "interior trim", "dash panel", "dashboard", "centre console", "center console",
+        "headliner", "roof trim", "carpet", "glove box", "glove compartment", "airbag", "seat belt", "door trim",
+        "pillar trim", "cup holder", "sun visor")),
+    "hvac": ("Heating and air conditioning", None, (
+        "air conditioning", "a/c compressor", "air conditioner compressor", "refrigerant", "refrigerant circuit",
+        "condenser", "evaporator", "heater core", "heat exchanger", "fresh air blower", "blower", "climatronic",
+        "dust and pollen filter", "pollen filter", "heater")),
+    "electrical": ("Wiring", None, (
+        "fuse", "relay", "wiring harness", "control unit", "headlight", "headlamp", "tail light", "tail lamp",
+        "bulb", "wiper", "horn", "instrument cluster", "can bus", "earth connection", "ground connection",
+        "current flow diagram")),
+    "diagnostics": ("Self-diagnosis", None, (
+        "fault code", "dtc", "vehicle diagnostic tester", "diagnostic tester", "guided fault finding",
+        "self-diagnosis", "readiness code", "measured value")),
+}
+# words inside another system's phrases that would mislead on their own ("brake" in "brake light")
+_KEYWORD_NOT = {"brakes": ("brake light", "brake lights", "brake light switch"),
+                "cooling": ("charge air cooler", "oil cooler", "egr cooler"),
+                "body": ("door contact switch",)}
+KEYWORD_MIN_SCORE = 3  # word hits on a page before a keyword system counts (a passing mention isn't a topic)
+KEYWORD_EXTRA_SHARE = 0.5  # an extra system needs at least half the score of the page's strongest one
+KEYWORD_MAX_EXTRAS = 2
+
+
+def _kw_re(words: tuple[str, ...]) -> re.Pattern:
+    alts = sorted({w.lower() for w in words}, key=len, reverse=True)
+    return re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in alts) + r")(?![a-z0-9])")
+
+
+_KW_RES = {tag: _kw_re(words) for tag, (_n, _z, words) in KEYWORD_SYSTEMS.items()}
+_KW_NOT_RES = {tag: _kw_re(words) for tag, words in _KEYWORD_NOT.items()}
+
+
+def keyword_systems(text: str, titles: str = "") -> list[tuple[str, float]]:
+    """Keyword systems a page is about, strongest first: [(catalogue name, score)]. Body-text words count 1 each
+    (at most 6 per system), title words 3. Only systems scoring KEYWORD_MIN_SCORE or more."""
+    text, titles = (text or "").lower(), (titles or "").lower()
+    out = []
+    for tag, rx in _KW_RES.items():
+        nx = _KW_NOT_RES.get(tag)
+        t, ti = (nx.sub(" ", text), nx.sub(" ", titles)) if nx else (text, titles)
+        score = min(len(rx.findall(t)), 6) + 3 * min(len(rx.findall(ti)), 2)
+        if score >= KEYWORD_MIN_SCORE:
+            out.append((KEYWORD_SYSTEMS[tag][0], float(score)))
+    return sorted(out, key=lambda kv: -kv[1])
+
+
+def keyword_zone(text: str) -> str | None:
+    """The zone the page's text points to most: the zone words (ZONE_WORDS) counted over the text; at least two
+    hits and more than any other zone, else None."""
+    counts = {}
+    for rx, z in ZONE_WORDS:
+        n = len(rx.findall(text or ""))
+        if n:
+            counts[z] = counts.get(z, 0) + n
+    if not counts:
+        return None
+    ranked = sorted(counts.items(), key=lambda kv: -kv[1])
+    if ranked[0][1] < 2 or (len(ranked) > 1 and ranked[1][1] == ranked[0][1]):
+        return None
+    return ranked[0][0]
+
+
+def keyword_fill(system: str | None, zone: str | None, text: str, titles: str = "",
+                 group_printed: bool = False) -> tuple[str | None, str | None, list[str], list[str]]:
+    """The second layer for one page: (system, zone, extras, filled). `system` and `zone` from the rules pass are
+    kept; a blank system is filled from the keywords only when the page prints no repair group (an unknown group
+    is flagged, never guessed); a blank zone from the zone words in the text, else the keyword system's usual zone.
+    `extras`: up to two more keyword systems the page covers; `filled`: which fields the keywords set."""
+    found = keyword_systems(text, titles)
+    filled: list[str] = []
+    if not system and not group_printed and found:
+        system = found[0][0]
+        filled.append("system")
+    if not zone:
+        z = keyword_zone(f"{titles}\n{text}")
+        if z is None and "system" in filled:
+            z = next((dz for _t, (n, dz, _w) in KEYWORD_SYSTEMS.items() if n == system), None)
+        if z:
+            zone = z
+            filled.append("zone")
+    top = found[0][1] if found else 0
+    extras = [n for n, sc in found if n != system and sc >= KEYWORD_EXTRA_SHARE * top][:KEYWORD_MAX_EXTRAS]
+    return system, zone, extras, filled
+
+
 NOISE_MIN_SHARE = 0.30  # a running line: same text (digits ignored) at the same height on >= 30 % of the pages
 NOISE_MIN_PAGES = 3
 NOISE_BAND = 0.08  # ... and inside the top or bottom 8 % of the manual's text area (headers, footers, page numbers)
@@ -3155,7 +3309,7 @@ def normalise_part(name: str) -> str:
     return " ".join(words)
 
 
-CATALOGUE_VERSION = 1  # bump when the rules pass changes: start-up re-catalogues every manual from the store
+CATALOGUE_VERSION = 2  # 2: keyword tags as a second layer (T10b.0b). bump when the rules pass changes: start-up re-catalogues every manual from the store
 
 
 def _page_ranges(pages: list[int]) -> str:
@@ -3678,13 +3832,18 @@ def question_area(library, questions: list[str]) -> dict | None:
     return None
 
 
-def _match_area(h, zones: set[str], systems: set[str]) -> bool | None:
-    """True when a hit is in the wanted area, False when it is in another, None when its page has no area."""
+def _match_area(h, zones: set[str], systems: set[str], also: set[str] = frozenset()) -> bool | None:
+    """True when a hit is in the wanted area, False when it is in another, None when its page has no area. A page
+    whose main system or one of its extra systems is in `systems` matches; so does one in `also` (the system of
+    the part the search names) whatever its zone."""
     hz, hs = getattr(h, "zone", "") or "", getattr(h, "system", "") or ""
+    mine = {hs} | set(getattr(h, "systems_extra", None) or [])
+    if also and mine & also:
+        return True
     if systems:
-        if not hs:
+        if not hs and not mine - {""}:
             return None
-        if hs not in systems:
+        if not mine & systems:
             return False
     if zones:
         if not hz:
@@ -3740,6 +3899,7 @@ class SearchManualsTool(Tool):
         everything = str(zone or "").strip().lower() in ("all", "any", "*")
         systems = self._systems(system)
         zones: set[str] = set()
+        also: set[str] = set()
         why = "as asked"
         if not everything and zone and str(zone).strip().lower().replace(" ", "_") in CAR_ZONES:
             zones = {str(zone).strip().lower().replace(" ", "_")}
@@ -3750,12 +3910,13 @@ class SearchManualsTool(Tool):
                 area, why = question_area(self.library, questions), "from the question"
             if area:
                 zones = {area["zone"], *NEIGHBOUR_ZONES.get(area["zone"], ())}
+                also = {area["system"]} if area.get("system") else set()
         if not (zones or systems):
             hits = self.library.search(query, k=k)
             hidden, relaxed = 0, False
         else:
             pool = list(self.library.search(query, k=max(3 * k, 24)))
-            verdict = [_match_area(h, zones, systems) for h in pool]
+            verdict = [_match_area(h, zones, systems, also) for h in pool]
             if any(v is True for v in verdict):
                 keep = [h for h, v in zip(pool, verdict) if v is not False]
                 hidden, relaxed = sum(1 for v in verdict if v is False), False
@@ -3774,9 +3935,15 @@ class SearchManualsTool(Tool):
                 hits, hidden, relaxed = pool[:k], 0, True
         if not hits:
             return f'No matches for "{query}".'
+        def area_tag(h) -> str:
+            parts = [x for x in (h.system, h.zone) if x]
+            extra = getattr(h, "systems_extra", None) or []
+            if extra:
+                parts.append("also " + ", ".join(extra))
+            return f" [{' · '.join(parts)}]" if parts else ""
+
         lines = [f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}]"
-                 + (f" [{' · '.join(x for x in (h.system, h.zone) if x)}]" if h.system or h.zone else "")
-                 + f" {h.snippet}" for h in hits]
+                 + area_tag(h) + f" {h.snippet}" for h in hits]
         wanted = ", ".join(sorted(systems) + [zone_label(z) for z in sorted(zones)])
         if relaxed:
             lines.append(f"(Nothing matched in {wanted}, so every area of the car is shown.)")
