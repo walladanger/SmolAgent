@@ -120,6 +120,14 @@ and text, follows the current run live, and exports what it shows as Markdown, P
 text or JSON Lines. API keys, saved keys and the interface token are redacted before anything is written:
 they never reach a log or an export.
 
+## Quick start (Windows, from source)
+
+Double-click **`Start SmolAgent.bat`**. The first run finds or installs Python 3.12 (winget), makes the app's own
+environment in `.venv`, installs the packages, warms up once and puts a SmolAgent shortcut on the desktop; later
+runs start straight away and only reinstall packages when `requirements.txt` changes. Problems: see
+`launcher.log`, or run `Start SmolAgent.bat --console` to keep the console open.
+**`Start SmolAgent with Windows.bat`** turns starting at Windows log-in on or off.
+
 ## Run from source
 
 Python 3.12.
