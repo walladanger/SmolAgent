@@ -379,6 +379,7 @@ body.pointing .chrow .cxw{display:none}
 .prow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:8px 0;border-top:1px solid var(--line);font-size:14px;font-variant-numeric:tabular-nums}
 .prow:first-child{border-top:0}.prow>b{min-width:220px}.prow .bar{max-width:180px}
 .pm{color:var(--mute);font-size:13px;margin:6px 0}.pbad{color:var(--bad,#b42318);font-weight:600;margin:8px 0}.phot{color:var(--bad,#b42318);font-weight:600}
+.pgood{color:var(--ok,#1e7a46);font-weight:600}.bcard{width:100%;border-collapse:collapse;font-size:13px;margin:6px 0}.bcard th,.bcard td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}.bcard thead th{font-weight:600}.bcard tbody th{font-weight:400;color:var(--mute)}
 .pchk{display:flex;flex-wrap:wrap;gap:8px 16px}
 #pChart,#pRunChart{width:100%;display:block;margin-top:8px}
 .plog{max-height:220px;overflow:auto;background:var(--panel2);border-radius:8px;padding:8px 10px;font:12px/1.45 var(--mono,ui-monospace,monospace);white-space:pre-wrap;margin:8px 0 0}
