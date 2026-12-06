@@ -3641,13 +3641,75 @@ READ_PAGE_MAX_CHARS = 6000
 TRUNCATED_MARK = "\n[…truncated]"
 
 
+# Search keeps to one area of the car (Stage 10b, T10b.0a, owner 2026-12-06), on the catalogue's zones and systems:
+# the area the search words name, else the area of the user's question (follow-ups inherit it). Pages with no area
+# are always kept; when nothing in the area matches, every area is shown and the result says so.
+NEIGHBOUR_ZONES = {"engine_bay": ("front",), "front": ("engine_bay",)}  # radiator jobs pass the lock carrier
+
+
+def zone_label(zone: str) -> str:
+    return (zone or "").replace("_", " ")
+
+
+def text_area(library, text: str) -> dict | None:
+    """The car area a search or question is about: a catalogued part it names (system and zone), else a zone
+    word ("radiator", "rear lid", "bonnet"). {"system", "zone", "part"} or None."""
+    text = (text or "")[:2000]
+    if not text.strip():
+        return None
+    got = None
+    try:
+        got = area_for(library, text)
+    except Exception:  # a stand-in library without the catalogue
+        got = None
+    if got and got.get("zone"):
+        return {"system": got.get("system"), "zone": got["zone"], "part": got.get("part")}
+    zone, _side = zone_for([text], None)
+    return {"system": None, "zone": zone, "part": None} if zone else None
+
+
+def question_area(library, questions: list[str]) -> dict | None:
+    """The area of the newest user message that names one (newest first, at most 3): a follow-up such as "what
+    torque for that one?" keeps the area of the question before it."""
+    for q in (questions or [])[:3]:
+        got = text_area(library, q)
+        if got:
+            return got
+    return None
+
+
+def _match_area(h, zones: set[str], systems: set[str]) -> bool | None:
+    """True when a hit is in the wanted area, False when it is in another, None when its page has no area."""
+    hz, hs = getattr(h, "zone", "") or "", getattr(h, "system", "") or ""
+    if systems:
+        if not hs:
+            return None
+        if hs not in systems:
+            return False
+    if zones:
+        if not hz:
+            return None if not systems else True
+        return hz in zones
+    return True
+
+
 class SearchManualsTool(Tool):
     name = "search_manuals"
     description = ("Search the user's repair manuals. Returns numbered hits as: [n] (File.pdf, p.N) [text|diagram] "
-                   "[source tier · evidence id] snippet. Cite pages exactly as written there: (File.pdf, p.N).")
+                   "[source tier · evidence id] [system · zone] snippet. Cite pages exactly as written there: "
+                   "(File.pdf, p.N). Results keep to the area of the car the search words (or the question) are "
+                   "about; the last line says which and how many pages from other areas were left out. For a job "
+                   'step in another area, name it in the query or pass zone (e.g. "front" for the lock carrier on a '
+                   'radiator job); zone="all" shows every area.')
     inputs = {
         "query": {"type": "string", "description": "What to look for: part names, component codes, fault codes, synonyms."},
         "k": {"type": "integer", "description": "Max number of hits (default 8).", "nullable": True},
+        "zone": {"type": "string", "nullable": True, "description":
+                 "Area of the car to keep to: " + ", ".join(CAR_ZONES) + '; "all" for every area. Leave out to use '
+                 "the area the search words or the question name."},
+        "system": {"type": "string", "nullable": True, "description":
+                   'A repair-group system to keep to, as shown on hits (e.g. "Cooling system", "Body front"), or a '
+                   "repair group number."},
     }
     output_type = "string"
 
@@ -3655,13 +3717,74 @@ class SearchManualsTool(Tool):
         super().__init__()
         self.library = library
 
-    def forward(self, query: str, k: int | None = None) -> str:
-        hits = self.library.search(query, k=k or 8)
+    def _systems(self, system) -> set[str]:
+        if system is None or str(system).strip() == "":
+            return set()
+        out = set()
+        for raw in re.split(r"[,;/|]", str(system)):
+            w = raw.strip()
+            if not w or w.lower() in ("all", "any"):
+                continue
+            if w.isdigit() and int(w) in SYSTEM_SEED:
+                out.add(SYSTEM_SEED[int(w)][0])
+            else:
+                hit = next((n for n, _z in SYSTEM_SEED.values() if n.lower() == w.lower()), None)
+                out.add(hit or w)
+        return out
+
+    def forward(self, query: str, k: int | None = None, zone: str | None = None, system: str | None = None,
+                questions: list[str] | None = None) -> str:
+        """`questions`: the user's messages, newest first (the loop passes them); their area is used when the
+        search words name none."""
+        k = int(k or 8)
+        everything = str(zone or "").strip().lower() in ("all", "any", "*")
+        systems = self._systems(system)
+        zones: set[str] = set()
+        why = "as asked"
+        if not everything and zone and str(zone).strip().lower().replace(" ", "_") in CAR_ZONES:
+            zones = {str(zone).strip().lower().replace(" ", "_")}
+        elif not everything and not systems:
+            area = text_area(self.library, query)
+            why = "from the search words"
+            if area is None and questions:
+                area, why = question_area(self.library, questions), "from the question"
+            if area:
+                zones = {area["zone"], *NEIGHBOUR_ZONES.get(area["zone"], ())}
+        if not (zones or systems):
+            hits = self.library.search(query, k=k)
+            hidden, relaxed = 0, False
+        else:
+            pool = list(self.library.search(query, k=max(3 * k, 24)))
+            verdict = [_match_area(h, zones, systems) for h in pool]
+            if any(v is True for v in verdict):
+                keep = [h for h, v in zip(pool, verdict) if v is not False]
+                hidden, relaxed = sum(1 for v in verdict if v is False), False
+                if len(keep) < k:  # fill from the area itself (the pool is the top hits over every area)
+                    seen = {(h.file, h.page, h.evidence_id) for h in keep}
+                    try:
+                        more = self.library.search(query, k=k, zones=sorted(zones) or None,
+                                                   systems=sorted(systems) or None)
+                    except TypeError:
+                        more = []
+                    keep += [h for h in more if (h.file, h.page, h.evidence_id) not in seen]
+                hits = keep[:k]
+                for i, h in enumerate(hits, 1):
+                    h.rank = i
+            else:
+                hits, hidden, relaxed = pool[:k], 0, True
         if not hits:
             return f'No matches for "{query}".'
-        return "\n".join(f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}]"
-                         + (f" [{' · '.join(x for x in (h.system, h.zone) if x)}]" if h.system or h.zone else "")
-                         + f" {h.snippet}" for h in hits)
+        lines = [f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}]"
+                 + (f" [{' · '.join(x for x in (h.system, h.zone) if x)}]" if h.system or h.zone else "")
+                 + f" {h.snippet}" for h in hits]
+        wanted = ", ".join(sorted(systems) + [zone_label(z) for z in sorted(zones)])
+        if relaxed:
+            lines.append(f"(Nothing matched in {wanted}, so every area of the car is shown.)")
+        elif zones or systems:
+            lines.append(f"(Kept to area: {wanted}, {why}." + (
+                f" {hidden} page{'s' if hidden != 1 else ''} from other areas left out;" if hidden else "")
+                + ' zone="all" shows every area.)')
+        return "\n".join(lines)
 
 
 def _resolve_file(pc: dict[str, int], name: str) -> str | None:
@@ -5169,6 +5292,22 @@ class LoopContext:
     spills: dict[str, str] = field(default_factory=dict)
     read: set = field(default_factory=set)  # (file, page) opened during this answer
     calls: list[dict] = field(default_factory=list)  # every tool call: name, arguments, seconds, ok
+    questions: list[str] = field(default_factory=list)  # the user's messages, newest first (search keeps to their area)
+
+
+def user_questions(messages: list[dict], n: int = 3) -> list[str]:
+    """The text of the last `n` user messages, newest first."""
+    out = []
+    for m in reversed(messages or []):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            c = " ".join(str(p.get("text", "")) for p in c if isinstance(p, dict))
+        out.append(str(c or ""))
+        if len(out) >= n:
+            break
+    return out
 
 
 def tool_summary(name: str, text: str) -> str:
@@ -5177,7 +5316,8 @@ def tool_summary(name: str, text: str) -> str:
     base = name.split("__")[-1]
     if base in ("search", "search_manuals"):
         n = len(re.findall(r"(?m)^\[\d+\] ", text))
-        return f"{n} hit{'s' if n != 1 else ''}" if n else "no matches"
+        kept = re.search(r"\(Kept to area: (.+?), (?:from|as asked)", text)
+        return (f"{n} hit{'s' if n != 1 else ''}" + (f" · {kept.group(1)}" if kept else "")) if n else "no matches"
     first = text.strip().split("\n", 1)[0]
     if first.startswith(("No ", "Unknown tool", "The tool")):
         return _cut(first, 90)
@@ -5202,6 +5342,8 @@ def store_tools(library: "Library") -> list[AgentTool]:
     def wrap(t, name: str | None = None, aliases: tuple = (), refs: Callable[[dict], list[dict]] | None = None):
         def run(args: dict, ctx: LoopContext) -> ToolResult:
             clean = {k: v for k, v in args.items() if k in t.inputs}
+            if isinstance(t, SearchManualsTool):
+                clean["questions"] = list(getattr(ctx, "questions", None) or [])
             text = t.forward(**clean)
             return ToolResult(str(text), refs=refs(args) if refs else [])
         return AgentTool(name or t.name, t.description, _inputs_schema(t.inputs), run, aliases)
@@ -5330,7 +5472,7 @@ class OwnLoop:
         """`messages` is the conversation so far plus the new user message; it is extended in place with this
         turn's assistant and tool messages (the session keeps it)."""
         budget = budget or Budget()
-        ctx = LoopContext(stop=stop or threading.Event())
+        ctx = LoopContext(stop=stop or threading.Event(), questions=user_questions(messages))
         msgs = messages
         if self.system and not (msgs and msgs[0]["role"] == "system"):
             msgs.insert(0, {"role": "system", "content": self.system})
@@ -5762,7 +5904,7 @@ class StrandsLoop:
     def run(self, model: "ChatModel", messages: list[dict], budget: Budget | None = None,
             stop: threading.Event | None = None, tools_on: bool = True) -> Iterator[LoopEvent]:
         budget = budget or Budget()
-        ctx = LoopContext(stop=stop or threading.Event())
+        ctx = LoopContext(stop=stop or threading.Event(), questions=user_questions(messages))
         try:
             k = _strands_kit()
             smodel, native = strands_model(model, self.native)

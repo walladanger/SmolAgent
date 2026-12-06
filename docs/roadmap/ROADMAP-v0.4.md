@@ -18,7 +18,7 @@
 - [ ] Stage 8: Model profiles and the unlocked specialist prompt
 - [ ] Stage 9: Local engines and GPU placement: Ollama, llama.cpp or both; N models on M GPUs
 - [ ] Stage 10: Model panels: one model by default, "+" to add as many as fit
-- [ ] Stage 10b: Decision router: a small model decides where every question goes before anything runs (system tags + search filter built early, T10b.0)
+- [ ] Stage 10b: Decision router: a small model decides where every question goes before anything runs (area filter on catalogue v2 built early, T10b.0a)
 - [ ] Stage 11: The council: consensus mode for 2 to N models
 - [ ] Stage 12: Speed pass (measured by the stress test)
 - [ ] Stage 13: Acceptance on the owner's PC and v0.4.0 release
@@ -809,20 +809,18 @@ radiator question can't come back with a trunk-lid figure.
 rules acting on those outputs; small model first, hard cases escalated ("System One Auto"); escalation on tool
 failures; every decision recorded.
 
-**Built first (T10b.0, owner "just build", 2026-12-05).** Car-system and area tags on every manual page and a
-system filter on search, on rules, with no router model yet:
-- `CAR_SYSTEMS` (19 systems: engine, lubrication, cooling, fuel, intake, exhaust, starting_charging, ignition,
-  clutch, transmission, driveshafts, suspension, wheels, brakes, steering, body, interior, hvac, electrical,
-  diagnostics) with VW repair-group numbers and words; `CAR_AREAS` (engine bay, front, rear, trunk, underbody,
-  interior, doors, roof; used to rank, never to hide).
-- `page_tags` table (system/area, score, method `rule` · `vision` · `owner` · `router`). Rules run at import and
-  once on any store an older build wrote (`meta.tags_version`); re-tagging only replaces `rule` tags.
-- `Library.search(..., systems=)` keeps to pages tagged with one of the systems plus untagged pages; when none
-  match, it shows every system and says so (`SearchHits.relaxed`); `hidden` counts what was left out.
-- The `search` tool: `system` argument (names, labels or "all"); without it, the system the search words name,
-  else the system of the user's question (the loop passes it; follow-ups inherit it); a last line says what it
-  kept to and how many pages it left out; each hit shows its systems. Tool timeline: "8 hits · cooling".
-- Photo answers' candidate figures keep to the question's system too.
+**Built first (T10b.0 → T10b.0a, owner 2026-12-05 "just build", base chosen 2026-12-06).** The area filter runs on
+catalogue v2's tags (repair group → system, titles → zone and side, per page and figure); T10b.0's own keyword
+tagging (`page_tags`) was taken out so there is one set of tags. On top of the catalogue's search (question area
+first) the `search` tool now:
+- keeps to one area: the area the search words name (a catalogued part, else a zone word), else the area of the
+  user's question; follow-ups ("what torque for that one?") keep the last question's area. Engine bay and front
+  count as neighbours (a radiator job goes through the lock carrier); pages with no area are always kept;
+- takes `zone` (front, engine_bay, cabin, rear, underbody, roof, wheel, or "all") and `system` (a repair-group
+  system name or number) for a step in another area;
+- shows every area and says so when nothing in the area matches, and ends with the area it kept to and how many
+  pages from other areas it left out;
+- shows the area in the tool timeline ("8 hits · engine bay, front").
 
 **Steps (router, T10b.1–T10b.5).**
 1. **Decision schema** (structured output; every field with a probability): `system` (set, the same tags as
@@ -1018,3 +1016,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-06 | 9 | (this commit) | Owner: move Stage 9 (llama.cpp, engine pool, placement, admission control) ahead, right after T6.2; speculative decoding bake-off tracked as T9.7. |
 | 2026-12-06 | 2 | (this commit) | Owner: Stage 2 bake-off (T2.1–T2.3) is the next project, ahead of T6.2 and Stage 9. |
 | 2026-12-06 | 12 | (this commit) | Owner: drafts run on GPU only, sharing a card with a main model; bake-off reports VRAM left over per card. |
+| 2026-12-06 | 10b | (this commit) | Owner chose catalogue v2 as the base (T10b.0a): merged `V4.20-Catalogue-rules-0bc36`; T10b.0's `page_tags` tagging and system filter taken out; its search extras rebuilt on the catalogue's zones and systems (area from the search words or the question, follow-ups inherit it, engine bay + front as neighbours, `zone`/`system` arguments, relax when nothing matches, "left out" line, area in the tool timeline). Owner check: on his manuals, ask a radiator how-to and a follow-up ("what torque for that one?"); no rear-lid page or figure, timeline reads "N hits · engine bay, front". |
