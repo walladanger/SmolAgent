@@ -125,6 +125,7 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 - [x] Stage 3 live answers + owner UI review + monitor (76076bb … 834a8a8; V4.9–V4.15) → [w] OC-3
 - [x] Stage 4 Markdown answers, step cards on demand, job help, diagrams, job sheets (V4.16, e7e4c) → [w] OC-4
 - [x] Stage 5 vision tools, marks, image budget, phone QR (V4.17, b9698) → [w] OC-5
+- [x] Catalogue v2 part 1: repair group / system / zone per page and figure, clean text, vector SVG pages and figure traces, catalogue-based picture picker (never another area of the car), search by area + `systems`/`zones` filters, `catalogue` tool (V4.20, 2026-12-05; owner-directed from the radiator/trunk report; spec `docs/superpowers/specs/2026-12-04-catalogue-v2-evidence-design.md`). Overlaps T10b.0 below (system tags + system filter): owner to confirm whether T10b.0 is covered → [w] owner run on his manuals
 
 ### Stage 2 (bake-off, needs the owner's PC) — NEXT PROJECT (owner, 2026-12-06): ahead of T6.2 and Stage 9. T2.2 can be built without the PC; T2.1 needs the manuals from the owner's PC; T2.3 runs on it.
 - [ ] T2.1 Check set v1 (manual set) drafted from the owner's manuals, answer keys confirmed by him

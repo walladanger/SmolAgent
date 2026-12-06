@@ -1227,6 +1227,8 @@ class Hit:
     cue_ms: int | None = None
     attribution: str = ""
     citation: str = ""  # how to cite it: (File.pdf, p.N), (Diagnostic data: VAG fault codes), ...
+    system: str = ""  # catalogue v2: the page's system (Rep. gr.) and zone on the car
+    zone: str = ""
 
 
 @dataclass
@@ -1730,6 +1732,9 @@ class Library:
                                for c in imp.chunks]
                 self._insert_chunks(conn, sid, imp.chunks, embs, section_ids)
                 self._write_extras(conn, sid, imp, sec_ids, page_sec)
+                self._catalogue_source(conn, sid)
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('catalogue_version', ?)",
+                             (str(CATALOGUE_VERSION),))  # older manuals still show as stale (pages.cat_state)
                 for f in rows:
                     conn.execute("INSERT INTO fitments(target, target_id, make, model, model_code, year_from, "
                                  "year_to, engine, gearbox, market) VALUES('source',?,?,?,?,?,?,?,?,?)",
@@ -1751,26 +1756,34 @@ class Library:
             ex = imp.extras[pg]
             if not ex:
                 continue
-            conn.execute("UPDATE pages SET render_sha=?, title=?, meta_json=?, lines_json=? WHERE source_id=? AND page=?",
-                         (ex["render"], ex["title"], json.dumps(ex["meta"]), json.dumps(ex["lines"]), sid, pg))
+            conn.execute("UPDATE pages SET render_sha=?, title=?, meta_json=?, lines_json=?, svg_sha=? "
+                         "WHERE source_id=? AND page=?",
+                         (ex["render"], ex["title"], json.dumps(ex["meta"]), json.dumps(ex["lines"]), ex.get("svg"),
+                          sid, pg))
             fig_ids = []
+            traces = ex.get("traces") or [None] * len(ex["figures"])
             for i, (f, crop) in enumerate(zip(ex["figures"], ex["crops"])):
                 fig_ids.append(conn.execute(
-                    "INSERT INTO figures(source_id, page, idx, x, y, w, h, code, crop_sha, title) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (sid, pg, i, f.x, f.y, f.w, f.h, f.code, crop, ex["title"])).lastrowid)
+                    "INSERT INTO figures(source_id, page, idx, x, y, w, h, code, crop_sha, title, svg_sha) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, pg, i, f.x, f.y, f.w, f.h, f.code, crop, ex["title"], traces[i])).lastrowid)
             first_fig = fig_ids[0] if fig_ids else None
+            fig_at = lambda y: (fig_ids[figure_for_y(ex["figures"], y)]  # noqa: E731  (the figure a line belongs to)
+                                if fig_ids and y is not None else first_fig)
+            item_fig: dict[str, int | None] = {}
             for li in ex["legend"]:
                 code = (_PART_CODE_RE.search(li.name) or [None, None])[1]
+                item_fig.setdefault(str(li.n), fig_at(getattr(li, "y", None)))
                 conn.execute("INSERT INTO legend_items(source_id, page, figure_id, item, part, part_code, lines, "
                              "notes_json, torque_nm) VALUES(?,?,?,?,?,?,?,?,?)",
-                             (sid, pg, first_fig, str(li.n), li.name, code, "\n".join(li.notes), json.dumps(li.notes),
-                              li.torque_nm))
+                             (sid, pg, fig_at(getattr(li, "y", None)), str(li.n), li.name, code, "\n".join(li.notes),
+                              json.dumps(li.notes), li.torque_nm))
             for s in ex["specs"]:
                 conn.execute("INSERT INTO specs(source_id, page, section_id, figure_id, item, part, part_code, value, "
                              "value_num, unit, notes, method, checked) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                             (sid, pg, sec_of(pg), first_fig if s["method"] == "legend" else None, s["item"], s["part"],
-                              s["part_code"], s["value"], s["value_num"], s["unit"], s["notes"], s["method"],
-                              s["checked"]))
+                             (sid, pg, sec_of(pg), item_fig.get(str(s["item"]), first_fig) if s["method"] == "legend"
+                              else None, s["item"], s["part"], s["part_code"], s["value"], s["value_num"], s["unit"],
+                              s["notes"], s["method"], s["checked"]))
             for i, t in enumerate(ex["tables"]):
                 x0, y0, x1, y1 = t["bbox"]
                 conn.execute("INSERT INTO tables_(source_id, page, idx, x, y, w, h, rows_json) VALUES(?,?,?,?,?,?,?,?)",
@@ -1784,10 +1797,246 @@ class Library:
                         (sid, sec_of(pg), title, pg, pg)).lastrowid
                 pid = procs[key]
                 conn.execute("UPDATE procedures SET page_to=? WHERE id=?", (pg, pid))
-                for text in ex["steps"]:
+                for text, y in zip(ex["steps"], step_lines_y(ex["steps"], ex["lines"])):
                     step_idx[pid] = step_idx.get(pid, 0) + 1
                     conn.execute("INSERT INTO steps(procedure_id, idx, text, page, figure_id, refs_json) VALUES(?,?,?,?,?,?)",
-                                 (pid, step_idx[pid], text, pg, first_fig, json.dumps(step_refs(text))))
+                                 (pid, step_idx[pid], text, pg, fig_at(y), json.dumps(step_refs(text))))
+
+    # -- catalogue (catalogue v2) -----------------------------------------
+
+    def _catalogue_source(self, conn: sqlite3.Connection, sid: int) -> int:
+        """The rules pass for one manual, from what the store holds (so it re-runs without the PDF): per page the
+        repair group, system, zone and side, clean lines and text; per figure its section, procedure and area;
+        parts and every mention; flags for pages with no repair group and for unknown groups. Owner-confirmed
+        rows (cat_by='owner') are left alone. Returns the number of pages catalogued."""
+        rows = conn.execute("SELECT page, text, COALESCE(title,''), lines_json FROM pages WHERE source_id=? "
+                            "ORDER BY page", (sid,)).fetchall()
+        lines = {pg: json.loads(lj) if lj else [] for pg, _t, _ti, lj in rows}
+        noise = noise_keys(lines)
+        systems = {g: (n, z) for g, n, z in conn.execute("SELECT rep_gr, name, default_zone FROM systems")}
+        secs = conn.execute("SELECT id, parent_id, level, title, page_from, page_to FROM sections WHERE source_id=?",
+                            (sid,)).fetchall()
+        by_id = {r[0]: r for r in secs}
+
+        def section_of(pg: int):
+            best = max((r for r in secs if (r[4] or 0) <= pg <= (r[5] or 0)), key=lambda r: (r[2], r[4]), default=None)
+            chain, r = [], best
+            while r is not None:
+                chain.insert(0, r[3])
+                r = by_id.get(r[1])
+            return (best[0] if best else None), chain
+
+        missing, unknown = [], set()
+        area: dict[int, tuple] = {}
+        for pg, text, title, _lj in rows:
+            rg = repair_group(text)
+            if rg is None:
+                missing.append(pg)
+            elif rg not in systems:
+                unknown.add(rg)
+            system, default_zone = systems.get(rg, (None, None)) if rg is not None else (None, None)
+            sec_id, chain = section_of(pg)
+            zone, side = zone_for(chain + [title], default_zone)
+            area[pg] = (sec_id, system, zone, side)
+            cl = clean_lines(lines[pg], noise, title)
+            conn.execute("UPDATE pages SET rep_gr=?, system=?, zone=?, side=?, clean_json=?, clean_text=?, "
+                         "cat_by='rules', cat_state='ok' WHERE source_id=? AND page=? AND COALESCE(cat_by,'')!='owner'",
+                         (rg, system, zone, side, json.dumps(cl), clean_text(cl), sid, pg))
+            proc = conn.execute("SELECT id FROM procedures WHERE source_id=? AND page_from<=? AND page_to>=? "
+                                "ORDER BY page_from DESC, id LIMIT 1", (sid, pg, pg)).fetchone()
+            conn.execute("UPDATE figures SET section_id=?, procedure_id=?, system=?, zone=?, side=?, "
+                         "cat_by=COALESCE(cat_by,'rules'), cat_state=COALESCE(cat_state,'ok') "
+                         "WHERE source_id=? AND page=? AND COALESCE(cat_by,'')!='owner'",
+                         (sec_id, proc[0] if proc else None, system, zone, side, sid, pg))
+        # parts and where they are mentioned: legend items, the steps on their page, specs
+        conn.execute("DELETE FROM part_mentions WHERE source_id=?", (sid,))
+        touched: set[int] = set()
+        page_parts: dict[int, list[tuple[str, int]]] = {}
+
+        def part_id(name: str, code: str | None) -> int:
+            conn.execute("INSERT OR IGNORE INTO parts(name, part_code) VALUES(?,?)", (name, code))
+            return conn.execute("SELECT id FROM parts WHERE name=?", (name,)).fetchone()[0]
+
+        for lid, pg, part, code in conn.execute("SELECT id, page, part, part_code FROM legend_items WHERE source_id=?",
+                                                (sid,)).fetchall():
+            name = normalise_part(part)
+            if not name:
+                continue
+            pid = part_id(name, code)
+            touched.add(pid)
+            page_parts.setdefault(pg, []).append((name, pid))
+            conn.execute("INSERT INTO part_mentions(part_id, target, target_id, source_id, page) VALUES(?,?,?,?,?)",
+                         (pid, "legend", lid, sid, pg))
+        for st_id, pg, text in conn.execute("SELECT st.id, st.page, st.text FROM steps st JOIN procedures pr "
+                                            "ON pr.id=st.procedure_id WHERE pr.source_id=?", (sid,)).fetchall():
+            norm = f" {normalise_part(text)} "
+            for name, pid in page_parts.get(pg, []):
+                if f" {name} " in norm:
+                    conn.execute("INSERT INTO part_mentions(part_id, target, target_id, source_id, page) "
+                                 "VALUES(?,?,?,?,?)", (pid, "step", st_id, sid, pg))
+        for sp_id, pg, part in conn.execute("SELECT id, page, part FROM specs WHERE source_id=?", (sid,)).fetchall():
+            r = conn.execute("SELECT id FROM parts WHERE name=?", (normalise_part(part or ""),)).fetchone()
+            if r:
+                conn.execute("INSERT INTO part_mentions(part_id, target, target_id, source_id, page) VALUES(?,?,?,?,?)",
+                             (r[0], "spec", sp_id, sid, pg))
+        for pid in touched:  # a part's area: where most of its mentions are
+            best = conn.execute(
+                "SELECT p.system, p.zone, p.side, COUNT(*) n FROM part_mentions m JOIN pages p "
+                "ON p.source_id=m.source_id AND p.page=m.page WHERE m.part_id=? AND p.zone IS NOT NULL "
+                "GROUP BY p.system, p.zone, p.side ORDER BY n DESC LIMIT 1", (pid,)).fetchone()
+            if best:
+                conn.execute("UPDATE parts SET system=?, zone=?, side=? WHERE id=?", (*best[:3], pid))
+        conn.execute("DELETE FROM catalogue_flags WHERE source_id=? AND state='open' AND reason LIKE 'rules:%'", (sid,))
+        if missing:
+            conn.execute("INSERT INTO catalogue_flags(target, target_id, reason, source_id) VALUES('source',?,?,?)",
+                         (sid, "rules: no repair group printed on pages " + _page_ranges(missing), sid))
+        for rg in sorted(unknown):
+            conn.execute("INSERT INTO catalogue_flags(target, target_id, reason, source_id) VALUES('source',?,?,?)",
+                         (sid, f"rules: repair group {rg} is not in the systems table (Settings → Library)", sid))
+        return len(rows)
+
+    def catalogue_outdated(self) -> bool:
+        """True when a manual's pages haven't been through the current rules pass (a store from before catalogue
+        v2, or new rules): start-up runs recatalogue() in the background then."""
+        with self._lock:
+            v = self._db.execute("SELECT value FROM meta WHERE key='catalogue_version'").fetchone()
+            stale = self._db.execute(
+                "SELECT 1 FROM pages p JOIN sources s ON s.id=p.source_id WHERE s.kind='manual' AND s.status='ok' "
+                "AND p.cat_state IS NULL LIMIT 1").fetchone()
+        return stale is not None or v is None or v[0] != str(CATALOGUE_VERSION)
+
+    def recatalogue(self, rel: str | None = None, on_progress: Callable[[int, int], None] | None = None) -> dict:
+        """Re-run the catalogue rules pass from the store (one manual or all), one transaction per manual. Page SVGs
+        and figure traces a store lacks are made when the PDF is still there; otherwise they're counted as skipped
+        and the JPEG renders stay. Returns {"manuals", "pages", "svg_skipped"}."""
+        conn = self._writer()
+        out = {"manuals": 0, "pages": 0, "svg_skipped": 0}
+        with self._write_lock:
+            srcs = conn.execute("SELECT id, key, origin FROM sources WHERE kind='manual' AND status='ok'"
+                                + (" AND key=?" if rel else "") + " ORDER BY key", ((rel,) if rel else ())).fetchall()
+            for n, (sid, _key, origin) in enumerate(srcs, 1):
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if not self._fill_vectors(conn, sid, origin):
+                        out["svg_skipped"] += 1
+                    out["pages"] += self._catalogue_source(conn, sid)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+                out["manuals"] += 1
+                if on_progress:
+                    on_progress(n, len(srcs))
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('catalogue_version', ?)",
+                         (str(CATALOGUE_VERSION),))
+        return out
+
+    def vector_path(self, file: str, page: int, figure: int | None = None) -> Path | None:
+        """The page's vector SVG (or, with `figure`, that figure's traced SVG) on disk; None when there is none."""
+        with self._lock:
+            if figure is None:
+                r = self._db.execute("SELECT p.svg_sha FROM pages p JOIN sources s ON s.id=p.source_id "
+                                     "WHERE s.key=? AND p.page=?", (file, page)).fetchone()
+            else:
+                r = self._db.execute("SELECT f.svg_sha FROM figures f JOIN sources s ON s.id=f.source_id "
+                                     "WHERE s.key=? AND f.page=? AND f.idx=?", (file, page, figure)).fetchone()
+        if not r or not r[0]:
+            return None
+        path = self.media._target("local", r[0], "svg")
+        return path if path.exists() else None
+
+    def vector_figures(self, file: str, page: int) -> list[int]:
+        """Indexes of the page's figures that have a traced SVG."""
+        with self._lock:
+            return [i for (i,) in self._db.execute(
+                "SELECT f.idx FROM figures f JOIN sources s ON s.id=f.source_id WHERE s.key=? AND f.page=? "
+                "AND f.svg_sha IS NOT NULL ORDER BY f.idx", (file, page))]
+
+    def catalogue(self, file: str | None = None, section: int | str | None = None, page: int | None = None) -> dict:
+        """The manuals as a person flips through them. No arguments: every manual's table of contents
+        {"manuals": [{"file", "sections": [{"id", "level", "title", "pages": [a, b], "system"}]}]}; a file: that
+        manual's contents; a file and a section (id or title): its pages [{"page", "title", "system", "zone",
+        "figures", "kinds"}]; a file and a page: what is on it (figures with their parts, steps, specs) and where on
+        the car it is. Raises KeyError for an unknown manual, section or page."""
+        with self._lock:
+            db = self._db
+            srcs = db.execute("SELECT id, key FROM sources WHERE kind='manual' AND status='ok'"
+                              + (" AND key=?" if file else "") + " ORDER BY key", ((file,) if file else ())).fetchall()
+            if file and not srcs:
+                raise KeyError(file)
+            if file and page is not None:
+                sid = srcs[0][0]
+                r = db.execute("SELECT COALESCE(title,''), system, zone, side, rep_gr FROM pages WHERE source_id=? "
+                               "AND page=?", (sid, int(page))).fetchone()
+                if r is None:
+                    raise KeyError(f"{file} p.{page}")
+                figs = []
+                for fid, idx, fzone in db.execute("SELECT id, idx, zone FROM figures WHERE source_id=? AND page=? "
+                                                  "ORDER BY idx", (sid, int(page))).fetchall():
+                    parts = [p for (p,) in db.execute("SELECT part FROM legend_items WHERE figure_id=? ORDER BY id",
+                                                      (fid,))]
+                    figs.append({"idx": idx, "parts": parts, "zone": fzone})
+                steps = [t for (t,) in db.execute("SELECT st.text FROM steps st JOIN procedures pr ON "
+                                                  "pr.id=st.procedure_id WHERE pr.source_id=? AND st.page=? "
+                                                  "ORDER BY st.procedure_id, st.idx", (sid, int(page)))]
+                specs = [{"item": i, "value": v} for i, v in db.execute(
+                    "SELECT item, value FROM specs WHERE source_id=? AND page=? ORDER BY id", (sid, int(page)))]
+                return {"file": file, "page": int(page), "title": r[0], "system": r[1], "zone": r[2], "side": r[3],
+                        "rep_gr": r[4], "figures": figs, "steps": steps, "specs": specs}
+            out = []
+            for sid, key in srcs:
+                secs = db.execute("SELECT id, level, title, page_from, page_to FROM sections WHERE source_id=? "
+                                  "ORDER BY page_from, level, id", (sid,)).fetchall()
+                if file and section is not None:
+                    hit = [x for x in secs if str(x[0]) == str(section)] or \
+                          [x for x in secs if str(section).lower() in x[2].lower()]
+                    if not hit:
+                        raise KeyError(f"{file} section {section}")
+                    sec = hit[0]
+                    pages = []
+                    for pg, title, system, zone, cj in db.execute(
+                            "SELECT page, COALESCE(title,''), system, zone, clean_json FROM pages WHERE source_id=? "
+                            "AND page BETWEEN ? AND ? ORDER BY page", (sid, sec[3], sec[4])).fetchall():
+                        nfig = db.execute("SELECT COUNT(*) FROM figures WHERE source_id=? AND page=?",
+                                          (sid, pg)).fetchone()[0]
+                        kinds = sorted({ln[5] for ln in json.loads(cj or "[]") if len(ln) > 5} - {"body"})
+                        if db.execute("SELECT 1 FROM specs WHERE source_id=? AND page=? LIMIT 1", (sid, pg)).fetchone():
+                            kinds.append("specs")
+                        pages.append({"page": pg, "title": title, "system": system, "zone": zone, "figures": nfig,
+                                      "kinds": kinds})
+                    return {"file": key, "section": {"id": sec[0], "title": sec[2], "pages": [sec[3], sec[4]]},
+                            "pages": pages}
+                sys_of = lambda pg: (db.execute("SELECT system FROM pages WHERE source_id=? AND page=?",  # noqa: E731
+                                                (sid, pg)).fetchone() or [None])[0]
+                out.append({"file": key, "sections": [{"id": i, "level": lv, "title": t, "pages": [a, b],
+                                                       "system": sys_of(a)} for i, lv, t, a, b in secs]})
+            return {"manuals": out}
+
+    def _fill_vectors(self, conn: sqlite3.Connection, sid: int, origin: str | None) -> bool:
+        """Page SVGs and figure traces a manual lacks (a store from before catalogue v2). False when some are
+        missing and the PDF is gone (they stay missing; the JPEG renders are used)."""
+        need = [r[0] for r in conn.execute("SELECT page FROM pages WHERE source_id=? AND svg_sha IS NULL", (sid,))]
+        for fid, crop in conn.execute("SELECT id, crop_sha FROM figures WHERE source_id=? AND svg_sha IS NULL "
+                                      "AND crop_sha IS NOT NULL", (sid,)).fetchall():
+            path = self.media._target("local", crop, "png")
+            trace = trace_figure(path.read_bytes()) if path.exists() else None
+            if trace:
+                conn.execute("UPDATE figures SET svg_sha=? WHERE id=?",
+                             (self.media.put(trace.encode("utf-8"), "svg", "figure_svg", conn=conn), fid))
+        if not need:
+            return True
+        if not origin or not Path(origin).exists():
+            return False
+        import pymupdf as fitz
+
+        with fitz.open(origin) as doc:
+            for pg in need:
+                if 1 <= pg <= doc.page_count:
+                    data = doc[pg - 1].get_svg_image(text_as_path=True).encode("utf-8")
+                    if len(data) <= PAGE_SVG_MAX_BYTES:
+                        conn.execute("UPDATE pages SET svg_sha=? WHERE source_id=? AND page=?",
+                                     (self.media.put(data, "svg", "page_svg", conn=conn), sid, pg))
+        return True
 
     # -- search -----------------------------------------------------------
 
@@ -1833,16 +2082,19 @@ class Library:
         return [int(best_ids[i]) for i in order[:n]]
 
     def search(self, query: str, k: int = 8, kinds: list[str] | None = None, tiers: list[str] | None = None,
-               vehicle: dict | None = None) -> list[Hit]:
+               vehicle: dict | None = None, systems: list[str] | None = None,
+               zones: list[str] | None = None) -> list[Hit]:
         """Hybrid search: exact codes first (P0300, G341, part numbers), then FTS5 bm25 and the vector index
-        fused with RRF; filtered by chunk kind, source tier and the vehicle's fitment; one hit per page."""
+        fused with RRF; filtered by chunk kind, source tier, the vehicle's fitment and the catalogue's systems and
+        zones; one hit per page. Without a zone filter, hits from the area the question names (its part names)
+        come before hits from other areas of the car."""
         if not query or not query.strip():
             return []
         with self._search_lock:
             if self._sdb.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is None:
                 return []
         qv = self.embedder.embed_query(query)
-        filtered = bool(kinds or tiers or vehicle)
+        filtered = bool(kinds or tiers or vehicle or systems or zones)
         n = 100 if filtered else CANDIDATES
         fused: dict[int, float] = {}
         with self._search_lock:
@@ -1871,8 +2123,9 @@ class Library:
                 part = ids[i:i + 500]
                 for r in self._sdb.execute(
                         "SELECT c.id, c.source_id, c.page, c.kind, c.text, c.segment_id, s.key, s.title, s.tier, "
-                        "o.name, c.ref FROM chunks c JOIN sources s ON s.id=c.source_id LEFT JOIN owners o ON "
-                        f"o.id=s.owner_id WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
+                        "o.name, c.ref, p.system, p.zone FROM chunks c JOIN sources s ON s.id=c.source_id "
+                        "LEFT JOIN owners o ON o.id=s.owner_id LEFT JOIN pages p ON p.source_id=c.source_id AND "
+                        f"p.page=c.page WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
                     rows[r[0]] = r
             fits: dict[int, list[dict]] = {}
             own: dict[int, list[dict]] = {}  # a chunk's own fitments win over its source's (fault-code detail)
@@ -1897,6 +2150,10 @@ class Library:
                 continue
             if tiers and r[8] not in tiers:
                 continue
+            if systems and r[11] not in systems:
+                continue
+            if zones and r[12] not in zones:
+                continue
             if vehicle:
                 if vehicle.get("make") and r[10] and r[10].startswith("dtc:"):
                     mk = r[10].split(":")[1]
@@ -1906,9 +2163,14 @@ class Library:
                     continue
             where = (r[1], r[2], r[5]) if (r[2] is not None or r[5] is not None) else (r[1], r[10] or cid)
             best.setdefault(where, (r, sc))
+        ranked = list(best.values())
+        if not zones:  # the question's area first (stable: score order within each group); other areas after
+            want = {a["zone"] for a in area_parts(self, query)}
+            if want:
+                ranked.sort(key=lambda rs: 1 if rs[0][12] and rs[0][12] not in want else 0)
         hits = []
-        for rank, (r, sc) in enumerate(list(best.values())[:k], 1):
-            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref = r
+        for rank, (r, sc) in enumerate(ranked[:k], 1):
+            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref, system, zone = r
             if page is not None:
                 ev, cite = f"pg:{sid}:{page}", f"({key}, p.{page})"
             elif ref:
@@ -1917,7 +2179,8 @@ class Library:
                 ev, cite = f"seg:{seg}@0", f"({title or key})"
             hits.append(Hit(rank, key, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc,
                             evidence_id=ev, source_title=title or key, tier=tier, owner=owner or "",
-                            attribution=f"{owner}" if owner else "", citation=cite))
+                            attribution=f"{owner}" if owner else "", citation=cite, system=system or "",
+                            zone=zone or ""))
         return hits
 
     # -- lookups ----------------------------------------------------------
@@ -2236,7 +2499,7 @@ def extract_codes(text: str) -> list[tuple[str, str]]:
 # one SQLite file (carlib.db, WAL) holds every kind of car knowledge, and a content-addressed media folder holds
 # the renders, figure crops and (later) video. Everything is extracted at import; question time only reads.
 
-STORE_SCHEMA_VERSION = 1
+STORE_SCHEMA_VERSION = 2  # 2: catalogue v2 (systems, zones, parts, clean text, SVG pages)
 STORE_FILE = "carlib.db"
 SOURCE_TIERS = ("manual", "owner_data", "calculation", "datasheet", "technical_reference", "forum", "assumption")
 
@@ -2378,7 +2641,56 @@ BEGIN SELECT RAISE(ABORT, 'a video source needs an owner and a permission record
 CREATE TRIGGER IF NOT EXISTS sources_video_keeps_consent BEFORE UPDATE OF kind, owner_id, consent_id ON sources
 WHEN NEW.kind = 'video' AND (NEW.owner_id IS NULL OR NEW.consent_id IS NULL)
 BEGIN SELECT RAISE(ABORT, 'a video source needs an owner and a permission record'); END;
+CREATE TABLE IF NOT EXISTS systems(rep_gr INTEGER PRIMARY KEY, name TEXT NOT NULL, default_zone TEXT);
+CREATE TABLE IF NOT EXISTS parts(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, part_code TEXT, system TEXT, zone TEXT, side TEXT);
+CREATE TABLE IF NOT EXISTS part_mentions(
+    part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE, target TEXT NOT NULL, target_id INTEGER,
+    source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE, page INTEGER);
+CREATE INDEX IF NOT EXISTS part_mentions_part ON part_mentions(part_id);
+CREATE INDEX IF NOT EXISTS part_mentions_source ON part_mentions(source_id, page);
+CREATE TABLE IF NOT EXISTS catalogue_flags(
+    id INTEGER PRIMARY KEY, target TEXT NOT NULL, target_id INTEGER, reason TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','fixed','accepted')),
+    source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE);
 """
+
+# Catalogue v2 (schema 2): columns added to schema-1 tables, so a v1 store upgrades in place with every row kept.
+_CATALOGUE_COLUMNS = {
+    "pages": {"rep_gr": "INTEGER", "system": "TEXT", "zone": "TEXT", "side": "TEXT", "kinds_json": "TEXT",
+              "summary": "TEXT", "clean_json": "TEXT", "clean_text": "TEXT", "svg_sha": "TEXT", "cat_by": "TEXT",
+              "cat_state": "TEXT"},
+    "figures": {"section_id": "INTEGER", "procedure_id": "INTEGER", "system": "TEXT", "zone": "TEXT", "side": "TEXT",
+                "view": "TEXT", "description": "TEXT", "svg_sha": "TEXT", "cat_by": "TEXT", "cat_state": "TEXT"},
+}
+CAR_ZONES = ("front", "engine_bay", "cabin", "rear", "underbody", "roof", "wheel")
+CAR_SIDES = ("left", "right", "centre")
+# VW repair groups ("Rep. gr. NN") -> (system, default zone). None: the group covers several areas (bonnet and rear
+# lid, bumpers, lights), so section and page titles decide. A group not listed here is flagged, never guessed.
+SYSTEM_SEED: dict[int, tuple[str, str | None]] = {
+    0: ("Technical data", None), 1: ("Self-diagnosis", None), 10: ("Engine removal", "engine_bay"),
+    13: ("Crankshaft group", "engine_bay"), 15: ("Cylinder head", "engine_bay"), 17: ("Lubrication", "engine_bay"),
+    19: ("Cooling system", "engine_bay"), 20: ("Fuel supply", "underbody"), 21: ("Turbocharging", "engine_bay"),
+    24: ("Fuel injection", "engine_bay"), 26: ("Exhaust", "underbody"), 27: ("Starter and generator", "engine_bay"),
+    28: ("Ignition", "engine_bay"), 30: ("Clutch", "engine_bay"), 34: ("Gearbox", "engine_bay"),
+    39: ("Final drive", "underbody"), 40: ("Front suspension", "wheel"), 42: ("Rear suspension", "wheel"),
+    44: ("Wheels and tyres", "wheel"), 45: ("ABS", "wheel"), 46: ("Brakes mechanical", "wheel"),
+    47: ("Brakes hydraulic", "wheel"), 48: ("Steering", "engine_bay"), 50: ("Body front", "front"),
+    51: ("Body centre", "cabin"), 53: ("Body rear", "rear"), 55: ("Bonnet and lids", None),
+    57: ("Front doors", "cabin"), 58: ("Rear doors", "cabin"), 60: ("Sunroof", "roof"), 63: ("Bumpers", None),
+    64: ("Glass", None), 66: ("Exterior equipment", None), 68: ("Interior equipment", "cabin"),
+    69: ("Occupant protection", "cabin"), 70: ("Interior trim", "cabin"), 72: ("Seats", "cabin"),
+    80: ("Heating", "cabin"), 87: ("Air conditioning", "engine_bay"), 90: ("Instruments", "cabin"),
+    92: ("Wipers and washers", "front"), 94: ("Lights", None), 97: ("Wiring", None),
+}
+
+
+def _add_columns(conn: sqlite3.Connection, table: str, cols: dict[str, str]) -> None:
+    """Add the columns `table` doesn't have yet (ALTER TABLE ADD COLUMN); existing ones are left alone."""
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for name, decl in cols.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 class StoreLocationError(Exception):
@@ -2479,6 +2791,12 @@ def open_store(path: Path) -> sqlite3.Connection:
         if version > STORE_SCHEMA_VERSION:
             raise StoreLocationError(f"{path} was made by a newer SmolAgent (store schema {version}); "
                                      f"this one reads schema {STORE_SCHEMA_VERSION}.")
+        for table, cols in _CATALOGUE_COLUMNS.items():
+            _add_columns(conn, table, cols)
+        conn.executemany("INSERT OR IGNORE INTO systems(rep_gr, name, default_zone) VALUES(?,?,?)",
+                         [(g, n, z) for g, (n, z) in SYSTEM_SEED.items()])
+        if "schema_version" in got and version < STORE_SCHEMA_VERSION:
+            conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(STORE_SCHEMA_VERSION),))
         now = datetime.now(timezone.utc).isoformat()
         for k, v in (("schema_version", str(STORE_SCHEMA_VERSION)), ("embed_model", EMBED_MODEL),
                      ("embed_dim", str(EMBED_DIM)), ("created_at", now)):
@@ -2548,7 +2866,8 @@ def check_store_location(folder: Path) -> None:
 
 
 _MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "mp4": "video/mp4",
-         "pdf": "application/pdf", "txt": "text/plain", "json": "application/json"}
+         "pdf": "application/pdf", "txt": "text/plain", "json": "application/json",
+         "svg": "image/svg+xml"}
 
 
 class MediaStore:
@@ -2717,6 +3036,177 @@ def step_refs(text: str) -> list[dict]:
     return refs
 
 
+# ---- catalogue rules (catalogue v2, part 1): what a page is and where on the car ----
+_REP_GR_RE = re.compile(r"(⇒\s*)?\b(?:Rep\.?\s*gr\.?|RG)\s*(\d{1,2})\b", re.I)
+# (pattern, zone), checked in order on each title, most specific title first: a wheel-housing or brake title is a
+# wheel job even when it says "front" or "rear"; "rear lid" is rear even though Rep. Gr. 55 also holds the bonnet.
+ZONE_WORDS: list[tuple[re.Pattern, str]] = [(re.compile(p, re.I), z) for p, z in (
+    (r"wheel\s*housing|wheel\s*bearing|brake\s*(?:caliper|disc|pad|carrier)|\bhub\b|strut|shock\s*absorber|"
+     r"wheel\s*arch|wheel\s*bolt", "wheel"),
+    (r"rear\s*lid|tailgate|\bboot\b|luggage\s*compartment|rear\s*bumper|tail\s*light|rear\s*apron|rear\s*panel",
+     "rear"),
+    (r"bonnet|lock\s*carrier|grille|front\s*bumper|headlight|front\s*end|front\s*apron|bumper\s*cover,\s*front",
+     "front"),
+    (r"dash\s*panel|\bseats?\b|door\s*trim|headliner|centre\s*console|center\s*console|instrument\s*cluster|"
+     r"glove\s*box|interior", "cabin"),
+    (r"sunroof|\broof\b", "roof"),
+    (r"underbody|exhaust|fuel\s*tank|heat\s*shield|silencer|catalytic", "underbody"),
+    (r"radiator|\bengine\b|coolant|turbo|intake\s*manifold|timing\s*(?:belt|chain)|thermostat|water\s*pump|"
+     r"cylinder\s*head|oil\s*(?:pump|filter|sump)", "engine_bay"),
+)]
+SIDE_WORDS: list[tuple[re.Pattern, str]] = [(re.compile(p, re.I), s) for p, s in (
+    (r"\bleft\b|\bLH\b", "left"), (r"\bright\b|\bRH\b", "right"))]
+
+
+def repair_group(text: str) -> int | None:
+    """This page's VW repair group ("Rep. gr. 19", "Rep. Gr.55", "RG 47"); a cross-reference ("⇒ Rep. gr. 26")
+    names another page's group and doesn't count. None when the page prints none."""
+    for m in _REP_GR_RE.finditer(text or ""):
+        if not m.group(1):
+            return int(m.group(2))
+    return None
+
+
+def zone_for(titles: list[str], default_zone: str | None) -> tuple[str | None, str | None]:
+    """(zone, side) on the car from section and page titles, most general first (the last title is the most
+    specific and is read first); the repair group's default zone when no title names an area."""
+    zone = side = None
+    for title in reversed([t for t in titles if t]):
+        if zone is None:
+            zone = next((z for rx, z in ZONE_WORDS if rx.search(title)), None)
+        if side is None:
+            side = next((sd for rx, sd in SIDE_WORDS if rx.search(title)), None)
+    return (zone or default_zone, side)
+
+
+NOISE_MIN_SHARE = 0.30  # a running line: same text (digits ignored) at the same height on >= 30 % of the pages
+NOISE_MIN_PAGES = 3
+NOISE_BAND = 0.08  # ... and inside the top or bottom 8 % of the manual's text area (headers, footers, page numbers)
+_WARNING_RE = re.compile(r"^\s*(?:caution|note|warning|danger|attention)\b", re.I)
+
+
+def _noise_key(line: list) -> tuple[int, str]:
+    return round(float(line[1]) / 6), re.sub(r"\s+", " ", re.sub(r"\d+", "", str(line[4]))).strip().lower()
+
+
+def noise_keys(pages_lines: dict[int, list[list]], min_share: float = NOISE_MIN_SHARE) -> set[tuple[int, str]]:
+    """Keys of running headers, footers and page numbers: lines whose text (digits ignored) sits at the same
+    height (6 pt bands) on at least `min_share` of a manual's pages (and on at least 3), in the top or bottom band
+    of the manual's text area. Lines are [x0, y0, x1, y1, text] in PDF points."""
+    ys = [float(ln[1]) for lines in pages_lines.values() for ln in lines] + \
+         [float(ln[3]) for lines in pages_lines.values() for ln in lines]
+    if not ys or not pages_lines:
+        return set()
+    top, bottom = min(ys), max(ys)
+    band = (bottom - top) * NOISE_BAND
+    seen: dict[tuple[int, str], int] = {}
+    for lines in pages_lines.values():
+        for key in {_noise_key(ln) for ln in lines
+                    if float(ln[1]) <= top + band or float(ln[3]) >= bottom - band}:
+            seen[key] = seen.get(key, 0) + 1
+    need = max(NOISE_MIN_PAGES, min_share * len(pages_lines))
+    return {k for k, n in seen.items() if n >= need and k[1]}
+
+
+def clean_lines(lines: list[list], noise: set, title: str = "") -> list[list]:
+    """A page's lines without running headers, footers and page numbers, each tagged with its kind:
+    heading | step | legend | note | warning | body. Returns [x0, y0, x1, y1, text, kind]."""
+    out = []
+    for ln in lines:
+        if _noise_key(ln) in noise:
+            continue
+        text = str(ln[4]).strip()
+        if not text:
+            continue
+        if title and text == title.strip():
+            kind = "heading"
+        elif _STEP_MARK.match(text):
+            kind = "step"
+        elif _ITEM_RE.match(text):
+            kind = "legend"
+        elif text[:1] in _CHECKBOX:
+            kind = "note"
+        elif _WARNING_RE.match(text):
+            kind = "warning"
+        else:
+            kind = "body"
+        out.append([*ln[:4], text, kind])
+    return out
+
+
+def clean_text(lines: list[list]) -> str:
+    """The clean page as text, one line per line, in the order given (reading order of the text layer)."""
+    return "\n".join(str(ln[4]) for ln in lines)
+
+
+COMMON_PART_WORDS = frozenset({"bolt", "nut", "lock", "seal", "cover", "clip", "bracket", "screw", "washer",
+                               "gasket", "o-ring", "retainer"})  # on their own they say nothing about where a part is
+
+
+def normalise_part(name: str) -> str:
+    """A part name as one key: lower case, part codes (-G341-) and item numbers (-1-) removed, ® and ™ removed,
+    a plural "s" taken off the last word (not "ss"), whitespace collapsed."""
+    t = re.sub(r"-\s*[A-Z]?\d+[A-Z]?\s*-", " ", name or "")
+    t = re.sub(r"[®™]", "", t).lower()
+    t = re.sub(r"\s+", " ", t).strip()
+    words = t.split(" ") if t else []
+    if words and len(words[-1]) > 3 and words[-1].endswith("s") and not words[-1].endswith("ss"):
+        words[-1] = words[-1][:-1]
+    return " ".join(words)
+
+
+CATALOGUE_VERSION = 1  # bump when the rules pass changes: start-up re-catalogues every manual from the store
+
+
+def _page_ranges(pages: list[int]) -> str:
+    """[1, 2, 3, 7, 9, 10] -> "1-3, 7, 9-10"."""
+    out, run = [], []
+    for p in sorted(set(pages)):
+        if run and p == run[-1] + 1:
+            run.append(p)
+        else:
+            if run:
+                out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+            run = [p]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return ", ".join(out)
+
+
+PAGE_SVG_MAX_BYTES = 6_000_000  # a page SVG larger than this (huge embedded scans) keeps only the JPEG render
+
+
+TRACE_UPSCALE = 2  # thin (1 px) lines are lost when traced at their own size; traced 2x larger they all survive
+TRACE_THRESHOLD = 200  # grey anti-aliased line edges count as ink (measured: 100 % of line pixels kept)
+
+
+def trace_figure(png: bytes) -> str | None:
+    """A figure crop traced to SVG line art (vtracer, black and white), enlarged 2x first so 1-pixel lines survive,
+    with a viewBox so it scales into the figure's box at the crop's own size. None when vtracer is missing or fails:
+    the raster crop is then the only version."""
+    try:
+        import vtracer
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(png)).convert("L")
+        w, h = img.size
+        big = img.resize((w * TRACE_UPSCALE, h * TRACE_UPSCALE), Image.LANCZOS)
+        buf = io.BytesIO()
+        big.save(buf, "PNG")
+        cfg = vtracer.Config(clustering="bw", filter_speckle=4 * TRACE_UPSCALE, binary_threshold=TRACE_THRESHOLD,
+                             mode="spline")
+        out = cfg.convert_bytes(buf.getvalue())
+    except Exception:  # noqa: BLE001  (a trace is a nicety)
+        return None
+    if not isinstance(out, str) or "<svg" not in out[:400]:
+        return None
+    bw, bh = w * TRACE_UPSCALE, h * TRACE_UPSCALE
+    out = out.replace(f'width="{bw}" height="{bh}"', f'width="{w}" height="{h}"', 1)
+    if "viewBox" not in out[:400]:  # without a viewBox the browser can't scale it into the figure's box
+        out = out.replace("<svg ", f'<svg viewBox="0 0 {bw} {bh}" ', 1)
+    return out
+
+
 def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tuple],
                 ocr: Callable[[bytes], list[str]] | None) -> dict:
     """Everything the page and figure services need for one page, made once at import: the viewer's render,
@@ -2737,10 +3227,19 @@ def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tu
     legend = parse_legend(pdf_page, figs)
     lines = _page_lines(pdf_page)
     meta = _meta_dict(pdf_page, figs, legend, lines)
-    crops = []
+    crops, traces = [], []
     for f in figs:
         gray, png, _s = _figure_crop(pdf_page, f)
         crops.append(keep(png, "png", "figure", gray.shape[1], gray.shape[0]))
+        trace = trace_figure(png)  # vector line art for zooming past the scan's own resolution (labelled a trace)
+        traces.append(keep(trace.encode("utf-8"), "svg", "figure_svg", gray.shape[1], gray.shape[0]) if trace else None)
+    svg = None
+    try:  # the page as vector SVG: text stays text (sharp at any zoom); embedded figures keep their own resolution
+        data = pdf_page.get_svg_image(text_as_path=True).encode("utf-8")  # glyph outlines: the PDF's own font
+        if len(data) <= PAGE_SVG_MAX_BYTES:
+            svg = keep(data, "svg", "page_svg", w, h)
+    except Exception:  # the JPEG render stays the fallback
+        svg = None
     tables = []
     try:  # table detection is slow (~0.3 s a page): only where several lines carry values with units
         if sum(1 for ln in page.text.splitlines() if _SPEC_RE.search(ln)) < 2:
@@ -2751,7 +3250,8 @@ def page_extras(pdf_page, page: "Page", media: "MediaStore", media_rows: list[tu
                 tables.append({"bbox": [round(v, 2) for v in t.bbox], "rows": rows})
     except Exception:  # table detection is a nicety
         tables = []
-    return {"render": render, "figures": figs, "crops": crops, "legend": legend, "lines": lines, "meta": meta,
+    return {"render": render, "svg": svg, "traces": traces, "figures": figs, "crops": crops, "legend": legend,
+            "lines": lines, "meta": meta,
             "title": meta["title"], "tables": tables,
             "specs": extract_specs(page.text, legend, [t["rows"] for t in tables]),
             "steps": extract_steps(page.text.splitlines())}
@@ -3159,8 +3659,9 @@ class SearchManualsTool(Tool):
         hits = self.library.search(query, k=k or 8)
         if not hits:
             return f'No matches for "{query}".'
-        return "\n".join(f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}] "
-                         f"{h.snippet}" for h in hits)
+        return "\n".join(f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}]"
+                         + (f" [{' · '.join(x for x in (h.system, h.zone) if x)}]" if h.system or h.zone else "")
+                         + f" {h.snippet}" for h in hits)
 
 
 def _resolve_file(pc: dict[str, int], name: str) -> str | None:
@@ -3203,6 +3704,50 @@ class ReadPageTool(Tool):
         if len(out) > READ_PAGE_MAX_CHARS:  # keep one huge page from flooding the model's context
             out = out[:READ_PAGE_MAX_CHARS] + TRUNCATED_MARK
         return out
+
+
+class CatalogueTool(Tool):
+    name = "catalogue"
+    description = ("Browse the manuals like a book: no arguments for the table of contents; file and section for "
+                   "its pages; file and page for what is on that page (figures, parts, steps, specs) and where on the "
+                   "car it is (system and zone). Use it to check you are in the right area of the car.")
+    inputs = {
+        "file": {"type": "string", "description": "A manual's file name (from the table of contents).", "nullable": True},
+        "section": {"type": "string", "description": "A section id or title from the table of contents.",
+                    "nullable": True},
+        "page": {"type": "integer", "description": "A page number in that manual.", "nullable": True},
+    }
+    output_type = "string"
+
+    def __init__(self, library: "Library") -> None:
+        super().__init__()
+        self.library = library
+
+    def forward(self, file: str | None = None, section: str | None = None, page: int | None = None) -> str:
+        try:
+            got = self.library.catalogue(file=file or None, section=section or None,
+                                         page=int(page) if page not in (None, "") else None)
+        except (KeyError, ValueError) as e:
+            return f"Not in the catalogue: {e}. Call catalogue with no arguments for the table of contents."
+        area = lambda d: " · ".join(str(x) for x in (d.get("system"), d.get("zone"), d.get("side")) if x)  # noqa: E731
+        if "manuals" in got:
+            lines = []
+            for m in got["manuals"]:
+                lines.append(m["file"])
+                lines += [f"{'  ' * s['level']}[{s['id']}] {s['title']} (p.{s['pages'][0]}–{s['pages'][1]})"
+                          + (f" [{s['system']}]" if s["system"] else "") for s in m["sections"]]
+            out = "\n".join(lines) or "No manuals in the library."
+        elif "pages" in got:
+            out = "\n".join([f"{got['file']}: {got['section']['title']}"] +
+                            [f"p.{p['page']} {p['title']} [{area(p)}] figures: {p['figures']}"
+                             + (f" ({', '.join(p['kinds'])})" if p["kinds"] else "") for p in got["pages"]])
+        else:
+            lines = [f"({got['file']}, p.{got['page']}) {got['title']} [{area(got)}]"]
+            lines += [f"Figure {f['idx'] + 1}: " + (", ".join(f["parts"]) or "no legend") for f in got["figures"]]
+            lines += ["Step: " + t for t in got["steps"]]
+            lines += [f"Spec item {sp['item']}: {sp['value']}" for sp in got["specs"]]
+            out = "\n".join(lines)
+        return out[:READ_PAGE_MAX_CHARS] + (TRUNCATED_MARK if len(out) > READ_PAGE_MAX_CHARS else "")
 
 
 class OpenEvidenceTool(Tool):
@@ -4683,6 +5228,8 @@ def store_tools(library: "Library") -> list[AgentTool]:
     if hasattr(library, "open_evidence"):
         tools += [wrap(OpenEvidenceTool(library), "open", (), evidence_refs), wrap(GetSpecTool(library)),
                   wrap(GetTableTool(library)), wrap(LookupDtcTool(library)), wrap(LookupDiagTool(library))]
+    if hasattr(library, "catalogue"):
+        tools.append(wrap(CatalogueTool(library)))
     return tools
 
 
@@ -6557,6 +7104,7 @@ class LegendItem:
     name: str
     notes: list[str] = field(default_factory=list)
     torque_nm: float | None = None
+    y: float | None = None  # centre of the item's line in PDF points: ties it to its figure (figure_for_y)
 
 
 def figure_boxes(pdf_page, ocr: Callable[[bytes], list[str]] | None = None) -> list[Figure]:
@@ -6592,6 +7140,33 @@ def figure_boxes(pdf_page, ocr: Callable[[bytes], list[str]] | None = None) -> l
     return out
 
 
+def figure_for_y(figures: list[Figure], y: float | None) -> int | None:
+    """Index of the figure a line at height `y` belongs to: the figure whose vertical span holds it, else the
+    nearest figure ending above it (a legend or step printed under its figure), else the nearest one."""
+    if not figures or y is None:
+        return None
+    for i, f in enumerate(figures):
+        if f.y <= y <= f.y + f.h:
+            return i
+    above = [(y - (f.y + f.h), i) for i, f in enumerate(figures) if f.y + f.h <= y]
+    if above:
+        return min(above)[1]
+    return min((abs(f.y - y), i) for i, f in enumerate(figures))[1]
+
+
+def step_lines_y(steps: list[str], lines: list[list]) -> list[float | None]:
+    """The height (centre, PDF points) of the line where each step starts, matched on its first 24 characters;
+    None for a step not found on the page."""
+    starts = [(_STEP_MARK.sub("", str(ln[4]), count=1).strip(), (float(ln[1]) + float(ln[3])) / 2) for ln in lines]
+    out: list[float | None] = []
+    for st in steps:
+        key = (st or "").strip()[:24]
+        hit = next((y for text, y in starts if key and text and (text.startswith(key) or key.startswith(text[:24])
+                                                                and len(text) >= 8)), None)
+        out.append(hit)
+    return out
+
+
 def parse_legend(pdf_page, figures: list[Figure] | None = None) -> list[LegendItem]:
     """Numbered parts lists such as '1 - Cover Plate' with their checkbox notes ('❑ 12 Nm').
     Only lines left of the first figure (the legend column) start items; notes may run full width."""
@@ -6610,18 +7185,21 @@ def parse_legend(pdf_page, figures: list[Figure] | None = None) -> list[LegendIt
             rows.append([ln])
     lines = [ln for row in rows for ln in sorted(row, key=lambda t: t[1])]
     fig_left = min((f.x for f in figures or []), default=pdf_page.rect.width)
+    below = lambda y: any(f.y + f.h <= y for f in figures or [])  # noqa: E731  (a legend printed under a figure)
     items: list[LegendItem] = []
     note_open = False
-    for _, x, text in lines:
+    for y, x, text in lines:
         m = _ITEM_RE.match(text)
-        if m and x < fig_left and len(m.group(2)) <= 80:
+        if m and (x < fig_left or below(y)) and len(m.group(2)) <= 80:
             n = int(m.group(1))
-            if items and n <= items[-1].n:  # numbering restarted: a second list or a body paragraph
-                if n == 1:
+            if items and n <= items[-1].n:  # numbering restarted: another figure's list, a second list or body text
+                if n == 1 and figures and figure_for_y(figures, y) != figure_for_y(figures, items[-1].y):
+                    pass  # the next figure's legend: keep both lists
+                elif n == 1:
                     items = []
                 else:
                     continue
-            items.append(LegendItem(n, m.group(2).strip()))
+            items.append(LegendItem(n, m.group(2).strip(), y=round(y, 2)))
             note_open = False
             continue
         if not items:
@@ -6710,15 +7288,137 @@ def _meta_dict(p, figs: list[Figure], legend: list[LegendItem], lines: list[list
     }
 
 
+_ACTION_WORDS = frozenset({"remove", "removing", "install", "installing", "the", "and", "from", "with", "move",
+                           "pull", "take", "off", "out", "check", "tighten", "loosen", "replace", "fit", "disconnect",
+                           "connect", "unclip", "lift", "lower", "position", "service", "new", "old", "into", "onto",
+                           "for", "car", "vehicle", "see", "page", "then", "all"})
+
+
 def _name_score(part: str, name: str) -> float:
-    """How well a legend name matches the part a step is about (token overlap, 0..1)."""
-    a = {t for t in _tokens(part) if len(t) > 2}
-    b = {t for t in _tokens(name) if len(t) > 2}
-    if not a or not b:
+    """How well a legend name matches the part a step is about (0..1): the share of the legend name's words the
+    step names, with verbs and filler ignored. Common hardware words (bolt, nut, lock, ...) only count on their own
+    when the step names nothing else: "Remove the lock carrier" doesn't match a legend item "Lock"."""
+    stem = lambda t: t[:-1] if t.endswith("s") and not t.endswith("ss") else t  # noqa: E731
+    a = {stem(t) for t in _tokens(part) if len(t) > 2} - _ACTION_WORDS
+    b = {stem(t) for t in _tokens(name) if len(t) > 2}
+    shared = a & b
+    if not a or not b or not shared:
         return 0.0
-    stem = lambda t: t[:-1] if t.endswith("s") else t  # noqa: E731
-    a, b = {stem(t) for t in a}, {stem(t) for t in b}
-    return len(a & b) / len(b)
+    if shared <= COMMON_PART_WORDS and a - COMMON_PART_WORDS:
+        return 0.3  # only a common word in common, while the step names something else
+    weight = lambda ws: sum(0.25 if w in COMMON_PART_WORDS else 1.0 for w in ws)  # noqa: E731
+    return weight(shared) / weight(b)
+
+
+PICK_MIN_SCORE = 0.5
+
+
+def area_parts(library: "Library", text: str) -> list[dict]:
+    """Catalogued parts a text names, longest name first, each with its area: [{"part", "system", "zone",
+    "side"}]. A name inside a longer one that matched ("lock" in "lock carrier") doesn't count."""
+    norm = " " + " ".join(normalise_part(w) or w for w in re.findall(r"[\w-]+", (text or "").lower())) + " "
+    with library._lock:
+        rows = library._db.execute("SELECT name, system, zone, side FROM parts WHERE zone IS NOT NULL").fetchall()
+    out = []
+    for name, system, zone, side in sorted(rows, key=lambda r: -len(r[0])):
+        if name in COMMON_PART_WORDS:  # "bolt", "lock" on their own are everywhere: they name no area
+            continue
+        if f" {name} " in norm:
+            out.append({"part": name, "system": system, "zone": zone, "side": side})
+            norm = norm.replace(f" {name} ", " | ")
+    return out
+
+
+def area_for(library: "Library", text: str) -> dict | None:
+    """The car area a text is about, from the longest catalogued part name it contains:
+    {"system", "zone", "side", "part"}; None when it names no known part (or the part has no area)."""
+    got = area_parts(library, text)
+    return got[0] if got else None
+
+
+def pick_figure(library: "Library", file: str, page: int | None, part: str, step_text: str = "") -> dict | None:
+    """The manual figure for a step, from the catalogue (catalogue v2). Tiers, first hit wins: the figure the
+    step's own line belongs to (step) → the step's own page (page) → the step's procedure (procedure) → pages the
+    procedure points to, e.g. "see page 24" (cross_ref) → the same section (section) → for a manual without
+    bookmarks, pages within 8 of the step's (nearby) → the same system and zone anywhere in the library (area). Outside cross-references, a figure from another zone than the step's is never returned; no match
+    means no figure. Returns {file, page, figure, item, legend, why} or None."""
+    text = " ".join(t for t in (part, step_text) if t)
+    with library._lock:
+        db = library._db
+        src = db.execute("SELECT id FROM sources WHERE key=? AND kind='manual'", (file,)).fetchone()
+        sid = src[0] if src else None
+        here = db.execute("SELECT zone, system FROM pages WHERE source_id=? AND page=?",
+                          (sid, page)).fetchone() if sid and page else None
+        zone = here[0] if here and here[0] else None
+        system = here[1] if here else None
+        if zone is None:
+            a = area_for(library, text)
+            zone, system = (a["zone"], a["system"]) if a else (None, system)
+        proc = db.execute("SELECT id, section_id FROM procedures WHERE source_id=? AND page_from<=? AND page_to>=? "
+                          "ORDER BY page_from DESC, id LIMIT 1", (sid, page, page)).fetchone() if sid and page else None
+        tiers: list[tuple[str, list]] = []
+        fig_cols = "f.id, f.source_id, s.key, f.page, f.idx, f.zone"
+        if sid and page:
+            tiers.append(("page", db.execute(
+                f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.source_id=? AND f.page=? "
+                "ORDER BY f.idx", (sid, page)).fetchall()))
+        if proc:
+            want = (step_text or "").strip()[:24]
+            st = db.execute("SELECT figure_id FROM steps WHERE procedure_id=? AND page=? AND substr(text,1,?)=?",
+                            (proc[0], page, len(want), want)).fetchone() if want else None
+            if st and st[0]:
+                tiers.append(("step", db.execute(f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id "
+                                                 "WHERE f.id=?", (st[0],)).fetchall()))
+            tiers.append(("procedure", db.execute(
+                f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.procedure_id=? "
+                "ORDER BY f.page, f.idx", (proc[0],)).fetchall()))
+        if sid:
+            refs = step_refs(step_text) + [r for (rj,) in (db.execute(
+                "SELECT refs_json FROM steps WHERE procedure_id=?", (proc[0],)).fetchall() if proc else [])
+                for r in json.loads(rj or "[]")]
+            ref_pages = []
+            for r in refs:
+                if "page" in r:
+                    lab = db.execute("SELECT page FROM pages WHERE source_id=? AND label=?",
+                                     (sid, str(r["page"]))).fetchone()
+                    ref_pages.append(lab[0] if lab else r["page"])
+            if ref_pages:
+                marks = ",".join("?" * len(ref_pages))
+                tiers.append(("cross_ref", db.execute(
+                    f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.source_id=? "
+                    f"AND f.page IN ({marks}) ORDER BY f.page, f.idx", (sid, *ref_pages)).fetchall()))
+            if proc and proc[1]:
+                tiers.append(("section", db.execute(
+                    f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.section_id=? "
+                    "ORDER BY f.page, f.idx", (proc[1],)).fetchall()))
+        if sid and page and not (proc and proc[1]):  # no bookmarks: the overview pages just before (as v0.3 did)
+            tiers.append(("nearby", db.execute(
+                f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.source_id=? "
+                "AND f.page BETWEEN ? AND ? ORDER BY ABS(f.page-?), f.idx", (sid, max(1, page - 8), page + 8, page)
+            ).fetchall()))
+        if zone and system:
+            tiers.append(("area", db.execute(
+                f"SELECT {fig_cols} FROM figures f JOIN sources s ON s.id=f.source_id WHERE f.zone=? AND f.system=? "
+                "ORDER BY s.key=? DESC, f.page, f.idx", (zone, system, file)).fetchall()))
+        order = ("step", "page", "procedure", "cross_ref", "section", "nearby", "area")
+        tiers.sort(key=lambda t: order.index(t[0]))
+        for why, figs in tiers:
+            best = None
+            for fid, _sid, key, pg, idx, fzone in figs:
+                if why != "cross_ref" and zone and fzone and fzone != zone:
+                    continue  # never another area of the car
+                items = db.execute("SELECT item, part, notes_json, torque_nm FROM legend_items WHERE figure_id=? "
+                                   "ORDER BY id", (fid,)).fetchall()
+                legend = [{"n": int(i) if str(i).isdigit() else i, "name": p, "notes": json.loads(nj or "[]"),
+                           "torque_nm": t} for i, p, nj, t in items]
+                for item in legend:
+                    sc = _name_score(text, item["name"])
+                    if sc >= PICK_MIN_SCORE and (best is None or sc > best[0]):
+                        best = (sc, {"file": key, "page": pg, "figure": idx, "item": item, "legend": legend,
+                                     "why": why})
+            if best:
+                return best[1]
+    return None
 
 
 def find_figure(library: "Library", file: str, part: str, near: int | None = None, max_pages: int = 12,
@@ -8954,6 +9654,13 @@ class Core:
         except Exception as e:
             print(f"warm-up: search cache failed: {_one_line(e)}", file=sys.stderr)
         times["search"] = time.perf_counter() - t
+        t = time.perf_counter()
+        try:  # catalogue v2: a store from before it (or after new rules) is re-catalogued from the store, no OCR
+            if getattr(self.library, "catalogue_outdated", lambda: False)():
+                self.library.recatalogue()
+                times["catalogue"] = time.perf_counter() - t
+        except Exception as e:
+            print(f"warm-up: re-cataloguing the manuals failed: {_one_line(e)}", file=sys.stderr)
         return times
 
     def model_pulled(self, name: str) -> threading.Thread | None:
@@ -12525,7 +13232,12 @@ class Server:
                         part = (q.get("part") or [""])[0][:120]
                         near = (q.get("near") or [""])[0]
                         try:
-                            got = find_figure(server.core.library, f, part, int(near) if near.isdigit() else None)
+                            lib = server.core.library
+                            step = (q.get("step") or [""])[0][:400]
+                            own = (q.get("own") or ["1"])[0] != "0"  # own=0: `near` is only the answer's first source
+                            got = (pick_figure(lib, f, int(near) if near.isdigit() and own else None, part, step)
+                                   if hasattr(lib, "catalogue_outdated") else
+                                   find_figure(lib, f, part, int(near) if near.isdigit() else None))
                         except Exception as e:
                             return self._json({"error": _one_line(e)}, 500)
                         return self._json({"found": got})
@@ -12591,12 +13303,18 @@ class Server:
                 self._send(200, path.read_bytes(), ctype)
 
             def _page(self, rest: str, q: dict) -> None:
-                from urllib.parse import unquote
+                from urllib.parse import quote, unquote
 
                 parts = rest.split("/")
                 want_meta = parts[-1] == "meta"
                 if want_meta:
                     parts = parts[:-1]
+                trace = None
+                if len(parts) == 4 and parts[2] == "trace" and parts[3].removesuffix(".svg").isdigit():
+                    trace, parts = int(parts[3].removesuffix(".svg")), parts[:2]
+                want_svg = trace is not None or (len(parts) == 2 and parts[1].endswith(".svg"))
+                if want_svg:
+                    parts = [parts[0], parts[1].removesuffix(".svg")]
                 if len(parts) != 2:
                     return self._json({"error": "use /api/page/<file>/<page>[/meta]"}, 404)
                 file, num = unquote(parts[0]), parts[1].removesuffix(".jpg")
@@ -12604,9 +13322,19 @@ class Server:
                 if file not in counts or not num.isdigit() or not 1 <= int(num) <= counts[file]:
                     return self._json({"error": "no such page"}, 404)
                 page = int(num)
+                lib = server.core.library
+                if want_svg:  # catalogue v2: the vector page, or a figure's trace
+                    path = lib.vector_path(file, page, trace) if hasattr(lib, "vector_path") else None
+                    if path is None:
+                        return self._json({"error": "no vector version of this page"}, 404)
+                    return self._send(200, path.read_bytes(), "image/svg+xml", {"ETag": '"' + path.stem + '"'})
                 try:
                     if want_meta:
-                        return self._json(page_meta(server.core.library, file, page))
+                        meta = dict(page_meta(lib, file, page))
+                        if hasattr(lib, "vector_path") and lib.vector_path(file, page) is not None:
+                            meta["svg"] = f"/api/page/{quote(file)}/{page}.svg"
+                        meta["traces"] = lib.vector_figures(file, page) if hasattr(lib, "vector_figures") else []
+                        return self._json(meta)
                     dpi = int((q.get("dpi") or ["200"])[0]) if (q.get("dpi") or ["200"])[0].isdigit() else 200
                     path = render_page_jpeg(server.core.library, file, page, dpi)
                 except Exception as e:

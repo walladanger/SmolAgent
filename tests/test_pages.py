@@ -175,3 +175,16 @@ def test_figure_for_endpoint(page_server):
     none = requests.get(base + "/api/figure-for", params={"file": "Brake System.pdf", "part": "flux capacitor"},
                         headers=h, timeout=60).json()["found"]
     assert none is None
+
+
+def test_vector_page_and_trace_endpoints(page_server):
+    srv, base = page_server
+    h = {app.TOKEN_HEADER: srv.token}
+    meta = requests.get(base + "/api/page/Brake%20System.pdf/1/meta", headers=h, timeout=30).json()
+    assert meta["svg"] == "/api/page/Brake%20System.pdf/1.svg" and meta["traces"] == [0]
+    r = requests.get(base + meta["svg"], headers=h, timeout=30)
+    assert r.status_code == 200 and r.headers["Content-Type"] == "image/svg+xml" and "<svg" in r.text[:400]
+    assert "<path" in r.text
+    t = requests.get(base + "/api/page/Brake%20System.pdf/1/trace/0.svg", headers=h, timeout=30)
+    assert t.status_code == 200 and t.headers["Content-Type"] == "image/svg+xml" and "<svg" in t.text[:400]
+    assert requests.get(base + "/api/page/Brake%20System.pdf/1/trace/5.svg", headers=h, timeout=30).status_code == 404

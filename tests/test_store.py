@@ -23,7 +23,7 @@ def test_open_store_creates_schema(tmp_path):
     assert STORE_TABLES <= names
     assert {"chunks_fts", "diag_fts"} <= names
     meta = dict(conn.execute("SELECT key, value FROM meta"))
-    assert meta["schema_version"] == "1"
+    assert meta["schema_version"] == "2"
     assert meta["embed_model"] == app.EMBED_MODEL and meta["embed_dim"] == "384"
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
