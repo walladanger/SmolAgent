@@ -109,6 +109,7 @@ class Settings:
     chat_max_tools: int = 0  # max tool calls per answer: 0 = the model's default (25 local, 50 cloud), 101 = no limit
     chat_max_minutes: int = 0  # max time per answer in minutes; 0 = no limit
     chat_image_budget: int = 4  # Stage 5: images a vision model keeps in view per answer (1-12)
+    analysis_mode: str = "python"  # Stage 6 (Settings → Tools): "formulas" or "python" (sandboxed analyze)
     chat_auto_open: bool = True  # open the first page an answer cites in the diagram viewer
     chat_cards: str = "auto"  # step cards: auto (jobs and diagnoses) | always | ask (Make step cards button)
     chat_thinking_view: str = "compact"  # the live Thinking panel: compact | expanded | hidden
@@ -3642,7 +3643,8 @@ def parse_answer(raw, counts: dict[str, int], read: set[tuple[str, int]]) -> dic
 
 
 def build_agent(library: "Library", model: "ChatModel | None" = None, structured: bool = False,
-                harness: str = "own", book: "VisionBook | None" = None) -> "OwnLoop | StrandsLoop":
+                harness: str = "own", book: "VisionBook | None" = None, data_files: dict | None = None,
+                python: bool = True) -> "OwnLoop | StrandsLoop":
     """The agent for an answer: the loop picked in Settings (AGENT_LOOPS; the own loop by default, D1') with the
     store tools, the system prompt (plus the step-card format for the HTML UI) and the completion check (R4: cite
     only pages you opened). Every loop takes the same tools and check and emits the same events."""
@@ -3651,6 +3653,8 @@ def build_agent(library: "Library", model: "ChatModel | None" = None, structured
     make = AGENT_LOOPS.get(harness, AGENT_LOOPS["own"])[1]
     book = book if book is not None else VisionBook()
     tools = store_tools(library) + vision_tools(library, book) + calc_tools(book)
+    if data_files:  # Stage 6: the chat's CSV logs
+        tools += data_tools(book, data_files, python)
     return make(tools, system=prompt, check=answer_check(library, structured))
 
 
@@ -7122,6 +7126,8 @@ class VisionBook:
         self.images: dict[str, VisionImage] = {}
         self.marks: list[dict] = []
         self.calcs: list[dict] = []  # Stage 6: calculate / engineering / analyze calls with inputs and outputs
+        self.charts: list[dict] = []  # Stage 6: charts for the answer (log_chart, analyze)
+        self.tables: list[dict] = []  # Stage 6: tables for the answer (analyze)
         self._lock = threading.Lock()
         for d in preset or []:
             self.add(**d)
@@ -7295,7 +7301,7 @@ def vision_tools(library: "Library", book: VisionBook) -> list[AgentTool]:
 def _marks_data(book: VisionBook) -> dict:
     """The marks a model placed (mark_part), split for the UI: rings on manual pages and rings on the user's photos."""
     return {"marks": [m for m in book.marks if "file" in m], "photo_marks": [m for m in book.marks if "photo" in m],
-            "calcs": list(book.calcs)}
+            "calcs": list(book.calcs), "charts": list(book.charts), "tables": list(book.tables)}
 
 
 # ---- calculation and engineering tools (roadmap Stage 6, D7) ----
@@ -7666,6 +7672,388 @@ def calc_tools(book: "VisionBook") -> list[AgentTool]:
     ]
 
 
+# ---- owner data: CSV logs, statistics, charts and sandboxed Python (roadmap Stage 6, D7) ----
+ANALYSIS_MODES = ("formulas", "python")  # Settings → Tools → Analysis: built-in tools only, or also sandboxed Python
+SANDBOX_TIMEOUT_S = 30
+SANDBOX_MAX_MB = 1024
+SANDBOX_MAX_OUT = 20000
+DATA_MAX_ROWS = 500_000
+CHART_MAX_POINTS = 600
+SANDBOX_MODULES = ("math", "statistics", "json", "re", "itertools", "collections", "datetime", "functools",
+                   "csv", "io", "numpy")
+
+
+def _num(x: str):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def read_table(path: str | Path, max_rows: int = DATA_MAX_ROWS) -> dict:
+    """A CSV log as columns: {"columns": [...], "rows": n, "data": {col: list}} with numbers as floats where the whole
+    column parses (blank cells allowed), else strings. Delimiter sniffed (comma, semicolon, tab); decimal commas
+    handled for semicolon files; leading unit/comment lines skipped."""
+    import csv
+
+    raw = Path(path).read_bytes()[:200 * 1024 * 1024]
+    text = raw.decode("utf-8-sig", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("the file is empty")
+    lines = [ln for ln in lines if not ln.lstrip().startswith("#")] or lines  # comment lines (log headers)
+    delim = ","
+    for d in (";", "\t", ","):  # ; and tab first: a comma inside them is a decimal comma
+        counts = [ln.count(d) for ln in lines[:50]]
+        if counts and min(counts) >= 1 and max(counts) - min(counts) <= max(1, min(counts) // 4):
+            delim = d
+            break
+    rows = list(csv.reader(lines[:max_rows + 5], delimiter=delim))
+    width = max(len(r) for r in rows[:50])
+    start = next((i for i, r in enumerate(rows[:20]) if len(r) == width and sum(bool(c.strip()) for c in r) == width), 0)
+    head = [c.strip() or f"col{i + 1}" for i, c in enumerate(rows[start])]
+    seen: dict[str, int] = {}
+    for i, h in enumerate(head):  # duplicate column names get a suffix
+        if h in seen:
+            seen[h] += 1
+            head[i] = f"{h}_{seen[h]}"
+        else:
+            seen[h] = 1
+    body = [r for r in rows[start + 1:] if len(r) == width]
+    if body and all(_num(c) is None for c in body[0]) and len(body) > 1:  # a units row under the header
+        body = body[1:]
+    cols: dict[str, list] = {}
+    for j, h in enumerate(head):
+        cells = [r[j].strip() for r in body]
+        conv = [_num(c.replace(",", ".") if delim == ";" else c) if c else None for c in cells]
+        cols[h] = conv if all(v is not None or not c for v, c in zip(conv, cells)) and any(v is not None for v in conv) \
+            else cells
+    return {"columns": head, "rows": len(body), "data": cols, "truncated": len(rows) > max_rows}
+
+
+def table_preview(t: dict, n: int = 5) -> str:
+    kinds = ", ".join(f"{c} ({'number' if t['data'][c] and isinstance(next((v for v in t['data'][c] if v is not None), ''), float) else 'text'})"
+                      for c in t["columns"][:60])
+    rows = [", ".join(str(t["data"][c][i]) for c in t["columns"][:12]) for i in range(min(n, t["rows"]))]
+    return f"{t['rows']:,} rows. Columns: {kinds}\nFirst rows: " + " | ".join(rows)
+
+
+_COND = re.compile(r"^\s*(.+?)\s*(>=|<=|==|!=|>|<)\s*(-?[\d.]+)\s*$")
+
+
+def _mask(t: dict, where: str):
+    """Row mask for conditions like "RPM > 3000 and Boost >= 1.2" (columns by name, case-insensitive)."""
+    n = t["rows"]
+    keep = np.ones(n, dtype=bool)
+    if not (where or "").strip():
+        return keep
+    for part in re.split(r"\s+and\s+|\s*&&\s*|\s*,\s*", where.strip(), flags=re.I):
+        m = _COND.match(part)
+        if not m:
+            raise ValueError(f"can't read the condition {part!r}: use e.g. RPM > 3000 and Boost >= 1.2")
+        col = _col(t, m.group(1))
+        v = np.array([np.nan if x is None else x for x in t["data"][col]], dtype=float)
+        op, x = m.group(2), float(m.group(3))
+        with np.errstate(invalid="ignore"):
+            keep &= {">": v > x, "<": v < x, ">=": v >= x, "<=": v <= x, "==": v == x, "!=": v != x}[op]
+    return keep
+
+
+def _col(t: dict, name: str) -> str:
+    want = str(name).strip().lower()
+    for c in t["columns"]:
+        if c.lower() == want:
+            return c
+    near = [c for c in t["columns"] if want in c.lower()]
+    if len(near) == 1:
+        return near[0]
+    raise ValueError(f"No column {name!r}. Columns: {', '.join(t['columns'][:60])}")
+
+
+def _arr(t: dict, col: str):
+    vals = t["data"][col]
+    if not vals or not isinstance(next((v for v in vals if v is not None), ""), float):
+        raise ValueError(f"column {col!r} is text, not numbers")
+    return np.array([np.nan if v is None else v for v in vals], dtype=float)
+
+
+def _downsample(x, ys: list, n: int = CHART_MAX_POINTS):
+    if len(x) <= n:
+        return x, ys
+    idx = np.linspace(0, len(x) - 1, n).round().astype(int)
+    return x[idx], [y[idx] for y in ys]
+
+
+SANDBOX_RUNNER = r'''
+import json, sys, io, math, statistics, re, itertools, collections, datetime, functools, csv
+import numpy as np
+scratch = sys.argv[-1]
+job = json.load(open(scratch + "/job.json", encoding="utf-8"))
+out_path = scratch + "/result.json"
+charts, tables, buf = [], [], io.StringIO()
+data = {}
+for name, t in job["data"].items():
+    cols = {}
+    for c, v in t["data"].items():
+        cols[c] = np.array([np.nan if x is None else x for x in v], dtype=float) if t["kinds"][c] == "number" else list(v)
+    data[name] = cols
+def chart(title, x, *series, xlabel="", names=None):
+    """Draw a line chart in the answer: chart("Boost vs RPM", rpm, boost, target, names=["boost", "target"])."""
+    xs = [float(v) for v in np.asarray(x, dtype=float)]
+    ss = [[float(v) for v in np.asarray(s, dtype=float)] for s in series]
+    charts.append({"title": str(title), "x": xs, "xlabel": xlabel,
+                   "series": [{"name": (names or [])[i] if names and i < len(names) else f"series {i + 1}", "y": s}
+                              for i, s in enumerate(ss)]})
+def table(rows, header=None):
+    """Show a table in the answer: table([[1, 2], [3, 4]], header=["a", "b"])."""
+    tables.append({"header": [str(h) for h in header] if header else None,
+                   "rows": [[str(c) for c in r] for r in list(rows)[:200]]})
+ALLOWED = set(json.loads(sys.argv[-2]))
+def audit(event, args):
+    if event == "import":
+        top = str(args[0]).split(".")[0]
+        if top not in ALLOWED and top not in sys.builtin_module_names and top not in sys.modules:
+            raise PermissionError("import of %s is not allowed in the sandbox" % args[0])
+    elif event == "open":
+        path, mode = str(args[0] or ""), str(args[1] or "r")
+        import os.path as _p
+        real = _p.realpath(path) if path and not path.isdigit() else ""
+        if real and not real.startswith(_p.realpath(scratch)):
+            raise PermissionError("files outside the scratch folder are not allowed")
+    elif event.startswith(("socket.", "subprocess.", "os.system", "os.exec", "os.spawn", "os.fork", "os.posix_spawn",
+                           "os.startfile", "ctypes.", "winreg.", "os.remove", "os.rename", "os.rmdir", "shutil.",
+                           "os.chdir", "os.kill", "signal.", "_winapi.", "webbrowser.", "urllib.", "http.")):
+        raise PermissionError("%s is not allowed in the sandbox" % event)
+g = {"np": np, "numpy": np, "math": math, "statistics": statistics, "data": data, "chart": chart, "table": table,
+     "__name__": "__sandbox__", "__builtins__": __builtins__}
+result = {"stdout": "", "charts": [], "tables": [], "error": None}
+code = compile(job["code"], "<analysis>", "exec")
+sys.addaudithook(audit)
+old = sys.stdout
+sys.stdout = buf
+try:
+    exec(code, g)
+except BaseException as e:
+    result["error"] = "%s: %s" % (type(e).__name__, e)
+finally:
+    sys.stdout = old
+result["stdout"], result["charts"], result["tables"] = buf.getvalue(), charts, tables
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(result, f)
+'''
+
+
+def _rss_mb(proc) -> float:
+    """Resident memory of a child process in MB (Linux /proc, Windows psapi), 0 if unknown."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class PMC(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+            c = PMC()
+            c.cb = ctypes.sizeof(c)
+            if ctypes.windll.psapi.GetProcessMemoryInfo(int(proc._handle), ctypes.byref(c), c.cb):
+                return c.PagefileUsage / 1e6
+            return 0.0
+        with open(f"/proc/{proc.pid}/status") as f:
+            for ln in f:
+                if ln.startswith("VmRSS:"):
+                    return int(ln.split()[1]) / 1024
+    except Exception:
+        return 0.0
+    return 0.0
+
+
+def sandbox_command(scratch: Path) -> list[str]:
+    """How to start the sandbox child: the frozen app with --sandbox, or this Python with app.py."""
+    tail = [json.dumps(list(SANDBOX_MODULES)), str(scratch)]
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--sandbox"] + tail
+    return [sys.executable, "-S", "-B", str(scratch / "runner.py")] + tail  # no site: numpy via PYTHONPATH only
+
+
+def run_sandbox(code: str, tables: dict[str, dict], timeout_s: float = SANDBOX_TIMEOUT_S,
+                max_mb: float = SANDBOX_MAX_MB, stop: threading.Event | None = None) -> dict:
+    """Run model-written analysis code in a separate process: no network, no files outside its scratch folder, no
+    imports beyond SANDBOX_MODULES, killed after timeout_s or above max_mb. Returns stdout, charts, tables, error."""
+    if len(code) > 20000:
+        return {"stdout": "", "charts": [], "tables": [], "error": "code too long (20,000 characters at most)"}
+    root = data_dir() / "scratch"
+    root.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix="smol-sbx-", dir=root))
+    try:
+        payload = {"code": code, "data": {}}
+        for name, t in tables.items():
+            kinds = {c: ("number" if t["data"][c] and isinstance(next((v for v in t["data"][c] if v is not None), ""), float)
+                         else "text") for c in t["columns"]}
+            payload["data"][name] = {"data": t["data"], "kinds": kinds}
+        (scratch / "job.json").write_text(json.dumps(payload), "utf-8")
+        (scratch / "runner.py").write_text(SANDBOX_RUNNER, "utf-8")
+        env = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "PATH", "TEMP", "TMP", "LANG")}
+        env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", NO_PROXY="*", HTTP_PROXY="http://0.0.0.0:9",
+                   HTTPS_PROXY="http://0.0.0.0:9", OPENBLAS_NUM_THREADS="2", OMP_NUM_THREADS="2")
+        if not getattr(sys, "frozen", False):  # the venv's site-packages for numpy, without the rest of site
+            import numpy as _np
+            env["PYTHONPATH"] = str(Path(_np.__file__).parent.parent)
+        flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+        proc = subprocess.Popen(sandbox_command(scratch), cwd=scratch, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags)
+        t0, why = time.monotonic(), None
+        while proc.poll() is None:
+            if time.monotonic() - t0 > timeout_s:
+                why = f"stopped after {timeout_s:g} s (time limit)"
+            elif _rss_mb(proc) > max_mb:
+                why = f"stopped above {max_mb:g} MB (memory limit)"
+            elif stop is not None and stop.is_set():
+                why = "stopped"
+            if why:
+                proc.kill()
+                proc.wait(5)
+                return {"stdout": "", "charts": [], "tables": [], "error": why}
+            time.sleep(0.05)
+        res_path = scratch / "result.json"
+        if not res_path.exists():
+            err = (proc.stderr.read() or b"").decode("utf-8", "replace")[-1500:] if proc.stderr else ""
+            return {"stdout": "", "charts": [], "tables": [], "error": f"the sandbox failed: {err.strip() or proc.returncode}"}
+        res = json.loads(res_path.read_text("utf-8"))
+        res["stdout"] = res.get("stdout", "")[:SANDBOX_MAX_OUT]
+        for c in res.get("charts", [])[:6]:
+            x = np.asarray(c["x"], dtype=float)
+            xs, ys = _downsample(x, [np.asarray(s["y"], dtype=float) for s in c["series"]])
+            c["x"] = [round(float(v), 6) for v in xs]
+            for s, y in zip(c["series"], ys):
+                s["y"] = [None if not np.isfinite(v) else round(float(v), 6) for v in y]
+        res["charts"] = res.get("charts", [])[:6]
+        return res
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _sandbox_child(argv: list[str]) -> int:
+    """`app --sandbox <modules json> <scratch>`: run the job in scratch (see run_sandbox). Imports nothing of the app."""
+    scratch = argv[-1]
+    sys.argv = ["sandbox"] + argv
+    code = compile(Path(scratch, "runner.py").read_text("utf-8"), "<sandbox>", "exec")
+    exec(code, {"__name__": "__main__"})
+    return 0
+
+
+def data_tools(book: "VisionBook", files: dict[str, dict], python: bool) -> list[AgentTool]:
+    """log_stats and log_chart over the user's attached CSV logs (data1, data2 ...); with python=True also analyze
+    (sandboxed Python). Calls go to book.calcs (re-runnable) and charts to book.charts."""
+    cache: dict[str, dict] = {}
+
+    def table(name) -> tuple[str, dict]:
+        name = str(name or "").strip() or (next(iter(files)) if len(files) == 1 else "")
+        if name not in files:
+            raise ValueError(f"No data file {name!r}. Attached: {', '.join(files) or 'none'}")
+        if name not in cache:
+            cache[name] = read_table(files[name]["path"])
+        return name, cache[name]
+
+    def log_stats(args: dict, ctx: LoopContext) -> ToolResult:
+        name, t = table(args.get("data"))
+        keep = _mask(t, args.get("where") or "")
+        cols = [_col(t, c) for c in (args.get("columns") or [])] or \
+            [c for c in t["columns"] if t["data"][c] and isinstance(next((v for v in t["data"][c] if v is not None), ""), float)][:20]
+        lines = [f"{name}: {int(keep.sum()):,} of {t['rows']:,} rows" + (f" where {args['where']}" if args.get("where") else "")]
+        stats = {}
+        for c in cols:
+            v = _arr(t, c)[keep]
+            v = v[np.isfinite(v)]
+            if not len(v):
+                lines.append(f"{c}: no values")
+                continue
+            p = np.percentile(v, [5, 50, 95])
+            stats[c] = {"min": float(v.min()), "max": float(v.max()), "mean": float(v.mean()), "p5": float(p[0]),
+                        "median": float(p[1]), "p95": float(p[2]), "n": int(len(v))}
+            lines.append(f"{c}: min {_fmt(v.min())}, p5 {_fmt(p[0])}, median {_fmt(p[1])}, mean {_fmt(v.mean())}, "
+                         f"p95 {_fmt(p[2])}, max {_fmt(v.max())} (n={len(v):,})")
+        text = "\n".join(lines) + "\nCite this as (data: " + files[name]["name"] + ")."
+        book.add_calc("log_stats", args, text, stats)
+        return ToolResult(text)
+
+    def log_chart(args: dict, ctx: LoopContext) -> ToolResult:
+        name, t = table(args.get("data"))
+        keep = _mask(t, args.get("where") or "")
+        xc = _col(t, args.get("x") or t["columns"][0])
+        ycs = [_col(t, y) for y in (args.get("y") or [])][:6]
+        if not ycs:
+            return ToolResult("Give y: the columns to draw against x.")
+        x = _arr(t, xc)[keep]
+        ys = [_arr(t, y)[keep] for y in ycs]
+        order = np.argsort(x, kind="stable") if args.get("sort") else np.arange(len(x))
+        x, ys = x[order], [y[order] for y in ys]
+        xs, yd = _downsample(x, ys)
+        title = str(args.get("title") or f"{', '.join(ycs)} vs {xc}")[:100]
+        with book._lock:
+            if len(book.charts) >= 6:
+                return ToolResult("Six charts is the limit for one answer.")
+            book.charts.append({"title": title, "xlabel": xc, "x": [round(float(v), 6) for v in xs],
+                                "series": [{"name": n, "y": [None if not np.isfinite(v) else round(float(v), 6) for v in y]}
+                                           for n, y in zip(ycs, yd)], "source": files[name]["name"]})
+        book.add_calc("log_chart", args, f"chart: {title} ({len(x):,} points from {files[name]['name']})")
+        return ToolResult(f"Chart added to the answer: {title} ({len(x):,} rows, drawn with up to {CHART_MAX_POINTS} "
+                          "points). Describe what it shows in your answer.")
+
+    def analyze(args: dict, ctx: LoopContext) -> ToolResult:
+        code = str(args.get("code") or "")
+        if not code.strip():
+            return ToolResult("Give code: Python using np, data['data1']['RPM'], print(), chart() and table().")
+        tables = {}
+        for n in files:
+            try:
+                tables[n] = table(n)[1]
+            except ValueError as e:
+                return ToolResult(f"{n}: {e}")
+        res = run_sandbox(code, tables, stop=ctx.stop)
+        with book._lock:
+            for c in res.get("charts", []):
+                if len(book.charts) < 6:
+                    book.charts.append({**c, "source": "analysis"})
+            book.tables.extend(res.get("tables", [])[: max(0, 6 - len(book.tables))])
+        text = (res.get("stdout") or "").strip()
+        if res.get("tables"):
+            text += f"\n[{len(res['tables'])} table(s) added to the answer]"
+        if res.get("charts"):
+            text += f"\n[{len(res['charts'])} chart(s) added to the answer]"
+        if res.get("error"):
+            text += f"\nERROR: {res['error']}"
+        book.add_calc("analyze", {"code": code}, text or "(no output)", {"error": res.get("error")})
+        return ToolResult((text or "(no output: print() what you need)") + "\nCite results as (analysis).")
+
+    data_arg = {"type": "string", "description": "data file id (data1, data2 ...); optional with one file"}
+    tools = [
+        AgentTool("log_stats", "Statistics of the user's attached data (CSV datalog): min, p5, median, mean, p95, max "
+                  "per column, optionally only rows matching a condition.",
+                  {"type": "object", "properties": {"data": data_arg,
+                                                    "columns": {"type": "array", "items": {"type": "string"}},
+                                                    "where": {"type": "string", "description": "e.g. RPM > 3000 and Throttle >= 90"}},
+                   "required": []}, log_stats),
+        AgentTool("log_chart", "Draw columns of the user's data against another (e.g. boost and target vs RPM) as a "
+                  "chart in the answer.",
+                  {"type": "object", "properties": {"data": data_arg, "x": {"type": "string"},
+                                                    "y": {"type": "array", "items": {"type": "string"}},
+                                                    "where": {"type": "string"}, "title": {"type": "string"},
+                                                    "sort": {"type": "boolean", "description": "sort by x"}},
+                   "required": ["y"]}, log_chart),
+    ]
+    if python:
+        tools.append(AgentTool(
+            "analyze", "Run Python (numpy, math, statistics) on the user's data in a locked sandbox: no files, network "
+            "or other imports, 30 s. data['data1'] is a dict of columns (numpy arrays for numbers). print() results; "
+            "chart(title, x, y1, y2, names=[...]) and table(rows, header=[...]) add to the answer.",
+            {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}, analyze,
+            timeout_s=SANDBOX_TIMEOUT_S + 15))
+    return tools
+
+
 def enforce_image_budget(messages: list[dict], budget: int) -> None:
     """Keep the newest `budget` tool images visible (Stage 5); older ones become a placeholder line. The user's own
     photos (in user messages) always stay."""
@@ -7685,7 +8073,7 @@ def enforce_image_budget(messages: list[dict], budget: int) -> None:
 # ---- attachments and point-and-ask (roadmap Stage 10) ----
 UPLOAD_MAX = 25 * 1024 * 1024
 UPLOAD_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "application/pdf": ".pdf"}
-_UPLOAD_ID = re.compile(r"^[0-9a-f]{12}\.(jpg|png|webp|pdf)$")
+_UPLOAD_ID = re.compile(r"^[0-9a-f]{12}\.(jpg|png|webp|pdf|csv)$")
 NO_VISION_TEXT = ("None of your models can see photos. Pick a vision model (for example inkling-2-mini) for "
                   "Thorough or as the two-model check partner in Settings → Models, or use a cloud model.")
 PHOTO_PROMPT = """The user attached {n} photo(s) of a car part (the first image{s}). Identify the part in the photo, then
@@ -7702,13 +8090,24 @@ the page, and answer with kind "check": one step per value, "title" = the item, 
 <value>", "chips" = ["Match"] or ["Mismatch"] (or ["Not in the manual"]), and the page you read."""
 
 
-def save_upload(chat: str, data: bytes, ctype: str) -> str:
-    """Store an attachment under data_dir()/uploads/<chat>/; returns its id (file name)."""
+def upload_kind(uid: str) -> str:
+    return "pdf" if uid.endswith(".pdf") else "csv" if uid.endswith(".csv") else "image"
+
+
+def save_upload(chat: str, data: bytes, ctype: str, name: str = "") -> str:
+    """Store an attachment under data_dir()/uploads/<chat>/; returns its id (file name). CSV logs (Stage 6) are
+    recognised by type or, since Windows browsers send CSV as Excel or plain text, by a .csv name."""
     if not re.fullmatch(r"[0-9a-f]{12}", chat or ""):
         raise ValueError("unknown chat")
-    ext = UPLOAD_TYPES.get((ctype or "").split(";")[0].strip().lower())
+    ct = (ctype or "").split(";")[0].strip().lower()
+    ext = UPLOAD_TYPES.get(ct)
+    if ct == "text/csv" or (name.lower().endswith(".csv") and ct in ("application/vnd.ms-excel", "text/plain",
+                                                                         "application/octet-stream", "")):
+        ext = ".csv"
+        if b"\x00" in data[:4096]:
+            raise ValueError("That file isn't a text CSV.")
     if ext is None:
-        raise ValueError("Attach a photo (JPEG, PNG, WebP) or a PDF.")
+        raise ValueError("Attach a photo (JPEG, PNG, WebP), a PDF or a CSV log.")
     if not data or len(data) > UPLOAD_MAX:
         raise ValueError("Attachments must be under 25 MB.")
     if ext == ".pdf" and not data.startswith(b"%PDF"):
@@ -8173,6 +8572,7 @@ class ChatSession:
         self.stop = threading.Event()  # Stop (Stage 3): ends the current answer's loop
         self.header = ""  # who answered last (Keep going continues with the same model)
         self.summarising = False  # older turns are being summarised in the background
+        self.data_files: dict[str, dict] = {}  # Stage 6: CSV logs attached in this chat (data1 ...), for follow-ups
 
 
 SUMMARY_AT = 0.7  # summarise the oldest turns past this share of the context (Stage 4.6)
@@ -9060,6 +9460,15 @@ class Core:
         for r in (refs or [])[:6]:
             extra.append(point_text(self.library, r))
         photos = [a for a in attachments or [] if a.get("kind") == "image"]
+        logs = [a for a in attachments or [] if a.get("kind") == "csv"][:4]
+        for i, a in enumerate(logs, 1):
+            try:
+                prev = table_preview(read_table(a["path"]))
+                meta.append({"kind": "data", "id": f"data{i}", "path": a["path"], "name": a.get("name", f"data{i}.csv")})
+                extra.append(f"Attached data data{i} = {a.get('name', 'log.csv')}: {prev}\nUse log_stats, log_chart"
+                             " (or analyze) on it; cite results as (data: file name).")
+            except Exception as e:
+                extra.append(f"(The attached CSV {a.get('name')} could not be read: {_one_line(e)}.)")
         for a in attachments or []:
             if a.get("kind") == "pdf":
                 try:
@@ -9081,7 +9490,8 @@ class Core:
                 images.extend(c[3] for c in cands)
                 meta.extend({"kind": "page", "box": c[4], "file": c[0], "page": c[1]} for c in cands)
             extra.append(PHOTO_PROMPT.format(n=len(photos[:4]), s="s" if len(photos) > 1 else "", cands=caption))
-        task = question.strip() or ("Explain this." if refs else "What is this?" if photos else "Check this against the manual.")
+        task = question.strip() or ("Explain this." if refs else "What is this?" if photos else
+                                    "Look at this log: what stands out?" if logs else "Check this against the manual.")
         return (task + ("\n\n" + "\n\n".join(extra) if extra else "")), images, meta
 
     def _candidate_figures(self, question: str, n: int = 3) -> list[tuple]:
@@ -9220,9 +9630,14 @@ class Core:
             msgs = list(session.messages) + [{"role": "user", "content": question,
                                               "images": [_jpeg_bytes(im) for im in images]}]
             info: dict = {"load_s": prep_s if prep_s >= 0.5 else None}  # loading the model happens in _prepare
-            book = VisionBook(preset if images else None)
+            pre = preset or []
+            book = VisionBook([d for d in pre if d["kind"] in ("photo", "page")] if images else None)
+            n0 = len(session.data_files)
+            for d in pre:
+                if d["kind"] == "data":  # numbered after the chat's earlier logs, so data1 stays data1
+                    session.data_files[f"data{n0 + int(d['id'][4:])}"] = {"path": d["path"], "name": d["name"]}
             answer, read, usage = yield from self._run_loop(model, msgs, structured, stop=session.stop, info=info,
-                                                            book=book)
+                                                            book=book, data_files=session.data_files)
             if info["stopped"] and answer:  # keep what was written so a follow-up knows about it
                 msgs.append({"role": "assistant", "content": answer + " [stopped by the user]"})
             session.messages = compact_history(msgs)
@@ -9342,13 +9757,15 @@ class Core:
 
     def _run_loop(self, model: "ChatModel", msgs: list[dict], structured: bool, label: str = "",
                   stop: threading.Event | None = None, info: dict | None = None,
-                  budget: "Budget | None" = None, book: "VisionBook | None" = None):
+                  budget: "Budget | None" = None, book: "VisionBook | None" = None,
+                  data_files: dict | None = None):
         """Run the agent loop for one answer: yields Events, returns (answer, pages read, last usage). `msgs`
         (history + the new question) is extended with the turn's messages. Events: step lines for the v0.3 UI
         (tool lines carry data {"tool": True}), and the Stage 3 live ones: delta and thinking text as it streams,
         tool start/end with times and a short result, meter (budget use). `info` gets thinking, stopped,
         budget_hit and the footer numbers."""
-        loop = build_agent(self.library, model, structured, self.settings.harness, book=book)
+        loop = build_agent(self.library, model, structured, self.settings.harness, book=book, data_files=data_files,
+                           python=self.settings.analysis_mode == "python")
         budget = budget or loop_budget(model, self.settings)
         answer, read, usage = None, set(), {}
         info = info if info is not None else {}
@@ -9484,6 +9901,12 @@ class Core:
                     else f'calculated {str(args.get("expression", ""))[:60]}')
         if name == "engineering":
             return f'worked out {args.get("formula", "")}'
+        if name == "log_stats":
+            return f'summarised {args.get("data") or "the log"}' + (f' where {args["where"]}' if args.get("where") else "")
+        if name == "log_chart":
+            return f'charted {", ".join(args.get("y") or [])} vs {args.get("x", "")}'
+        if name == "analyze":
+            return "ran an analysis in the sandbox"
         return None
 
     def _pages_for(self, answer: str) -> list[tuple[str, int, Path]]:
@@ -11220,7 +11643,7 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
     return replace(s, **changes)
 
 
-_CHOICES = {"provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
+_CHOICES = {"analysis_mode": ANALYSIS_MODES, "provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
             "check_mode": ("off", "review", "consensus"), "harness": tuple(AGENT_LOOPS),
             "thorough_provider": ("local",) + CLOUD_IDS,
             "quick_provider": ("local",) + CLOUD_IDS, "preset": ("",) + PRESET_IDS,
@@ -12510,7 +12933,7 @@ class Server:
                         if path is None:
                             return self._json({"error": "no such attachment"}, 404)
                         ctype = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
-                                 ".pdf": "application/pdf"}[path.suffix]
+                                 ".pdf": "application/pdf", ".csv": "text/csv; charset=utf-8"}[path.suffix]
                         return self._send(200, path.read_bytes(), ctype)
                     if url.path.startswith("/api/page/"):
                         return self._page(url.path[len("/api/page/"):], q)
@@ -12661,10 +13084,10 @@ class Server:
                     chat = (q.get("chat") or [""])[0]
                     name = Path((q.get("name") or ["attachment"])[0]).name[:120] or "attachment"
                     try:
-                        uid = save_upload(chat, data, self.headers.get("Content-Type") or "")
+                        uid = save_upload(chat, data, self.headers.get("Content-Type") or "", name)
                     except ValueError as e:
                         return self._json({"error": str(e)}, 400)
-                    return self._json({"id": uid, "name": name, "kind": "pdf" if uid.endswith(".pdf") else "image"})
+                    return self._json({"id": uid, "name": name, "kind": upload_kind(uid)})
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
@@ -12708,7 +13131,7 @@ class Server:
                         if path is None:
                             return self._json({"error": "attachment not found: upload it to this chat first"}, 400)
                         atts.append({"id": uid, "path": str(path), "name": str(a.get("name") or uid)[:120],
-                                     "kind": "pdf" if path.suffix == ".pdf" else "image"})
+                                     "kind": upload_kind(path.name)})
                     refs = [r for r in (body.get("refs") or []) if isinstance(r, dict)][:6] \
                         if isinstance(body.get("refs"), list) else []
                     server.chats.ask(run, question[:4000], mode, atts, refs, keep_going=bool(body.get("keep_going")))
@@ -13551,6 +13974,9 @@ def _stress_cli(args: argparse.Namespace, core: "Core | None" = None, root: Path
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--sandbox"]:  # Stage 6: the analysis sandbox child (run_sandbox); nothing else of the app runs
+        return _sandbox_child(argv[1:])
     _ensure_std_streams()
     args = parse_args(argv)
     if args.selftest:
