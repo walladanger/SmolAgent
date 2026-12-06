@@ -1,0 +1,14 @@
+{
+  "name": "smoke",
+  "version": 1,
+  "about": "Three cases on the built-in sample manual (app.make_sample_pdf) so the bake-off runs anywhere. The real manual set is T2.1 (checkset/manual-v1.json), drafted from the owner's manuals.",
+  "manuals": "sample",
+  "cases": [
+    {"id": "lookup", "kind": "look-up", "question": "Which relay is shown in the sample diagram?",
+     "expect": {"any": ["167"], "cites": [{"file": "sample.pdf", "page": 2}]}},
+    {"id": "howto", "kind": "how-to", "question": "How do I remove the brake caliper?", "session": "chain",
+     "expect": {"all": ["guide bolt"], "cites": [{"file": "sample.pdf", "page": 1}], "cards": true}},
+    {"id": "followup", "kind": "follow-up", "question": "How many bolts was that?", "session": "chain",
+     "expect": {"any": ["two", "2"]}}
+  ]
+}

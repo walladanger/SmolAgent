@@ -944,7 +944,12 @@ window.__refresh=refresh;refresh();loadModels();let tickN=0;const gpuPoll=()=>ap
 addEventListener('hashchange',()=>{if(location.hash==='#config'||location.hash==='#setup')loadModels();if(location.hash==='#library'||location.hash==='#setup')loadLib()});loadLib();
 }
 // ---- Settings → Performance (roadmap v0.4 Stage 0): live meter and stress test ----
-const P={samples:[],last:0,st:null,runs:null,plan:null,wasRunning:false,tests:new Set(['cold_load','speed','ramp','context','internals']),models:null,cloudOn:new Set(),cloudModels:'',open:{m:true,t:true,r:true}};
+const P={samples:[],last:0,st:null,runs:null,plan:null,wasRunning:false,tests:new Set(['cold_load','speed','ramp','context','internals']),models:null,cloudOn:new Set(),cloudModels:'',open:{m:true,t:true,r:true,b:true},bake:null,bLoops:new Set(['own','strands','strands-app']),bWas:false};
+// T2.2: the agent-loop bake-off (Stage 2): the check set through each ticked loop, scorecard side by side
+const BLOOPS=[['own','Own loop','The app\'s own agent loop (default)'],['strands','Strands','Strands with its own model clients'],['strands-app','Strands on the app\'s backends','Strands\' loop, the app\'s backends: only the loop differs']];
+function pBake(){const b=P.bake&&P.bake.progress,run=!!(P.bake&&P.bake.running);if(!b)return '';
+  const pct=b.total?Math.round(100*b.done/b.total):0,rep=b.report;
+  return `<div class="row" style="border:0"><div><div class="lab"><div><b>${run?'Running':'Finished'}</b><small>${run?esc(`${b.loop} · ${b.case}`):(b.error?esc(b.error):'Scorecard saved with the past runs.')}</small></div></div></div><div><div class="ctxline"><i style="width:${pct}%"></i></div><small class="pm">${b.done} of ${b.total} steps</small></div></div>${rep?`<div style="overflow-x:auto"><table class="mdl"><thead><tr><th>Measure</th>${rep.loops.map(o=>`<th>${esc(o.label)}</th>`).join('')}</tr></thead><tbody>${rep.columns.map(c=>`<tr><td>${esc(c)}</td>${rep.loops.map(o=>`<td class="n">${esc(o.summary[c]??'–')}</td>`).join('')}</tr>`).join('')}</tbody></table></div><div class="ctl" style="justify-content:flex-end;margin-top:6px"><button type="button" data-perf="open" data-id="${esc(b.report_id)}">Open scorecard</button></div>`:''}<pre class="plog">${esc((b.log||[]).slice(-14).join('\n'))}</pre>`}
 const PTESTS=[['cold_load','Cold load','Load time and VRAM per model'],['speed','Single-model speed','Short and long prompts, a long answer, thinking on and off, a structured answer'],['ramp','Concurrency ramp','1 to N models at once, then 1, 2 and 4 requests per model. With 2 local + 2 cloud models picked it also runs the R1 check'],['context','Context stress','Grows one conversation until the context is nearly full'],['soak','Soak','Keeps the models busy for the minutes below and watches heat, clocks, VRAM and errors'],['internals','App internals','Search, page render, OCR, indexing and the agent loop, no model time']];
 const PCLOUD={openai:'OpenAI',anthropic:'Anthropic',gemini:'Google Gemini'};
 const PCOL=['#2f6fde','#d9822b','#2e9e6a','#b4457f','#7a5af8','#8a8f98'];
@@ -977,6 +982,10 @@ function perfHtml(){if(DEMO)return `<div class="sec"><header><h2>Performance</h2
 <div class="row"><div><div class="lab"><div><b>Limits</b><small>Any GPU at this temperature stops the run. Cloud requests stop at the token cap.</small></div></div></div><div class="ctl" style="flex-wrap:wrap"><label>Soak <input type="number" id="pMin" min="1" max="240" value="${c.min}" style="width:70px"> min</label><label>Stop at <input type="number" id="pTemp" min="50" max="100" value="${c.temp}" style="width:70px"> °C</label><label>Cloud cap <input type="number" id="pCap" min="0" step="10000" value="${c.cap}" style="width:110px"> tokens</label></div></div>
 <div class="row"><div></div><div class="ctl"><button type="button" data-perf="plan" ${dis}>Check plan</button><button type="button" class="pri" data-perf="run" ${dis}>Run</button><button type="button" data-perf="stop" ${run?'':'disabled'}>Stop</button></div></div>
 <div id="pPlan">${pPlan()}</div><div id="pRun">${pRun()}</div></details>
+<details class="box sec" ${P.open.b?'open':''} data-pfold="b"><summary><b>Agent-loop bake-off</b></summary>
+<div class="row" style="border:0"><div><div class="lab"><div><b>Loops</b><small>Each ticked loop answers the check set with the model set for Thorough. At least one.</small></div></div></div><div class="pchk">${BLOOPS.map(([k,t,d])=>`<label class="toggle" title="${esc(d)}"><input type="checkbox" data-bloop="${k}" ${P.bLoops.has(k)?'checked':''} ${P.bake&&P.bake.running?'disabled':''}>${esc(t)}</label>`).join('')}</div></div>
+<div class="row"><div><div class="lab"><div><b>What it measures</b><small>Check-set score, step cards, first token, answer time, Stop latency, think and num_ctx on the wire, tool images, two answers at once, import time, adapter size.</small></div></div></div><div class="ctl"><button type="button" class="pri" data-perf="bake" ${P.bake&&P.bake.running||!P.bLoops.size||run?'disabled':''}>Run bake-off</button><button type="button" data-perf="bstop" ${P.bake&&P.bake.running?'':'disabled'}>Stop</button></div></div>
+<div id="pBake">${pBake()}</div></details>
 <details class="box sec" ${P.open.r?'open':''} data-pfold="r"><summary><b>Past runs</b></summary><div id="pRuns">${pRuns()}</div></details></div>`}
 function pReq(){const cm=P.cloudModels.split(',').map(x=>x.trim()).filter(x=>x&&P.cloudOn.has(x.split('/')[0]));const n=(id,d)=>{const e=$('#'+id);const v=e?parseInt(e.value,10):NaN;return isNaN(v)?d:v};const c=S.perfCfg||{};
   return {tests:[...P.tests],models:[...perfModels(),...cm],cloud_ok:[...P.cloudOn],minutes:n('pMin',c.min||5),temp_limit:n('pTemp',c.temp||85),cloud_cap:n('pCap',c.cap||200000)}}
@@ -1000,19 +1009,25 @@ async function pPoll(){if(DEMO||document.hidden||S.view!=='config'||S.sec!=='per
   (r.meter||[]).forEach(s=>{P.samples.push(s);P.last=Math.max(P.last,s.t)});P.samples=P.samples.slice(-300);P.st=r;
   if(P.wasRunning&&!r.running){loadRuns();renderCfg()}else if(!P.wasRunning&&r.running)renderCfg();P.wasRunning=!!r.running;pPaint()}catch(e){}}
 setInterval(pPoll,1000);
+async function bPoll(){if(DEMO||document.hidden||S.view!=='config'||S.sec!=='perf')return;try{P.bake=await api('/api/perf/bakeoff');const el=$('#pBake');if(el){el.innerHTML=pBake();const lg=el.querySelector('.plog');if(lg)lg.scrollTop=lg.scrollHeight}
+  if(P.bWas&&!P.bake.running){P.bWas=false;loadRuns();renderCfg()}else if(P.bake.running&&!P.bWas){P.bWas=true;renderCfg()}}catch(e){}}
+setInterval(bPoll,1000);
 $('#cfgBox').addEventListener('click',async e=>{const b=e.target.closest('[data-perf]');if(!b)return;const a=b.dataset.perf;
   try{if(a==='plan'){P.plan=await post('/api/perf/plan',pReq());$('#pPlan').innerHTML=pPlan();return}
   if(a==='run'){const q=pReq();P.plan=await post('/api/perf/plan',q);$('#pPlan').innerHTML=pPlan();if(P.plan.problems&&P.plan.problems.length)return;
     await api('/api/settings',{method:'POST',body:JSON.stringify({perf_temp_limit:q.temp_limit,perf_cloud_cap:q.cloud_cap,perf_soak_minutes:q.minutes})}).then(applyState).catch(()=>{});
     await post('/api/perf/run',q);P.plan=null;P.wasRunning=true;toast('Stress test started');await pPoll();renderCfg();return}
   if(a==='stop'){await post('/api/perf/stop',{});toast('Stopping…');return}
+  if(a==='bake'){await post('/api/perf/bakeoff',{loops:[...P.bLoops]});P.bWas=true;toast('Bake-off started');await bPoll();renderCfg();return}
+  if(a==='bstop'){await post('/api/perf/bakeoff/stop',{});toast('Stopping…');return}
   if(a==='open'){const r=await post('/api/perf/open',{id:b.dataset.id});if(!r.opened)window.open(r.url,'_blank');return}}
   catch(err){toast(err.message)}});
 $('#cfgBox').addEventListener('change',e=>{const t=e.target,d=t.dataset;
   if(d.ptest){t.checked?P.tests.add(d.ptest):P.tests.delete(d.ptest);P.plan=null;return}
   if(d.pmodel){const m=perfModels();t.checked?m.add(d.pmodel):m.delete(d.pmodel);P.plan=null;return}
   if(d.pcloud){t.checked?P.cloudOn.add(d.pcloud):P.cloudOn.delete(d.pcloud);P.plan=null;return}
-  if(t.id==='pCloudM'){P.cloudModels=t.value;P.plan=null}});
+  if(t.id==='pCloudM'){P.cloudModels=t.value;P.plan=null}
+  if(d.bloop){t.checked?P.bLoops.add(d.bloop):P.bLoops.delete(d.bloop);const r=$('[data-perf="bake"]');if(r)r.disabled=!P.bLoops.size||!!(P.bake&&P.bake.running)}});
 $('#cfgBox').addEventListener('toggle',e=>{const d=e.target.dataset;if(d&&d.pfold){P.open[d.pfold]=e.target.open;if(d.pfold==='m'&&e.target.open)pDraw()}},true);
 // ---- Settings → Logs (roadmap v0.4 Stage 1): levels, location, retention, viewer, exports ----
 const L={info:null,session:'',streams:'app,models',level:'everything',q:'',rows:[],dropped:0,cursor:'',current:false,live:true,open:{s:true,v:true},exp:'xlsx',last:null,busy:false,qT:0,uiQ:[]};

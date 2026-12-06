@@ -14,6 +14,7 @@ datas += [
     (str(ROOT / "packaging" / "models"), "models"),
     (str(ROOT / "THIRD_PARTY_NOTICES.txt"), "."),
     (str(ROOT / "ui"), "ui"),  # the HTML interface (v0.3): ui_dir() finds it under sys._MEIPASS
+    (str(ROOT / "checkset"), "checkset"),  # T2.2: the bake-off check sets (CHECKSET_DIR under sys._MEIPASS)
 ]
 
 hiddenimports = []
