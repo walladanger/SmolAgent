@@ -748,7 +748,9 @@ BACKENDS: `LlamaCppBackend`), `ui/*` (placement shown on model panels), `tests/t
 1. **Engines.** The existing Ollama manager becomes one engine type; `LlamaCppEngine` adds llama-server
    (downloaded on first use, pinned version, renamed binary, own port, Job Object). Both headless.
    `LlamaCppBackend` implements the Backend contract (thinking via `chat_template_kwargs`, JSON schema,
-   images via the model's image-encoder file, tools, timings).
+   images via the model's image-encoder file, tools, timings). `LlamaCppEngine` also accepts an optional
+   **draft model** per panel (llama-server's draft-model, draft GPU and draft-length options), so Stage 12
+   can test speculative decoding; it counts in the placement plan like any other model.
 2. **Engine pool.** Any number of engine processes. To pin models to cards, Ollama runs one instance per
    GPU group (`CUDA_VISIBLE_DEVICES` per instance, own port, shared model folder); llama.cpp uses
    per-model device and split settings. Both pinning methods are verified on the owner's PC.
@@ -931,6 +933,17 @@ session is not a target (R5).
 3. Compact tool results; image budget.
 4. Context and KV type per model chosen so each model fits its placement (with the GPU session's defaults).
 5. Lazy imports; installer size and launch-to-interface time reported per CI build (B2).
+6. **Speculative decoding bake-off** (owner, 2026-12-06; needs Stage 9's llama.cpp engine). A small draft
+   model from the same family (same tokenizer, e.g. a 0.6–1.7B Qwen for a 27B Qwen) proposes tokens and the
+   big model checks them in one pass, so output is unchanged and only speed moves. Stress-test workloads,
+   each run with the draft off and on: the single-3090 27B and the 27B split over both 3090s; draft on the
+   same card vs the other 3090 vs CPU; a few draft lengths. Measured: generation tokens/s, time to first
+   token, the draft's acceptance rate, extra VRAM, and the same check-set answers (any change is a bug).
+   It runs alongside the other GPU loads in the R1 set-up (2 local + 2 cloud) to show whether the gain holds
+   when a card is shared. Result: a per-panel **Draft model** setting (Off by default) with the measured
+   best pairing recorded in the model profile (Stage 8). NVIDIA Model Optimizer was reviewed for this and
+   not taken (2026-12-06): its checkpoints target TensorRT/TensorRT-LLM rather than GGUF, and FP8/FP4 need
+   Ada/Blackwell, not the 3090s.
 
 ## Stage 13: Acceptance on the owner's PC and v0.4.0 release  [ ]
 
@@ -996,3 +1009,4 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-04 | 4 | (this commit) | Stage 4 built: Markdown answers by default (D2), format pass to step cards (Auto/Always/Ask), step tiers (D8), job help (before/after, tools, parts, torque table, time, difficulty), code-built flow diagram linked to the cards plus optional layout/wiring spec (D9, Mermaid 11.17.2 vendored), Show as text / Make step cards, job sheet export (PDF with tables and diagram pages, Word, Markdown), background history summary past 70 %. Regex router removal moved to Stage 10. 557 tests pass. |
 | 2026-12-04 | 5 | (this commit) | Stage 5 built: view_page, view_figure, zoom, mark_part for vision models; image ids and 0–1000 coordinates; model marks drive the step ring and are drawn on the user's photo; image budget (default 4, Settings → Chat) in both loops; phone photos by QR (LAN-only link, 15 min, token); photo prompt compares with figures. 569 tests pass. |
 | 2026-12-05 | 10b | (this commit) | Owner, after vLLM Semantic Router v0.5: a decision model before everything (D11: CPU and RAM by default, GPU optional; auto-loads the model it picks). Stage 10b added. Built now (T10b.0, "just build"): car-system and area tags on every manual page (rules at import and once on older stores, `page_tags`), search keeps to the question's system with relaxation and a "left out" count, `system` argument on the search tool, follow-ups inherit the system, tool timeline shows it. Owner check: ask a radiator how-to on his manuals; the trunk-lid page must not appear, and the tool line should read "N hits · cooling". |
+| 2026-12-06 | 12 | (this commit) | Owner: add speculative decoding as a bake-off. Stage 9 step 1: optional draft model on `LlamaCppEngine`; Stage 12 step 6: draft off/on bake-off on the 3090s (same card, other card, CPU; draft lengths; acceptance rate; answers unchanged; under R1 load). NVIDIA Model Optimizer reviewed and not taken (TensorRT-only output, FP8/FP4 need newer GPUs). |
