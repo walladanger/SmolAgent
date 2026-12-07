@@ -4,6 +4,8 @@ on:
   push:
     tags: ["v*"]
     branches: ["build/**"]  # every push to a work branch builds and selftests the Windows app
+  pull_request:  # every PR gets the same checks as a push to a work branch
+    branches: ["main"]
   workflow_dispatch:
     inputs:
       engine_smoke:
@@ -176,7 +178,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload installer
+        if: startsWith(github.ref, 'refs/tags/v')  # PRs and branch pushes build the installer (it is checked) but don't store it: the free-plan artifact quota is small
+        uses: actions/upload-artifact@v4
         with:
           name: installer
           path: packaging/Output/SmolAgent-Setup-*.exe
