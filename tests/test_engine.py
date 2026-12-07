@@ -323,8 +323,8 @@ from types import SimpleNamespace  # noqa: E402
 
 from app import GpuInfo, detect_gpus, resolve_gpus  # noqa: E402
 
-_CSV = ("GPU-aaa, NVIDIA GeForce RTX 3090, 24576, 4, 8, Disabled\n"
-        "GPU-ccc, NVIDIA GeForce RTX 4070, 12282, 4, 1, Enabled\n")
+_CSV = ("GPU-aaa, NVIDIA GeForce Compute GPU, 24576, 4, 8, Disabled\n"
+        "GPU-ccc, NVIDIA GeForce Display GPU, 12282, 4, 1, Enabled\n")
 
 
 def test_detect_gpus_parses_csv():
@@ -334,7 +334,7 @@ def test_detect_gpus_parses_csv():
         seen.append((argv, kw))
         return SimpleNamespace(returncode=0, stdout=_CSV)
     g = detect_gpus(run)
-    assert g[0] == GpuInfo("GPU-aaa", "NVIDIA GeForce RTX 3090", 24576, "4", "8", False)
+    assert g[0] == GpuInfo("GPU-aaa", "NVIDIA GeForce Compute GPU", 24576, "4", "8", False)
     assert g[1].display is True and g[1].uuid == "GPU-ccc" and g[1].vram_mb == 12282
     assert seen[0][0] == ["nvidia-smi", "--query-gpu=uuid,name,memory.total,pcie.link.gen.max,"
                           "pcie.link.width.current,display_active", "--format=csv,noheader,nounits"]

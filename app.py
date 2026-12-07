@@ -142,7 +142,7 @@ HTML_PRESETS = [
      "thorough": _Q8, "quick": _Q8, "ctx": 131072, "kv": "q8_0", "swap": False,
      "gpus": "27B Q8 (30 GB) + 128k context, over both cards"},
     {"id": "card", "name": "One model, one GPU", "consensus": False, "need_gb": 22,
-     "desc": "Smaller 27B for a single 3090 or 4090.",
+     "desc": "Smaller 27B for a single large GPU.",
      "thorough": _Q4, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": False, "gpus": "One card"},
     {"id": "xchk", "name": "Dual model consensus, two GPUs", "consensus": True, "need_gb": 40,
      "desc": "Two different models, one per card. Both research and answer, then debate any difference "
@@ -649,7 +649,7 @@ class Telemetry:
         everything moved so far goes back and the error is raised; the logs stay where they were."""
         new = Path(new_root).expanduser()
         if not new.is_absolute():
-            raise ValueError("Pick a full folder path, like D:\\SmolAgent logs.")
+            raise ValueError("Pick a full folder path, like C:\\Logs.")
         new = new.resolve()
         with self._lock:
             old = self.base_dir().resolve()
@@ -9331,7 +9331,8 @@ def diff_answers(da: dict, db: dict) -> list[dict]:
     out = []
     if da.get("kind") == "look" and db.get("kind") == "look":
         va, vb = str(da.get("value", "")).strip(), str(db.get("value", "")).strip()
-        if va and vb and _values(va) and _values(va) != _values(vb):
+        va_vals = _values(va)
+        if va and vb and va_vals and va_vals != _values(vb):
             pa = (da.get("steps") or [{}])[0].get("page")
             pb = (db.get("steps") or [{}])[0].get("page")
             out.append({"kind": "value", "step": 1, "what": "value", "a": {"show": va, "page": pa, "raw": {}},
@@ -10428,7 +10429,10 @@ class Core:
         if provider in CLOUD_IDS:
             return True
         base = self._base_url()
-        caps = self._capabilities(base, name, 10) if base else None
+        if base is None:
+            return False
+        with self._lock:  # ask() checks "thorough" then "check"; the usual setup has the same model for both
+            caps = self._capabilities(base, name, 10)
         return bool(caps) and "vision" in caps
 
     def ask(self, question: str, session: ChatSession, mode: str = "auto", structured: bool = False,

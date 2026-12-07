@@ -92,7 +92,7 @@ def test_gpu_live_parses_and_caches():
 def test_gpu_endpoint_shows_only_ticked_cards(tmp_path, monkeypatch):
     monkeypatch.setenv("SMOLAGENT_HOME", str(tmp_path))
     core = app.Core(home=tmp_path)
-    core._gpus = [app.GpuInfo("GPU-a", "3090", 24576, "4", "8", False), app.GpuInfo("GPU-c", "4070", 12282, "4", "1", True)]
+    core._gpus = [app.GpuInfo("GPU-a", "compute GPU", 24576, "4", "8", False), app.GpuInfo("GPU-c", "display GPU", 12282, "4", "1", True)]
     core.settings = app.replace(core.settings, gpus=["GPU-a"])
     monkeypatch.setattr(app, "gpu_live", lambda: [{"uuid": "GPU-a", "used_mb": 1.0, "total_mb": 2.0, "util": 0.0, "temp": 30.0},
                                                   {"uuid": "GPU-c", "used_mb": 1.0, "total_mb": 2.0, "util": 0.0, "temp": 30.0}])

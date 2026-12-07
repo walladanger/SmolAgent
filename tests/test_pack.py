@@ -221,7 +221,7 @@ def test_github_release_source(tmp_path, monkeypatch):
         def do_GET(self):
             seen.append((self.path, self.headers.get("Authorization"), self.headers.get("Accept")))
             base = f"http://127.0.0.1:{self.server.server_address[1]}"
-            if self.path == "/repos/walladanger/obd-decode-project-vw/releases/tags/latest":
+            if self.path == "/repos/example/diagnostic-packs/releases/tags/latest":
                 body = json.dumps({"assets": [{"name": "index.json", "url": base + "/assets/1"},
                                               {"name": "revline-all.pack", "url": base + "/assets/2"}]}).encode()
             elif self.path == "/assets/1" and self.headers.get("Accept") == "application/octet-stream":
@@ -240,7 +240,7 @@ def test_github_release_source(tmp_path, monkeypatch):
     api = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         tok = "github_pat_11AAAAAAA0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH"
-        src = app.PackSource("github", "walladanger/obd-decode-project-vw", tok, api=api)
+        src = app.PackSource("github", "example/diagnostic-packs", tok, api=api)
         chk = src.check(None)
         assert chk.changed and chk.version == "2026.12.01.0900"
         lib = app.Library(tmp_path / "home", app.Embedder())
@@ -248,7 +248,7 @@ def test_github_release_source(tmp_path, monkeypatch):
         assert lib.lookup_dtc("P0300")["details"]
         assert all(a == f"Bearer {tok}" for _p, a, _acc in seen)
         assert [acc for p, _a, acc in seen if p.startswith("/assets")] == ["application/octet-stream"] * 2
-        assert not app.PackSource("github", "walladanger/obd-decode-project-vw", tok, api=api).check(chk.sha256).changed
+        assert not app.PackSource("github", "example/diagnostic-packs", tok, api=api).check(chk.sha256).changed
         bad = app.PackSource("github", "someone/else", tok, api=api)
         with pytest.raises(app.PackError, match="404"):
             bad.check(None)
@@ -319,7 +319,7 @@ def test_pack_api_and_settings(tmp_path, monkeypatch):
 
 def test_real_pack_shape_if_present(tmp_path, embedder, monkeypatch):
     """The decode repo's real pack, when it's on this machine: typed counts match index.json and export is exact."""
-    p = app.Path("/home/claude/obd-decode-project-vw/out/packs/revline-all.pack")
+    p = app.Path("/home/claude/diagnostic-packs/out/packs/revline-all.pack")
     if not p.exists():
         pytest.skip("real pack not here")
     monkeypatch.setattr(app, "PACK_EMBED_MAKES", ())  # skip the slow embedding of 13k codes in a test

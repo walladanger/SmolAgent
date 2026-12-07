@@ -195,8 +195,8 @@ All v0.1 constraints still hold (`2026-11-27-smolagent-v0.1.md` → Global Const
   - `test_detect_gpus_parses_csv`: a fake `run` returns stdout containing these two lines:
 
     ```
-    GPU-aaa, NVIDIA GeForce RTX 3090, 24576, 4, 8, Disabled
-    GPU-ccc, NVIDIA GeForce RTX 4070, 12282, 4, 1, Enabled
+    GPU-aaa, NVIDIA GeForce Compute GPU, 24576, 4, 8, Disabled
+    GPU-ccc, NVIDIA GeForce Display GPU, 12282, 4, 1, Enabled
     ```
 
     The result is two `GpuInfo`: the first is `vram_mb=24576, pcie_gen="4", pcie_width="8", display=False`; the second has `display=True`. Assert the argv equals the Global Constraints command.
@@ -216,7 +216,7 @@ All v0.1 constraints still hold (`2026-11-27-smolagent-v0.1.md` → Global Const
     - Build `Core(home=tmp_home, detect=lambda: [two 24 GB GPUs])` with a fake engine whose `start()` records `gpu_visible`.
     - Start the engine. The engine saw both UUIDs.
     - `role(core.get_settings(), "thorough")[1] == "qwen3.8:27b-q8_0"`, `roles_set` is True, and it was saved to disk.
-    - A second start with the 4070 added appends a notice.
+    - A second start with the display GPU added appends a notice.
     - Use the existing fake-engine pattern in `tests/test_core.py`.
   - `test_set_settings_restarts_on_gpu_change`: a running fake engine restarts when `gpus`, `cpu_only` or `kv_cache` change, and does not restart for a `theme` change.
 - [ ] **Step 2: Run** `pytest tests/test_engine.py tests/test_core.py -q -k "gpu or kv or detect or resolve"`. Expected: FAIL.
@@ -393,7 +393,7 @@ All v0.1 constraints still hold (`2026-11-27-smolagent-v0.1.md` → Global Const
   - The status line appends each of `core.notices` as `ℹ <notice>`.
 
 - [ ] **Step 1: Write the failing tests:**
-  - `test_gpu_choices_labels`: the fake detect gives two GPUs → labels `"NVIDIA GeForce RTX 3090 · 24 GB · PCIe 4.0 x8"` and the 4070 label ends with `" · 🖥"`.
+  - `test_gpu_choices_labels`: the fake detect gives two GPUs → labels `"NVIDIA GeForce Compute GPU · 24 GB · PCIe 4.0 x8"` and the display GPU label ends with `" · 🖥"`.
   - `test_save_no_gpu_ticked_means_cpu_only`.
   - `test_save_roles_and_preload_started`: monkeypatch `core.preload_roles` to record calls → a changed `quick_model` saves and triggers one call; a theme-only change triggers none.
   - `test_save_cloud_key_goes_to_keyring_not_config`: `anthropic_key="sk"` → keyring user `anthropic_api_key` set; `config.json` doesn't contain `sk`; blank keeps the existing key.
@@ -439,16 +439,16 @@ All v0.1 constraints still hold (`2026-11-27-smolagent-v0.1.md` → Global Const
 - [ ] **Step 5: Run** the full suite, `--selftest` and `--gui-selftest`. Expected: PASS.
 - [ ] **Step 6: Commit** `feat(ui): three-layer help for every setting; README for v0.2`.
 
-### Task 8: Windows CI and acceptance on Warwick's PC
+### Task 8: Windows CI and acceptance on the dev PC
 
 **Files:** none unless a defect is found.
 
 - [ ] **Step 1:** Push `main`. Run `gh workflow run build-windows.yml -R walladanger/SmolAgent --ref main -f engine_smoke=true`. Expected: `build` and `engine-smoke` both succeed, and the engine log shows an answer with a citation.
-- [ ] **Step 2:** Warwick installs the CI installer over v0.1. Expected:
+- [ ] **Step 2:** The owner installs the CI installer over v0.1. Expected:
   - The v0.1 config migrates: PDF folder kept, `num_ctx` 32768.
   - The first-run notice lists 3 GPUs.
-  - He unticks the 4070 and saves.
-  - `nvidia-smi` shows `smolagent-engine.exe` only on the 3090s once a model is loaded.
+  - He unticks the display GPU and saves.
+  - `nvidia-smi` shows `smolagent-engine.exe` only on the compute GPUs once a model is loaded.
 - [ ] **Step 3:**
   - Preset A, then Pull role models (Thorough 30 GB, Quick ~5 GB).
   - After preload, Settings shows both load times.
@@ -463,7 +463,7 @@ All v0.1 constraints still hold (`2026-11-27-smolagent-v0.1.md` → Global Const
 
 ---
 
-## Rulings (made while planning, open to Warwick's veto)
+## Rulings (made while planning, open to the owner's veto)
 
 - **R1 — First-run role defaults by VRAM** (44/22 GB thresholds). The spec's preset-A default would put a 30 GB model on a single-GPU PC. Cost if wrong: a different first-run model, changeable in one click.
 - **R2 — Cloud roles send no `reasoning_effort`.** Thinking parameters differ per provider and per model, and a wrong one errors. The Thinking switch is hidden for cloud roles. Cost if wrong: cloud answers without extended thinking.

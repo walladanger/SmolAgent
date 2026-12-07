@@ -1,11 +1,11 @@
 # SmolAgent v0.2 — Design
 
-**Date:** 2026-11-29 · **Builds on:** v0.1 design (`2026-11-27-smolagent-design.md`) · **Status:** approved by Warwick 2026-11-29
+**Date:** 2026-11-29 · **Builds on:** v0.1 design (`2026-11-27-smolagent-design.md`) · **Status:** approved by the owner 2026-11-29
 
 ## 1. Intent
 
-Make SmolAgent fast and accurate on Warwick's rig:
-- Hardware: 2× RTX 3090 at PCIe x8; an RTX 4070 at x1 that drives the monitors; models on local NVMe.
+Make SmolAgent fast and accurate on the owner's rig:
+- Hardware: two compute GPUs at PCIe x8; a display GPU at x1 that drives the monitors; models on local NVMe.
 - No engine window, ever.
 - Explicit GPU control.
 - A **Thorough** model and a **Quick** model, switching instantly where VRAM allows.
@@ -17,13 +17,13 @@ Make SmolAgent fast and accurate on Warwick's rig:
 
 | Topic | Decision | By |
 |---|---|---|
-| Engine | Keep the v0.1 built-in headless Ollama as the only built-in engine. There is no llama.cpp toggle. | Warwick ("whichever is easiest and makes sense") → Claude's call |
+| Engine | Keep the v0.1 built-in headless Ollama as the only built-in engine. There is no llama.cpp toggle. | the owner ("whichever is easiest and makes sense") → Claude's call |
 | Why Ollama | Already built and verified on Windows CI (renamed exe, own port, Job Object). Ollama ≥0.30 runs on llama.cpp internally. It puts a model on one GPU if it fits, otherwise spreads it across the allowed GPUs, which covers Thorough-on-both plus Quick-on-one with no new engine code. | Claude |
-| Models drive | Local NVMe today. May move to SATA. | Warwick |
-| Swapping | Model swapping must be switchable off for SATA. | Warwick |
-| GPUs | The user can pick GPUs and choose CPU only. Every GPU is used by default; Warwick unticks the 4070 once and it stays off. | Warwick |
-| Cloud | Anthropic (Claude), OpenAI, Google Gemini, with live model lists. | Warwick |
-| Presets | A, B and C are all available. | Warwick |
+| Models drive | Local NVMe today. May move to SATA. | the owner |
+| Swapping | Model swapping must be switchable off for SATA. | the owner |
+| GPUs | The user can pick GPUs and choose CPU only. Every GPU is used by default; the owner unticks the display GPU once and it stays off. | the owner |
+| Cloud | Anthropic (Claude), OpenAI, Google Gemini, with live model lists. | the owner |
+| Presets | A, B and C are all available. | the owner |
 
 ## 3. Goals
 
@@ -31,9 +31,9 @@ Make SmolAgent fast and accurate on Warwick's rig:
    - Lists each NVIDIA GPU from `nvidia-smi`: name, VRAM, PCIe gen/width, whether a display is attached, and UUID. Each GPU has a checkbox.
    - A **CPU only** option.
    - Applied as `CUDA_VISIBLE_DEVICES=<UUIDs>`, or `-1` for CPU only. Unticked GPUs are invisible to the engine.
-   - **Rule** (changed per Warwick: must work on single-GPU PCs and on changed setups):
+   - **Rule** (changed per the owner: must work on single-GPU PCs and on changed setups):
      - **First run:** every detected GPU is ticked. One GPU just works.
-     - **Your choices stick:** ticks are saved by UUID, so a GPU you untick (the 4070) stays unticked through restarts, driver updates and slot moves.
+     - **Your choices stick:** ticks are saved by UUID, so a GPU you untick (the display GPU) stays unticked through restarts, driver updates and slot moves.
      - **GPU added later:** ticked, with a one-time banner: "New GPU found: <name>. In use. Change in Settings → GPUs."
      - **Saved GPUs gone** (e.g. the app was copied to another PC): if none of the ticked GPUs are present, use all detected GPUs and show a banner saying so.
      - **Monitor badge:** a GPU driving a monitor shows a 🖥 badge in the list, as information only. It is never auto-unticked.
@@ -41,7 +41,7 @@ Make SmolAgent fast and accurate on Warwick's rig:
 2. **Model roles: Thorough and Quick.**
    - Each role has a model and a thinking switch. Defaults: Thorough has thinking on; Quick has thinking off.
    - Thinking is sent per request as LiteLLM `reasoning_effort` ("high" = on, "none" = off). LiteLLM's `ollama_chat` maps this to Ollama's `think` field (verified in the bundled LiteLLM source).
-3. **Model swapping switch** (Warwick's request):
+3. **Model swapping switch** (the owner's request):
    - **On** (default; for NVMe): Thorough and Quick may be models that don't fit in VRAM together. When you switch, SmolAgent unloads one and loads the other.
    - **Off** (for SATA or other slow drives): SmolAgent never loads a model mid-chat.
      - Only setups where everything stays loaded are allowed: preset A or C.
@@ -49,7 +49,7 @@ Make SmolAgent fast and accurate on Warwick's rig:
    - **Load time display:** Settings shows the measured load time of each role model, taken from Ollama's `load_duration` at preload.
    - **Load time hint:** if swapping is on and a load takes over 20 s, a hint suggests turning swapping off.
 4. **Presets** (starting points; every field stays editable):
-   - **A — both loaded:** Thorough `qwen3.8:27b-q8_0` (30 GB) across both 3090s, and Quick `qwen3:8b` (≈5 GB). Both stay resident, so switching is instant.
+   - **A — both loaded:** Thorough `qwen3.8:27b-q8_0` (30 GB) across both compute GPUs, and Quick `qwen3:8b` (≈5 GB). Both stay resident, so switching is instant.
    - **B — swap:** Thorough `qwen3.8:27b-q8_0` and Quick `qwen3.8:27b-q4_K_M` (18 GB). Only one is loaded at a time; a switch reloads in seconds on NVMe. **Greyed out while swapping is off**, with the reason shown.
    - **C — one model:** `qwen3.8:27b-q8_0` for both roles; Quick just turns thinking off. Never reloads.
 5. **Preload and keep loaded:**
@@ -86,7 +86,7 @@ Make SmolAgent fast and accurate on Warwick's rig:
 
 - No llama.cpp engine or engine toggle. This goes on the roadmap, to revisit only if Ollama measurably misplaces or slows models on this rig.
 - No per-model GPU pinning. Within the allowed GPUs, Ollama decides placement.
-- No tensor parallelism. Layer split across 2×3090 adds capacity, not speed.
+- No tensor parallelism. Layer split across two compute GPUs adds capacity, not speed.
 - No fine-tuning in the app. Unsloth comes after an eval set exists.
 - No separate router model.
 - No Hugging Face search UI. For now, paste a name only.
@@ -101,10 +101,10 @@ Make SmolAgent fast and accurate on Warwick's rig:
 - **Settings migration:** a v0.1 `engine_model` becomes the Thorough model.
 - **Cloud roles:** never preloaded.
 
-## 6. Verify during build / on Warwick's PC
+## 6. Verify during build / on the dev PC
 
-- On Windows, `nvidia-smi --query-gpu=display_active` marks the 4070, which drives the badge only. If it doesn't, show no badge.
-- Preset A really stays fully on the two 3090s at 32K context, with both models resident.
+- On Windows, `nvidia-smi --query-gpu=display_active` marks the display GPU, which drives the badge only. If it doesn't, show no badge.
+- Preset A really stays fully on the two compute GPUs at 32K context, with both models resident.
 - Thorough `27b-q8_0` vs `27b-mtp-q8_0` (multi-token prediction): benchmark both and keep the faster if quality holds.
 - Inkling-2-Mini via `hf.co/…` loads and passes the tools check.
 

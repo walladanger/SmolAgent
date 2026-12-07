@@ -23,14 +23,14 @@ files and the git history of branch `build/v0.3`.
 
 ## 1. What this project is
 
-**SmolAgent** is a Windows desktop app for one owner (Warwick) that answers car-repair questions from his
+**SmolAgent** is a Windows desktop app for one owner that answers car-repair questions from his
 own PDF workshop manuals (VW CC / Passat CC, about 50 PDFs: Brake System, Body Exterior, Engine…).
 It is local-first: a built-in, renamed Ollama ("the engine", `smolagent-engine.exe`, port **11435**, never
 11434) runs the models on his GPUs. A smolagents `ToolCallingAgent` searches an index of the manuals
 (BM25 + fastembed bge-small, fused with RRF, RapidOCR for diagram pages, SQLite), opens pages, and
 answers.
 
-- Repo: `walladanger/SmolAgent` (private). Work branch: **`build/v0.3`**. `main` = v0.2 (Gradio UI, replaced on `build/v0.3`).
+- Repo: `walladanger/SmolAgent` (public). Work branch: **`build/v0.3`**. `main` = v0.2 (Gradio UI, replaced on `build/v0.3`).
 - Single Python file: `app.py` (~5,000 lines) + the new HTML UI in `ui/` (`index.html`, `app.css`,
   `app.js`). Tests in `tests/` (pytest, ~380 tests, ~4 minutes).
 - Packaging: PyInstaller onedir (`packaging/smolagent.spec`) + Inno Setup (`packaging/installer.iss`),
@@ -47,8 +47,8 @@ About 60 review comments from the owner shaped the prototype; every one of them 
 
 ### Hardware it must work on
 
-Owner's PC: Windows 11, **2 × RTX 3090 (24 GB, PCIe x8)** + **RTX 4070 (12 GB, x1, drives the
-monitors)**, models on NVMe. The owner does **not** want the 4070 used. But nothing may be
+Owner's PC: Windows 11, **two compute GPUs (24 GB)** plus **a display GPU (12 GB, drives the
+monitors)**, models on NVMe. The owner does **not** want the display GPU used. But nothing may be
 hard-coded: detection is `detect_gpus()` (nvidia-smi) + `resolve_gpus()`; rule = a GPU driving a monitor
 starts unticked when another GPU exists; single-GPU and CPU-only must work.
 
@@ -205,7 +205,7 @@ live DuckDuckGo / Brave results; GPU readout against nvidia-smi.
 3. Only after that: backlog B1 (sharper figures on zoom, §9).
 
 Session note: this session had no GitHub access. Work was moved through git bundles into the owner's local
-clone (`D:\GitHub\SmolAgent`, fetched into the `build/v0.3` branch without touching his checked-out branch);
+clone (`<repo root>`, fetched into the `build/v0.3` branch without touching his checked-out branch);
 the owner pushes. His other agent's finished version is on branch `Deepseek_4_version` (kept, untouched).
 
 ## 7. Notes for later work
