@@ -15530,35 +15530,14 @@ def _server_roundtrip() -> None:
             core.library.close()
 
 
-def check_engine_selftest(events: list[Event], page_counts: dict[str, int]) -> tuple[list[str], list[str]]:
-    """Judge an --engine-selftest answer: (failures, warnings). Only mechanics fail (a tool really ran,
-    the run ended in an answer). Answer quality only warns: a tiny model on a CPU runner words it
-    unpredictably (ruling R13)."""
-    failures: list[str] = []
-    warnings: list[str] = []
-    if not any(e.kind == "step" for e in events):
-        failures.append("no tool was executed (no step events)")
-    last = events[-1] if events else None
-    if last is None or last.kind != "answer":
-        failures.append(f"the run didn't end in an answer: {last.text if last else 'no events'}")
-    else:
-        if "caliper" not in last.text.lower():
-            warnings.append("the answer doesn't mention the caliper")
-        if not find_citations(last.text, page_counts):
-            warnings.append("the answer cites no manual page")
-    return failures, warnings
-
-
 def _engine_selftest_body(model: str) -> None:
+    """Smoke-test the bundled engine and live inference. _agent_roundtrip checks tool execution."""
     real_logs = data_dir() / "logs"  # the real data dir, resolved before the temp home replaces it
 
     def step(msg: str) -> None:
         print(f"[engine-selftest] {msg}", flush=True)
 
     with _temp_home() as tmp:
-        folder = tmp / "pdfs"
-        folder.mkdir()
-        make_sample_pdf(folder / "sample.pdf")
         core = Core(home=tmp / "home")
         try:
             step(f"installing engine {ENGINE_PINNED}")
@@ -15579,13 +15558,13 @@ def _engine_selftest_body(model: str) -> None:
             s.thorough_model = s.quick_model = model
             s.roles_set = True
             core.set_settings(s)
-            step("indexing the sample PDF")
-            core.index_folder(str(folder))
-            step(f"asking: {ENGINE_SELFTEST_QUESTION}")
-            events = list(core.ask(ENGINE_SELFTEST_QUESTION, core.new_session(), mode="thorough"))
-            for e in events:
-                step(f"{e.kind}: {e.text[:300]}")
-            failures, warnings = check_engine_selftest(events, core.library.page_counts())
+            step("checking live inference")
+            chat, _ = core._prepare("thorough")
+            chat.options = {**chat.options, "temperature": 0, "num_predict": 32}
+            reply = chat.complete("Reply with the word ready.", think=False, purpose="engine-selftest")
+            if not reply.strip():
+                raise AssertionError("the engine returned an empty reply")
+            step(f"live inference OK: {len(reply.strip())} characters")
         finally:
             core.shutdown()
             try:  # the workflow's log step and upload read the real logs folder
@@ -15595,13 +15574,8 @@ def _engine_selftest_body(model: str) -> None:
                     shutil.copyfile(src, real_logs / "engine.log")
             except OSError as e:
                 step(f"couldn't copy engine.log: {e}")
-        for w in warnings:
-            step(f"WARNING: {w}")
-            _log_result(real_logs / "selftest.log", f"engine-selftest WARNING: {w}")
         if core.engine.running():
-            failures.append("the engine process is still running after shutdown")
-        if failures:
-            raise AssertionError("; ".join(failures))
+            raise AssertionError("the engine process is still running after shutdown")
         step("engine stopped")
 
 
