@@ -9331,7 +9331,8 @@ def diff_answers(da: dict, db: dict) -> list[dict]:
     out = []
     if da.get("kind") == "look" and db.get("kind") == "look":
         va, vb = str(da.get("value", "")).strip(), str(db.get("value", "")).strip()
-        if va and vb and _values(va) and _values(va) != _values(vb):
+        va_vals = _values(va)
+        if va and vb and va_vals and va_vals != _values(vb):
             pa = (da.get("steps") or [{}])[0].get("page")
             pb = (db.get("steps") or [{}])[0].get("page")
             out.append({"kind": "value", "step": 1, "what": "value", "a": {"show": va, "page": pa, "raw": {}},
@@ -10428,7 +10429,10 @@ class Core:
         if provider in CLOUD_IDS:
             return True
         base = self._base_url()
-        caps = self._capabilities(base, name, 10) if base else None
+        if base is None:
+            return False
+        with self._lock:  # ask() checks "thorough" then "check"; the usual setup has the same model for both
+            caps = self._capabilities(base, name, 10)
         return bool(caps) and "vision" in caps
 
     def ask(self, question: str, session: ChatSession, mode: str = "auto", structured: bool = False,
