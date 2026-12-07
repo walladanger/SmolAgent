@@ -9162,18 +9162,54 @@ class WebSearch:
                               "snippet": re.sub(r"<[^>]+>", "", i["snippet"]).strip()[:400]})
         return clean[:n]
 
+    @staticmethod
+    def _is_public_url(url: str, resolve_dns: bool = False) -> bool:
+        """Allow only http(s) URLs targeting public hosts (blocks file://, loopback, private, link-local SSRF)."""
+        import ipaddress
+        import socket
+        from urllib.parse import urlparse as _up
+
+        u = _up(str(url or "").strip())
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return False
+        host = u.hostname.rstrip(".").lower()
+        if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            return ip.is_global
+        except ValueError:
+            pass
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, u.port or (443 if u.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            except OSError:
+                return False
+            for info in infos:
+                try:
+                    if not ipaddress.ip_address(info[4][0]).is_global:
+                        return False
+                except ValueError:
+                    return False
+        return True
+
     def allowed(self, url: str) -> bool:
         """robots.txt for our user agent (unknown or unreachable robots.txt = allowed, like most crawlers)."""
         from urllib.parse import urlparse as _up
         from urllib.robotparser import RobotFileParser
 
+        if not self._is_public_url(url, resolve_dns=(self.get is requests.get)):
+            return False
         u = _up(url)
         host = f"{u.scheme}://{u.netloc}"
         rp = self._robots.get(host)
         if rp is None:
             rp = RobotFileParser()
             try:
-                r = self.get(host + "/robots.txt", headers={"User-Agent": WEB_UA}, timeout=5)
+                kw = {"headers": {"User-Agent": WEB_UA}, "timeout": 5}
+                if self.get is requests.get:
+                    kw["allow_redirects"] = False
+                r = self.get(host + "/robots.txt", **kw)
                 rp.parse(r.text.splitlines() if r.status_code == 200 else [])
             except requests.RequestException:
                 rp.parse([])
@@ -9181,10 +9217,17 @@ class WebSearch:
         return rp.can_fetch(WEB_UA, url)
 
     def fetch(self, url: str) -> str:
-        """Visible text of a page, at most WEB_FETCH_MAX bytes read; '' when robots.txt says no."""
+        """Visible text of a page, at most WEB_FETCH_MAX bytes read; '' when blocked or robots.txt says no."""
+        if not self._is_public_url(url, resolve_dns=(self.get is requests.get)):
+            return ""
         if not self.allowed(url):
             return ""
-        r = self.get(url, headers={"User-Agent": WEB_UA}, timeout=WEB_TIMEOUT, stream=True)
+        kw = {"headers": {"User-Agent": WEB_UA}, "timeout": WEB_TIMEOUT, "stream": True}
+        if self.get is requests.get:
+            kw["allow_redirects"] = False
+        r = self.get(url, **kw)
+        if 300 <= getattr(r, "status_code", 200) < 400:
+            return ""
         r.raise_for_status()
         if "html" not in (r.headers.get("Content-Type") or "text/html"):
             return ""
@@ -15031,11 +15074,33 @@ class Server:
                         return self._json({"error": f"Couldn't save the key: {_one_line(e)}"}, 500)
                     return self._json({"saved": True, "models": models})
                 if url.path == "/api/ollama-test":
+                    import ipaddress
+                    import socket
+                    from urllib.parse import urlparse as _up
                     base = str(body.get("url") or "").rstrip("/")
-                    if not re.match(r"^https?://[^\s/]+(:\d+)?$", base):
+                    if not re.match(r"^https?://[^\s/@]+(:\d+)?$", base):
                         return self._json({"error": "Use an address like http://localhost:11434"}, 400)
+                    parsed = _up(base)
+                    host = (parsed.hostname or "").strip().lower()
+                    if not host or parsed.username or parsed.password:
+                        return self._json({"error": "Use an address like http://localhost:11434"}, 400)
+                    def _blocked_ollama_ip(addr: str) -> bool:
+                        ip = ipaddress.ip_address(addr)
+                        return ip.is_link_local or ip.is_unspecified or ip.is_multicast
                     try:
-                        r = requests.get(base + "/api/tags", timeout=5)
+                        if _blocked_ollama_ip(host):
+                            return self._json({"error": "Blocked link-local or unspecified address"}, 400)
+                    except ValueError:
+                        try:
+                            for info in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM):
+                                if _blocked_ollama_ip(info[4][0]):
+                                    return self._json({"error": "Blocked link-local or unspecified address"}, 400)
+                        except OSError:
+                            pass
+                    try:
+                        r = requests.get(base + "/api/tags", timeout=5, allow_redirects=False)
+                        if 300 <= r.status_code < 400:
+                            return self._json({"error": f"Redirects are not allowed for {base}"}, 502)
                         r.raise_for_status()
                         n = len(r.json().get("models", []))
                     except Exception as e:
