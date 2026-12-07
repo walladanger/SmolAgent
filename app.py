@@ -142,7 +142,7 @@ HTML_PRESETS = [
      "thorough": _Q8, "quick": _Q8, "ctx": 131072, "kv": "q8_0", "swap": False,
      "gpus": "27B Q8 (30 GB) + 128k context, over both cards"},
     {"id": "card", "name": "One model, one GPU", "consensus": False, "need_gb": 22,
-     "desc": "Smaller 27B for a single 3090 or 4090.",
+     "desc": "Smaller 27B for a single large GPU.",
      "thorough": _Q4, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": False, "gpus": "One card"},
     {"id": "xchk", "name": "Dual model consensus, two GPUs", "consensus": True, "need_gb": 40,
      "desc": "Two different models, one per card. Both research and answer, then debate any difference "
@@ -649,7 +649,7 @@ class Telemetry:
         everything moved so far goes back and the error is raised; the logs stay where they were."""
         new = Path(new_root).expanduser()
         if not new.is_absolute():
-            raise ValueError("Pick a full folder path, like D:\\SmolAgent logs.")
+            raise ValueError("Pick a full folder path, like C:\\Logs.")
         new = new.resolve()
         with self._lock:
             old = self.base_dir().resolve()

@@ -6,7 +6,7 @@
 > this file is the order of work and the checklist. If the two disagree, the owner's latest ruling in the
 > roadmap wins and this file is corrected in the same commit.
 
-Owner: Warwick (`walladanger`). Repo: `walladanger/SmolAgent` (private, moved from `smolagent`).
+Owner: `walladanger`. Repo: `walladanger/SmolAgent` (public, moved from `smolagent`).
 
 ---
 
@@ -97,7 +97,7 @@ be green.
 
 ---
 
-## 2. Owner checks (things only Warwick can run; collect results here)
+## 2. Owner checks (things only the owner can run; collect results here)
 
 | ID | Check | How | Status |
 | --- | --- | --- | --- |
@@ -144,7 +144,7 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 - [ ] T9.4 `plan_placement()` pure function + tests (1, 2, 4, 6 GPUs)
 - [ ] T9.5 Admission control + concurrency
 - [ ] T9.6 GGUF library (Hugging Face search/download, image-encoder pairing)
-- [ ] T9.7 Speculative decoding bake-off: optional draft model per panel on llama.cpp, draft off/on on the 3090s, GPU only, sharing a card with a main model (roadmap Stage 12 step 6); result = per-panel Draft model setting, Off by default
+- [ ] T9.7 Speculative decoding bake-off: optional draft model per panel on llama.cpp, draft off/on on the compute GPUs, GPU only, sharing a card with a main model (roadmap Stage 12 step 6); result = per-panel Draft model setting, Off by default
 
 ### Stage 6, continued (after Stage 9)
 - [ ] T6.3 Sandboxed Python `analyze` + Settings → Tools → Analysis (Formulas only / Formulas + Python)
@@ -208,7 +208,7 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
 - **Files.** `checkset/manual-v1.json` (new), `app.py` (`CheckSet`, `score_case()`), `tests/test_checkset.py`.
 - **Steps.**
   1. Wait for the owner's PC (device bridge) and read the cleaned manuals in
-     `C:\Users\Warwick\Desktop\VW CC Edited Manuals\cleaned` (titles and a sample of pages only).
+     `C:\Users\<you>\Desktop\Manuals\cleaned` (titles and a sample of pages only).
   2. Draft 20–30 cases: `{id, kind, question, follow_ups[], expect: {pages:[{file,page}], values:[{text, value,
      unit, tolerance}], must_include[], must_not[], refusal: bool}}`.
   3. Score by code: cited pages ⊇ expected pages (any one when listed as alternatives); values within tolerance
@@ -526,7 +526,7 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
   allowed, else queue with the reason shown; models on different cards run in parallel, on one card queue; cloud
   always parallel within provider rate limits.
 - **Tests.** Fake engines: no over-commit; queue reason surfaced; two cards answer concurrently (timing test).
-- **Verify.** Owner OC-9: 2 local (one per 3090) + 2 cloud at once (R1).
+- **Verify.** Owner OC-9: 2 local (one per compute GPU) + 2 cloud at once (R1).
 - **Done when.** Tests pass, pushed, ticked.
 
 ### T9.6 GGUF library
@@ -537,8 +537,8 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
 
 ### T9.7 Speculative decoding bake-off
 - **Depends on.** T9.1, T9.4.
-- **Steps.** Roadmap Stage 12 step 6: draft off/on for the 27B on one 3090 and split over both; draft on the same
-  card vs the other 3090 (GPU only); a few draft lengths; measure tokens/s, first token, acceptance rate, extra
+- **Steps.** Roadmap Stage 12 step 6: draft off/on for the 27B on one compute GPU and split over both compute GPUs; draft on the same
+  card vs the other compute GPU (GPU only); a few draft lengths; measure tokens/s, first token, acceptance rate, extra
   VRAM and check-set answers (must be identical).
 - **Result.** Per-panel Draft model setting, Off by default; best pairing stored in the profile.
 - **Verify.** Stress-test report with draft off/on for each pairing (owner's PC).

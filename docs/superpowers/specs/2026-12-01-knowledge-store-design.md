@@ -35,7 +35,7 @@ down, and shared by SmolAgent and Revline.
   first view), `page_meta` (figure boxes and legends, cached JSON after first view), `find_figure` (opens and
   re-reads pages on every call), `locate_part`, `describe_point`, the figure thumbnails in `Core` (opens the PDF
   for each search hit), and `spec_sheet_text` (owner uploads, not manuals).
-- Revline data (`walladanger/obd-decode-project-vw`): decoded tables as TSVs in `out/`, a raw
+- Revline data (`example/diagnostic-packs`): decoded tables as TSVs in `out/`, a raw
   `carapp.sqlite3` (45 untyped tables, make baked into table names, no keys or indexes), and
   `out/packs/revline-all.pack`: gzip JSON, format `revline-pack` schema 1, all makes, ~1.49 M rows, built by
   `tools/build_revline_pack.py` (table shapes documented in its header), loaded whole by Revline 0.1.9.
@@ -282,10 +282,10 @@ but everything else keeps working.
   pack's `version`/`sha256` changed. Reinstalling the app downloads nothing: the library folder lives in
   `data_dir()` outside the install folder and the uninstaller leaves it.
 - Source types:
-  - **Folder**: the decode repo's local clone, `…\obd-decode-project-vw\out\packs` (reads `index.json`).
+  - **Folder**: the decode repo's local clone, `…\diagnostic-packs\out\packs` (reads `index.json`).
     Rebuilding the pack there (`tools/build_revline_pack.py`) is picked up on the next check.
   - **Address**: any `index.json` URL, e.g. the one `tools/serve-packs.bat` prints (same source Revline uses).
-  - **GitHub release**: `walladanger/obd-decode-project-vw`, tag `latest` (the release CI rebuilds on every push
+  - **GitHub release**: `example/diagnostic-packs`, tag `latest` (the release CI rebuilds on every push
     to `main`); private repo, so a read-only fine-grained token is kept in Windows Credential Manager like the
     cloud keys. Uses the GitHub API (`releases/tags/latest` → asset `revline-all.pack`).
 - Input format: `revline-all.pack` + `index.json`. Verify `sha256` against `index.json` when present; record the
