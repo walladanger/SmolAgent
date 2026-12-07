@@ -103,7 +103,7 @@ be green.
 | --- | --- | --- | --- |
 | OC-0 | Stage 0 baseline | Settings → Performance → stress test on his PC; save the report | [ ] waiting (owner) |
 | OC-1 | Logs panel from the installed exe | export App + Models logs to xlsx/docx/pdf, open them | [ ] waiting (owner) |
-| OC-2 | Bake-off scorecard | needs the check set (T2.1) and his PC; see T2.2 | [ ] waiting (owner) |
+| OC-2 | Bake-off scorecard | Settings → Performance → Agent loop bake-off: tick your models (and a vision model), Run bake-off, open the scorecard; the check-set row fills in after T2.1 | [ ] waiting (owner) |
 | OC-3 | Live answers with a real model | stream, thinking strip, tool roll, Stop < 1 s, Keep going | [ ] waiting (owner) |
 | OC-4 | Stage 4 with a real model | Markdown answer, step cards Auto/Always/Ask, diagrams, job sheet PDF/Word/MD | [ ] waiting (owner) |
 | OC-5 | Stage 5 with a vision model | figure-only torque read; photo matched and ringed; phone QR on his Wi-Fi (allow private network) | [ ] waiting (owner) |
@@ -129,13 +129,13 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 
 ### Stage 2 (bake-off, needs the owner's PC) — NEXT PROJECT (owner, 2026-12-06): ahead of T6.2 and Stage 9. T2.2 can be built without the PC; T2.1 needs the manuals from the owner's PC; T2.3 runs on it.
 - [ ] T2.1 Check set v1 (manual set) drafted from the owner's manuals, answer keys confirmed by him
-- [~] in progress (Claude, 2026-12-06) T2.2 Bake-off runner: CLI `--bakeoff` and Settings → Performance "Run bake-off", loop tickboxes (own, strands, strands-app)
+- [w] T2.2 Bake-off runner (V4.28, 4fbab, merged as PR #6 / 6a405, 2026-12-06; built, waiting for OC-2 from the installed app; owner chose this version over the parallel take-over): CLI `--bakeoff` and Settings → Performance "Run bake-off", loop tickboxes (own, strands, strands-app)
 - [ ] T2.3 Run the bake-off on the owner's PC; record the ruling in the roadmap; delete the losing loop per D1′ (owner confirms)
 
 ### Stage 6 (more tools)
 - [x] T6.1 `calculate` and `engineering` tools, calculations under the answer (V4.18, 0fa5329, 2026-12-04; pushed with this guide)
-- [~] T6.2 Data: CSV attachments, `log_stats`, `log_chart`, charts in answers (Claude, 2026-12-04: module drafted, not yet in app.py)
-  - Stopped at: the draft (`read_table`, `_mask`, `data_tools`, sandbox runner) and `tests/test_data.py` are on branch `wip/T6.2-data`, based on V4.18; not wired into `build_agent`, not tested, and older than V4.26. Next agent: rebase or port it onto the integration branch, then follow the T6.2 card.
+- [x] done (V4.29, 62438, 2026-12-06) T6.2 Data: CSV attachments, `log_stats`, `log_chart`, charts in answers → [w] owner: attach a real VCDS/OBDeleven log and ask about it
+  - The draft's sandboxed `analyze` was left out on purpose: it is T6.3; its code is still on `wip/T6.2-data`.
 
 ### Stage 9 (moved up by the owner 2026-12-06: next after T6.2, ahead of the rest of Stage 6)
 - [ ] T9.1 `LlamaCppEngine` + `LlamaCppBackend`
@@ -214,6 +214,10 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
   3. Score by code: cited pages ⊇ expected pages (any one when listed as alternatives); values within tolerance
      after unit normalisation (`convert_units`); refusal cases must say the manuals don't cover it.
   4. Send the drafted keys to the owner; he confirms or edits; store his version.
+  5. Expose `score_case(case: dict, answer: dict) -> {"pass": bool, "why": str}` in `app.py`; `answer` is
+     `{"text", "read": [[file, page], ...], "ok"}` (the bake-off runner, T2.2, already calls it under that name and
+     reads `checkset_path()` = `checkset/manual-v1.json`, a `{"cases": [...]}` object or a bare list). Add
+     `checkset/` to `datas` in `packaging/smolagent.spec` so the installed app finds it.
 - **Tests.** `score_case` on hand-made answers: pass, missing page, wrong value, wrong unit converted, refusal.
 - **Verify.** The owner's confirmation recorded in the roadmap log.
 - **Done when.** `checkset/manual-v1.json` committed with the owner's keys; scorer tests pass.
@@ -232,6 +236,9 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
   during a run stops cleanly.
 - **Verify.** Screenshot of the Settings button and of a fake scorecard; CLI prints the same numbers.
 - **Done when.** Runs end to end on fakes; owner can run it from the installed app.
+- **Built (2026-12-06).** See roadmap Stage 2 "Bake-off runner" for how each column is measured. Fakes:
+  `tests/fake_bakeoff.py` (streamed Ollama + OpenAI SSE); tests: `tests/test_bakeoff.py` (13). Screenshots of the
+  Settings box, the live scorecard and the report page were sent to the owner.
 
 ### T2.3 Bake-off ruling
 - **Steps.** Owner runs T2.2. Record numbers and the ruling under Stage 2 in the roadmap. Ask the owner before
@@ -268,6 +275,15 @@ Each card: **Goal · Files · Steps · Tests · Verify · Done when.** Line numb
   produces `data["charts"]`; non-CSV text rejected.
 - **Verify.** Screenshot: a boost-vs-RPM chart and a stats answer from a sample log; attach chip shows CSV.
 - **Done when.** Tests pass, screenshots sent, pushed, ticked.
+- **Built (2026-12-06, ported from `wip/T6.2-data` onto V4.28).** `read_table` (delimiter sniffed by the data rows'
+  width so VCDS title lines are skipped; BOM; binary refused), `table_preview`, `_col` (exact, case-insensitive,
+  unique partial), `_mask` (`and` / `&&` / commas; `=` too), `data_tools(book, files)` → `log_stats`, `log_chart`
+  (tool errors go back to the model as text). CSV logs keep their number for the whole chat
+  (`ChatSession.data_files`, rebuilt when a saved chat is reopened), up to 4 per message; the v0.3 two-model check
+  is skipped when a chat has logs (it has no data tools). Answer badge "Datalog". UI: CSV chip, `chartHtml`
+  (inline SVG, nice ticks, up to 6 series, legend, hover guide with values), `tableHtml` (ready for T6.3).
+  The sandbox (`analyze`, `run_sandbox`, Settings → Tools → Analysis) from the same draft stays on `wip/T6.2-data`
+  for T6.3. Tests: `tests/test_data.py` (17).
 
 ### T6.3 Sandboxed Python `analyze` + Analysis setting
 - **Goal.** Owner ruling 2026-12-04: both "formulas only" and "formulas + sandboxed Python", chosen in one

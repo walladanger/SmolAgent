@@ -1,0 +1,791 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SmolAgent UI prototype</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Semi+Condensed:wght@600;700&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+/* VOICE work tool for a mechanic at the bench: calm, dense, nothing decorative
+   IDEA a workshop manual page on a clipboard, marked up with an orange paint marker
+   PICTURE the open manual page in the viewer, with the AI's orange circles and arrows
+   COLOUR graphite ground, white manual paper, marker orange #ff6a13 for markup and the one primary action
+   TYPE Barlow Semi Condensed headings + Barlow text, JetBrains Mono for model names; AI diagrams share the manual page style with a dashed orange frame
+   LAYOUT laptop: chat left, manual viewer right, draggable divider; phone: chat full width, viewer opens as a sheet */
+:root{color-scheme:light dark;--bg:light-dark(#e9ebee,#111316);--panel:light-dark(#ffffff,#1a1d21);--panel2:light-dark(#f4f5f7,#21252a);--line:light-dark(#d5d9de,#2f343a);--ink:light-dark(#14171b,#e9ebee);--mute:light-dark(#566069,#9ba4ae);--acc:#ff6a13;--acc-ink:light-dark(#b84300,#ff8b4a);--on-acc:#1f0c00;--ok:light-dark(#11743f,#45d18f);--ok-bg:light-dark(#e3f4ea,#17301f);--bad:light-dark(#b42318,#ff7468);--bad-bg:light-dark(#fde8e6,#3a1714);--warn:light-dark(#8a5a00,#f2b84b);--warn-bg:light-dark(#fbf0d9,#33280f);--sel:light-dark(#fff1e8,#2c1e14)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Barlow,system-ui,sans-serif;overflow:hidden;display:flex;flex-direction:column}
+h1,h2,h3{font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:700;margin:0;letter-spacing:-.01em;line-height:1.15}
+h2{font-size:22px}h3{font-size:17px}
+code,.mono{font:13px/1.4 "JetBrains Mono",ui-monospace,monospace}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--line);background:var(--panel2);border-radius:8px;padding:8px 12px;min-height:38px}
+button:hover{border-color:var(--mute)}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,.card:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.pri{background:var(--acc);color:var(--on-acc);border-color:var(--acc);font-weight:600}
+.ghost{background:transparent;border-color:transparent}
+.ghost:hover{background:var(--panel2);border-color:var(--line)}
+input[type=text],input[type=password],input[type=number],select,textarea{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:16px;min-height:40px}
+.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-4px}
+.top{display:flex;align-items:center;gap:8px;padding:8px max(16px,2vw);background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:8px;font:700 19px "Barlow Semi Condensed",sans-serif;margin-right:8px}
+.brand .ic{color:var(--acc);width:22px;height:22px}
+.nav{display:flex;gap:2px}
+.nav a{color:var(--mute);text-decoration:none;padding:8px 12px;border-radius:8px;font-weight:500;display:flex;gap:6px;align-items:center}
+.nav a[aria-current=page]{color:var(--ink);background:var(--panel2)}
+.pill{display:flex;align-items:center;gap:8px;margin-left:auto;background:var(--panel2);border-radius:99px;padding:6px 14px;min-height:36px;font-size:14px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);flex:none}
+.dot.busy{background:var(--acc);animation:pulse 1s infinite alternate}
+@keyframes pulse{to{opacity:.35}}
+@media(prefers-reduced-motion:reduce){.dot.busy{animation:none}}
+.sample{font-size:12px;color:var(--mute);padding:4px max(16px,2vw);background:var(--panel2);border-bottom:1px solid var(--line)}
+main{flex:1;display:flex;min-height:0;position:relative}
+.view{flex:1;display:none;min-height:0}
+.view.on{display:flex}
+#v-chat{--split:46%}
+.chat{flex:0 0 var(--split);display:flex;flex-direction:column;min-height:0;background:var(--bg)}
+.mwrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+.edge{position:absolute;left:0;right:12px;height:34px;pointer-events:none;z-index:5;backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px)}
+.edge.top{top:0;background:linear-gradient(var(--bg),transparent);-webkit-mask-image:linear-gradient(#000 30%,transparent);mask-image:linear-gradient(#000 30%,transparent)}
+.edge.bot{bottom:0;height:40px;background:linear-gradient(transparent,var(--panel));-webkit-mask-image:linear-gradient(transparent,#000 70%);mask-image:linear-gradient(transparent,#000 70%)}
+.chat{position:relative}
+.chat.glass .composer{position:absolute;left:0;right:0;bottom:0;z-index:6;padding-top:12px;padding-bottom:14px;background:var(--bg);border-top:0}
+.chat.glass .composer::before{content:'';position:absolute;left:0;right:12px;bottom:100%;height:34px;pointer-events:none;background:linear-gradient(transparent,var(--bg));backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);-webkit-mask-image:linear-gradient(transparent,#000 70%);mask-image:linear-gradient(transparent,#000 70%)}
+.chat.glass .msgs{padding-bottom:calc(var(--ch,120px) + 40px)!important}
+.chat:not(.fade) .edge.top{display:none}
+.msgs{flex:1;min-height:0;overflow-y:auto;padding-bottom:16px!important;padding:16px max(16px,2vw) 8px;display:flex;flex-direction:column;gap:14px}
+.me{align-self:flex-end;max-width:85%;background:var(--panel2);border:1px solid var(--line);padding:8px 14px;border-radius:14px 14px 4px 14px}
+.ans{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+.meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px;color:var(--mute);margin-bottom:8px}
+.tag{font-size:12px;font-weight:600;padding:2px 8px;border-radius:6px;background:var(--panel2);color:var(--ink);white-space:nowrap}
+.tag.acc{background:var(--sel);color:var(--acc-ink)}
+.tag.ok{background:var(--ok-bg);color:var(--ok)}
+.tag.bad{background:var(--bad-bg);color:var(--bad)}
+.tag.warn{background:var(--warn-bg);color:var(--warn)}
+.ans h3{margin:2px 0 4px}
+.ans p{margin:4px 0 10px}
+.prog{height:6px;background:var(--panel2);border-radius:3px;margin:6px 0 12px;overflow:hidden}
+.prog i{display:block;height:100%;background:var(--ok);width:0;transition:width .25s}
+.steps{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;list-style:none}
+.step{display:grid;grid-template-columns:30px minmax(0,1fr) 128px;gap:10px;align-items:start;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--panel);cursor:pointer}
+.step .more{display:block;margin-top:8px;line-height:1.5}
+.step .det{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;margin:10px 0 4px;padding:10px 12px;border-left:3px solid var(--acc);background:var(--panel2);border-radius:0 8px 8px 0;line-height:1.45}
+.step .tips{display:block;margin:8px 0 4px;padding:10px 12px;border-left:3px solid #2f7bff;background:color-mix(in srgb,#2f7bff 9%,var(--panel2));border-radius:0 8px 8px 0;line-height:1.45}
+.step .tips.exp{border-left-color:#a66bff;background:color-mix(in srgb,#a66bff 9%,var(--panel2))}
+.step .tips.exp .th,.step .tips.exp .tip a{color:#b98bff}
+.step .tips.exp .tip>span{font-style:italic}
+.step .tips .th{display:block;font-weight:700;color:#6aa2ff}
+.step .tips .ts{display:block;font-size:12px;color:var(--mute);margin-bottom:6px}
+.step .tips .tip{display:block;padding:5px 0;border-top:1px solid color-mix(in srgb,var(--line) 60%,transparent)}
+.step .tips .tip a{display:inline-block;margin-left:6px;font-size:12px;color:#6aa2ff;white-space:nowrap}
+.step .det dt{font-weight:700;color:var(--acc-ink);white-space:nowrap}
+.step .det dd{margin:0}
+.step:hover{border-color:var(--mute)}
+.step.sel{border-color:var(--acc);background:var(--sel)}
+.step.done .stxt{color:var(--mute);text-decoration:line-through;text-decoration-color:var(--line)}
+.num{width:28px;height:28px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;font:700 14px "Barlow Semi Condensed",sans-serif}
+.step.done .num{background:var(--ok)}
+.stxt b{display:block;font-weight:600}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center}
+.thumb{width:128px;height:96px;border-radius:6px;border:1px solid var(--line);background:#fff;overflow:hidden;padding:0}
+.thumb svg{width:100%;height:100%;display:block}
+.thumb.sk{border:2px dashed var(--acc)}
+.tick{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--mute);cursor:pointer}
+.tick input{width:18px;height:18px;accent-color:var(--ok)}
+.lvl{font-size:12px;font-weight:700}
+.checks{margin:6px 0 0;padding-left:18px;font-size:14px}
+.big{font:700 clamp(34px,5vw,48px)/1 "Barlow Semi Condensed",sans-serif;margin:6px 0}
+.srcb{min-width:190px;text-align:left;min-height:30px;padding:3px 10px;font-size:13px;border-radius:6px;background:var(--panel);border-color:var(--acc);color:var(--acc-ink)}
+.kit{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0 0 10px;background:var(--panel2)}
+.kit summary{cursor:pointer;display:flex;gap:8px;align-items:baseline;list-style:none}
+.kit summary::-webkit-details-marker{display:none}
+.kit summary::after{content:'Hide ▴';margin-left:auto;font-size:13px;color:var(--acc-ink);font-weight:600}
+.kit:not([open]) summary::after{content:'Show ▾'}
+.needw{position:relative;display:inline-flex}
+.needb{display:inline-flex;align-items:center;gap:4px;min-height:26px;padding:2px 8px;border-radius:6px;font-size:12px;font-weight:600;background:var(--panel2);color:var(--ink);border:1px solid var(--line)}
+.needb .ic{width:14px;height:14px}
+.needb[aria-expanded=true]{border-color:var(--acc-ink)}
+.needp{position:absolute;top:calc(100% + 6px);left:0;z-index:40;min-width:300px;max-width:380px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);padding:4px}
+.needp .need{margin:0;background:transparent}
+.need{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 10px;margin:8px 0 2px;padding:8px 10px;border-radius:8px;background:var(--panel2);font-size:13px}
+.need .nh{color:var(--mute);font-weight:600}
+.need i{color:var(--mute);font-style:normal}
+.kit summary span{color:var(--mute);font-size:13px}
+.kitg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.8fr);gap:16px;margin-top:8px}
+@media(max-width:1100px){.kitg{grid-template-columns:minmax(0,1fr)}}
+.kit h4{margin:0 0 4px;font-size:13px;color:var(--mute);font-weight:500}
+.kit ul{margin:0;padding:0;list-style:none;font-size:14px}
+.kit li{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px solid var(--line)}
+.kit li span{color:var(--mute);font-size:13px;white-space:nowrap}
+.kt{width:100%;border-collapse:collapse;font-size:14px}
+.kt th{text-align:left;font-size:12px;color:var(--mute);font-weight:500;padding:2px 6px}
+.kt td{padding:3px 6px;border-top:1px solid var(--line)}
+.kt td.n{font-weight:700;white-space:nowrap}
+.kstep{min-height:26px;padding:1px 8px;font-size:12px;white-space:nowrap}
+.srcs{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px;font-size:13px;color:var(--mute);align-items:center}
+.srcs button{min-height:30px;padding:3px 10px;font-size:13px}
+details.how{margin-top:8px;font-size:13px;color:var(--mute)}
+details.how summary{cursor:pointer}
+.work{background:var(--panel);border:1px dashed var(--line);border-radius:12px;padding:12px 14px;font-size:14px;color:var(--mute)}
+.work li{margin:2px 0}
+.composer{padding:10px max(16px,2vw) 14px;border-top:1px solid var(--line);background:var(--panel)}
+.sugg{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.sugg button{min-height:32px;padding:4px 10px;font-size:13px;border-radius:99px}
+.chrow{display:flex;align-items:center;gap:12px;margin-top:8px;font-size:12px;color:var(--mute)}
+.chrow #chint{flex:1;min-width:0}
+.pthint{color:var(--acc-ink);font-weight:600;flex:1;min-width:0}
+body.pointing #chint{display:none}
+.ctxm{display:flex;align-items:center;gap:8px;flex:none}
+.ctxl{font-size:11px;letter-spacing:.06em;text-transform:uppercase}
+.ctxbar{display:flex;gap:2px;padding:3px;border-radius:5px;background:color-mix(in srgb,var(--line) 55%,transparent)}
+.ctxbar i{width:5px;height:12px;border-radius:1.5px;background:color-mix(in srgb,var(--mute) 25%,transparent)}
+.ctxbar i.on.g{background:#2ecc71;box-shadow:0 0 6px rgba(46,204,113,.7)}
+.ctxbar i.on.a{background:#f5a623;box-shadow:0 0 6px rgba(245,166,35,.7)}
+.ctxbar i.on.r{background:#ff4d4d;box-shadow:0 0 6px rgba(255,77,77,.8)}
+.ctxbar i.on:last-of-type,.ctxbar i.on:has(+ i:not(.on)){animation:ctxp 1.6s ease-in-out infinite}
+@keyframes ctxp{50%{opacity:.55}}
+@media (prefers-reduced-motion:reduce){.ctxbar i{animation:none!important}}
+.ctxn{font:600 12px 'JetBrains Mono',monospace;color:var(--ink);min-width:86px}
+.ctxn span{color:var(--mute);font-weight:400}
+.ctxn.a{color:#f5a623}.ctxn.r{color:#ff4d4d}
+#ptB[aria-pressed=true]{background:var(--acc);color:#1f0c00;border-color:var(--acc)}
+body.pointing #msgs,body.pointing #msgs *,body.pointing #sheet,body.pointing #sheet *{cursor:crosshair!important}
+body.pointing #msgs li.step:hover,body.pointing #msgs .kit tr:hover,body.pointing #msgs article.ans:hover>h3{outline:2px dashed var(--acc);outline-offset:2px}
+body.pointing #stage{box-shadow:inset 0 0 0 3px var(--acc)}
+.refc{display:flex;align-items:center;gap:8px;padding:4px 6px;border:1px solid var(--acc);border-radius:8px;background:var(--sel);font-size:13px;max-width:360px}
+.refc span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.refc button{min-height:26px;width:26px;padding:0;border-radius:50%}
+.pinn,.pin{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:#2f7bff;color:#fff;font:700 11px Barlow,sans-serif;flex:none}
+.pin{position:absolute;transform:translate(-50%,-50%);box-shadow:0 0 0 3px rgba(47,123,255,.35);pointer-events:none;z-index:4}
+.me .mrefs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;justify-content:flex-end}
+.me .mrefs span{font-size:12px;padding:2px 8px;border-radius:6px;background:var(--panel);border:1px solid var(--acc)}
+.hintp{position:fixed;z-index:200;width:300px;padding:12px 14px;border-radius:10px;background:var(--panel);border:1px solid var(--line);box-shadow:0 10px 28px rgba(0,0,0,.4);font-size:13px;line-height:1.45;pointer-events:none;opacity:0;transform:translateY(4px);transition:opacity .15s,transform .15s}
+.hintp.on{opacity:1;transform:none}
+.hintp b{display:block;font-size:14px;margin-bottom:4px}
+.hintp ul{margin:6px 0 0;padding-left:18px}
+.hintp .k{display:block;margin-top:8px;color:var(--mute);font-size:12px}
+.crow{display:flex;gap:8px;align-items:center}
+.attb{min-height:34px;height:34px;width:34px;padding:0;display:inline-grid;place-items:center;border-radius:50%;align-self:center;border:1px solid var(--line);background:var(--panel);flex:none}
+.attb .ic{width:17px;height:17px}
+.attb .ptic{width:20px;height:20px}
+.attl{display:flex;flex-wrap:wrap;gap:8px}
+.attl:not(:empty){margin-bottom:8px}
+.attc{display:flex;align-items:center;gap:8px;padding:4px 6px 4px 4px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);font-size:13px;max-width:260px}
+.attc img,.attc .fi{width:40px;height:40px;object-fit:cover;border-radius:6px;flex:none}
+.attc .fi{display:grid;place-items:center;background:var(--panel);border:1px solid var(--line);font:700 11px 'JetBrains Mono',monospace;color:var(--mute)}
+.attc span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attc button{min-height:26px;width:26px;padding:0;border-radius:50%}
+.composer.drop{outline:2px dashed var(--acc);outline-offset:-6px}
+.me .matt{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;justify-content:flex-end}
+.me .matt img{height:90px;border-radius:6px}
+.me .matt .fi{padding:6px 10px;border-radius:6px;background:var(--panel);font-size:13px}
+.crow textarea{flex:1;resize:none;max-height:220px;min-height:84px;line-height:1.45;padding:10px 12px}
+.crow{align-items:center!important}
+.qwrap{flex:1;position:relative;display:flex;min-width:0}
+.qwrap textarea{width:100%}
+.ctxline{position:relative;flex:1;min-width:60px;height:4px;border-radius:2px;background:color-mix(in srgb,var(--mute) 22%,transparent);overflow:hidden;pointer-events:none}
+.ctxline i{display:block;height:100%;border-radius:2px;background:linear-gradient(90deg,#2ecc71 0%,#2ecc71 50%,#f5a623 72%,#ff4d4d 92%,#ff2020 100%);transition:width .5s ease,background-size .5s ease,box-shadow .5s ease}
+.ctxline{overflow:visible}
+.ctxline i.hot{animation:ctxglow 1.8s ease-in-out infinite}
+@keyframes ctxglow{50%{filter:brightness(1.35)}}
+@media (prefers-reduced-motion:reduce){.ctxline i.hot{animation:none}}
+.chrow #chint{display:none}
+.chrow{position:relative}
+.gpum{display:flex;flex-direction:column;justify-content:center;gap:3px;width:auto;min-height:0;height:auto;padding:2px 6px;border:0;background:transparent;border-radius:6px;cursor:pointer;flex:none}
+.gpum:hover{background:color-mix(in srgb,var(--line) 40%,transparent)}
+.gb{display:flex;align-items:center;gap:5px;height:12px}
+.gn{font:700 9px 'JetBrains Mono',monospace;color:var(--mute);width:7px}
+.gv{width:46px;flex:none;height:5px;border-radius:3px;background:color-mix(in srgb,var(--mute) 22%,transparent);overflow:hidden}
+.gv i{display:block;height:100%;border-radius:3px;transition:width .6s ease}
+.gv i.g{background:#2ecc71}.gv i.a{background:#f5a623}.gv i.r{background:#ff4d4d}
+.gu{width:4px;align-self:flex-end;border-radius:1px;background:var(--mute);transition:height .5s ease}
+.gu.hot{background:var(--acc);box-shadow:0 0 5px var(--acc)}
+.gl{font-size:11px;color:var(--mute)}
+.gt{font:500 10px 'JetBrains Mono',monospace;color:var(--ink);white-space:nowrap}
+.gt em{font-style:normal;color:var(--mute)}
+.gt b{font-weight:700}
+.gt b.a{color:#f5a623}.gt b.r{color:#ff4d4d}
+.chrow{gap:0}
+.crow,.chrow{display:grid!important;grid-template-columns:118px minmax(0,1fr);column-gap:12px}
+.cleft{display:flex;flex-direction:column;align-items:center;gap:8px}
+.cxw{grid-column:2;display:flex;align-items:center;gap:14px;min-width:0}
+.cxw .ctxline{flex:1}
+.modew{position:relative}
+.modeb{display:inline-flex;align-items:center;gap:7px;min-height:34px;padding:0 12px;border-radius:17px;border:1px solid var(--line);background:var(--panel2);font-size:13px;font-weight:600}
+.modeb svg{color:var(--mute);transition:transform .15s}
+.modeb[aria-expanded=true] svg{transform:rotate(180deg)}
+.mdot{width:8px;height:8px;border-radius:50%;background:#2ecc71;box-shadow:0 0 6px #2ecc71}
+.modeb[data-m=quick] .mdot{background:#2f7bff;box-shadow:0 0 6px #2f7bff}
+.modeb[data-m=thorough] .mdot{background:var(--acc);box-shadow:0 0 6px var(--acc)}
+.modem{position:absolute;left:0;bottom:calc(100% + 8px);z-index:30;flex-direction:column!important;width:280px;padding:6px;border-radius:12px!important;background:var(--panel);box-shadow:0 10px 28px rgba(0,0,0,.45);overflow:visible!important}
+.modem:not([hidden]){display:flex!important}
+.modem[hidden]{display:none!important}
+.modem .mh{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);padding:4px 8px 6px}
+.modem label{display:block;padding:8px 10px!important;border-radius:8px}
+.modem label:hover{background:color-mix(in srgb,var(--line) 45%,transparent)}
+.modem span b{display:block;color:var(--ink);font-size:14px}
+.modem span small{display:block;font-size:12px;color:var(--mute);font-weight:400;line-height:1.35;margin-top:2px}
+.cbtn{display:flex;gap:8px;align-items:center}
+.crow .vshow{grid-column:2;grid-row:2;justify-self:end}
+.chrow .gpum{grid-column:1;width:118px;padding:2px 0}
+.chrow .pthint{grid-column:2}
+body.pointing .chrow .cxw{display:none}
+.gv{width:30px!important}
+
+.chrow{min-height:18px}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;flex:none}
+.seg label{padding:7px 8px;font-size:13px;cursor:pointer;color:var(--mute)}
+.seg input{position:absolute;opacity:0;width:1px;height:1px}
+.seg input:checked+span{color:var(--ink);font-weight:600}
+.seg label:has(input:checked){background:var(--panel2)}
+.seg label:has(input:focus-visible){outline:2px solid var(--acc);outline-offset:-2px}
+.div{flex:0 0 10px;cursor:col-resize;display:grid;place-items:center;background:var(--bg);touch-action:none}
+.div::before{content:"";width:4px;height:44px;border-radius:2px;background:var(--line)}
+.div:hover::before,.div.drag::before{background:var(--acc)}
+.viewer{flex:1;display:flex;flex-direction:column;min-height:0;background:var(--panel);border-left:1px solid var(--line)}
+.vbar{display:flex;align-items:center;gap:4px;padding:6px 8px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.vbar .ttl{flex:1;font-size:14px;padding:0 6px;min-width:140px}
+.vbar .ttl b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vbar .ttl span{color:var(--mute);font-size:13px}
+.vbar button{min-height:36px;padding:6px 8px}
+.vbar button[aria-pressed=true]{background:var(--sel);border-color:var(--acc);color:var(--acc-ink)}
+.zoomv{font-size:13px;color:var(--mute);width:46px;text-align:center}
+.stage{flex:1;overflow:hidden;position:relative;background:light-dark(#c9cdd2,#0b0d10);cursor:grab;touch-action:none}
+.stage.pan{cursor:grabbing}
+.figh{cursor:zoom-in}
+.figh .figb{opacity:0;transition:opacity .15s}
+.figh:hover .figb{opacity:1}
+.figh:hover>rect{fill:rgba(255,106,19,.06);stroke:#ff6a13;stroke-width:2;stroke-dasharray:8 6}
+.fpop{position:absolute;z-index:20;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.4);resize:both;overflow:hidden;min-width:220px;min-height:180px;cursor:default}
+.fph{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 6px 4px 10px;cursor:move;font-size:13px;border-bottom:1px solid var(--line);user-select:none}
+.fph button{min-height:26px;padding:0 8px;font-size:13px}
+.fpb{flex:1;overflow:hidden;background:#fff;cursor:grab;position:relative;min-height:0}
+.fpi{width:100%;height:100%;transform-origin:0 0}
+.fpi svg{width:100%;height:100%;display:block}
+.fnote{padding:6px 10px;font-size:13px;line-height:1.4;border-top:1px solid var(--line);background:var(--sel);max-height:40%;overflow:auto}
+.sheet{position:absolute;left:0;top:0;transform-origin:0 0;box-shadow:0 2px 14px rgba(0,0,0,.35);background:#fff}
+.sheet svg{display:block;width:100%;height:100%}
+.vfoot{display:flex;gap:8px;align-items:center;padding:6px 10px;border-top:1px solid var(--line);font-size:13px;color:var(--mute);flex-wrap:wrap}
+.vfoot .ai{display:flex;gap:6px;align-items:center}
+.vfoot .sw{width:14px;height:14px;border-radius:50%;border:3px solid var(--acc)}
+#v-chat.nov .viewer,#v-chat.nov .div{display:none}
+#v-chat.nov .chat{flex:1}
+#v-chat.vmax .chat,#v-chat.vmax .div{display:none}
+.vshow{display:none}
+#v-chat.nov .vshow{display:inline-flex}
+.vclose{display:none}
+@media(max-width:899px){
+#v-chat .div{display:none}
+#v-chat .chat{flex:1}
+#v-chat .viewer{position:fixed;inset:0;z-index:30;display:none;border:0}
+#v-chat.vopen .viewer{display:flex}
+.vclose{display:inline-flex}
+.vmaxb{display:none}
+.step{grid-template-columns:30px minmax(0,1fr)}
+.step .thumb{grid-column:2;width:100%;height:120px}
+.pill .ptxt{max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+}
+.pop{position:absolute;right:max(16px,2vw);top:6px;z-index:40;width:min(380px,calc(100vw - 32px));background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 10px 30px rgba(0,0,0,.3);display:none}
+.pop.on{display:block}
+.pop dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:8px 0;font-size:14px}
+.pop dt{color:var(--mute)}
+.note{display:flex;gap:8px;align-items:flex-start;background:var(--panel2);border-radius:8px;padding:8px 10px;font-size:14px;margin-top:6px}
+.note p{margin:0;flex:1}
+.note button{min-height:30px;padding:2px 8px;font-size:13px}
+.page{flex:1;overflow-y:auto;padding:20px max(16px,4vw) 40px}
+.wrap{max-width:1100px;margin:0 auto}
+.cfg{display:grid;grid-template-columns:180px minmax(0,1fr);gap:24px}
+.side{display:flex;flex-direction:column;gap:2px;position:sticky;top:0;align-self:start}
+.side a{color:var(--mute);text-decoration:none;padding:9px 12px;border-radius:8px;font-weight:500;display:flex;gap:8px;align-items:center}
+.side a[aria-current=true]{background:var(--panel);color:var(--ink)}
+@media(max-width:760px){.cfg{grid-template-columns:minmax(0,1fr)}.side{flex-direction:row;overflow-x:auto;position:static}.side a{flex:none}}
+.sec{display:flex;flex-direction:column;gap:16px}
+.sec>header p{margin:4px 0 0;color:var(--mute)}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+.card{position:relative;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px;min-height:0}
+.card:hover{border-color:var(--mute)}
+.card.sel{border:2px solid var(--acc);background:var(--sel);padding:13px}
+.cards.pre{grid-template-columns:repeat(auto-fill,minmax(230px,1fr));row-gap:12px}
+.cards.pre .card{display:grid;grid-row:span 4;grid-template-rows:subgrid;align-content:start;row-gap:8px}
+.cards.pre .pfoot{margin-top:0;align-self:end}
+.pfoot .tag{display:flex;align-items:center;min-height:24px;box-sizing:border-box;line-height:1.25}
+.pfoot .tag.two{min-height:40px}
+.cards.pre .card .ds{margin-top:0}
+.pfoot{margin-top:auto;display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+.card .nm{font:700 18px "Barlow Semi Condensed",sans-serif}
+.card .ds{color:var(--mute);font-size:14px;margin-top:-4px}
+.card .rows{font-size:13px;display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 8px}
+.card .rows span:nth-child(odd){color:var(--mute)}
+.card .seltag{position:absolute;top:12px;right:12px;font-size:12px;font-weight:700;color:var(--acc-ink)}
+.fit{font-size:13px;font-weight:600;border-radius:6px;padding:4px 8px}
+.fit.ok{background:var(--ok-bg);color:var(--ok)}
+.fit.no{background:var(--bad-bg);color:var(--bad)}
+.row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,2fr);gap:8px 16px;align-items:start;padding:12px 0;border-top:1px solid var(--line)}
+.row:first-child{border-top:0;padding-top:0}
+.lab{display:flex;gap:6px;align-items:flex-start}
+.lab b{font-weight:600;display:block}
+.lab small{display:block;color:var(--mute);font-size:13px;line-height:1.4}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+@media(max-width:600px){.row{grid-template-columns:minmax(0,1fr)}}
+.ib{min-height:18px;width:18px;height:18px;border:1px solid var(--line);font-size:11px!important;padding:0;border-radius:50%;display:inline-grid;place-items:center;flex:none;font-size:13px;font-weight:700;color:var(--mute);background:transparent;position:relative}
+.ib:hover::after,.ib:focus-visible::after{content:attr(data-tip);position:absolute;left:50%;bottom:calc(100% + 8px);transform:translateX(-50%);width:max-content;max-width:340px;white-space:pre-line;text-align:left;background:var(--ink);color:var(--bg);font:400 13px/1.4 Barlow,sans-serif;padding:8px 10px;border-radius:8px;z-index:50;text-align:left;pointer-events:none}
+.toggle{display:inline-flex;align-items:center;gap:8px;cursor:pointer}
+.toggle input{appearance:none;width:42px;height:24px;border-radius:12px;background:var(--line);position:relative;cursor:pointer;margin:0;flex:none}
+.toggle input::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s}
+.toggle input:checked{background:var(--acc)}
+.toggle input:checked::after{left:21px}
+.roles{display:grid;gap:10px}
+.role{display:grid;grid-template-columns:110px minmax(0,1fr) minmax(0,1.6fr) auto;gap:10px;align-items:center;padding:10px;border:1px solid var(--line);border-radius:10px}
+.role .rn b{display:block;font:700 17px "Barlow Semi Condensed",sans-serif}
+.role .rn small{color:var(--mute);font-size:12px}
+@media(max-width:760px){.role{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.role .rn{grid-column:1/-1}}
+.st{font-size:13px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.bar{height:6px;background:var(--panel2);border-radius:3px;overflow:hidden;min-width:90px;flex:1}
+.bar i{display:block;height:100%;background:var(--acc)}
+.gpu{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px;border:1px solid var(--line);border-radius:10px;cursor:pointer}
+.gpu.off{opacity:.62}
+.gpu input{width:20px;height:20px;accent-color:var(--acc)}
+.gpu .vr{font-size:13px;color:var(--mute)}
+.mdl{width:100%;border-collapse:collapse;font-size:14px}
+.mdl th{text-align:left;color:var(--mute);font-weight:500;font-size:13px;padding:6px 8px;border-bottom:1px solid var(--line)}
+.mdl td{padding:8px;border-bottom:1px solid var(--line);vertical-align:middle}
+.mdl td.n{text-align:right;white-space:nowrap}
+.mdl button{min-height:32px;padding:4px 10px;font-size:13px}
+.help{position:fixed;right:0;top:0;bottom:0;width:min(400px,100vw);background:var(--panel);border-left:1px solid var(--line);z-index:45;padding:18px;overflow-y:auto;transform:translateX(100%);transition:transform .2s;box-shadow:-10px 0 30px rgba(0,0,0,.25)}
+.help.on{transform:none}
+.help h4{margin:14px 0 4px;font-size:14px}
+.help p{margin:0 0 8px}
+.help .pc{background:var(--sel);border-radius:8px;padding:10px;margin-top:12px}
+.wiz{max-width:860px;margin:0 auto}
+.stepper{display:flex;gap:6px;margin:12px 0 20px;flex-wrap:wrap}
+.stepper span{flex:1;min-width:90px;padding:8px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--line);font-size:13px;color:var(--mute)}
+.stepper span.on{border-color:var(--acc);color:var(--ink);font-weight:600}
+.stepper span.done{color:var(--ok)}
+.wnav{display:flex;justify-content:space-between;margin-top:20px;gap:8px}
+.lib{width:100%;border-collapse:collapse}
+.lib th{text-align:left;font-size:13px;color:var(--mute);font-weight:500;padding:8px;border-bottom:1px solid var(--line)}
+.lib td{padding:10px 8px;border-bottom:1px solid var(--line)}
+.lib td.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+@media(max-width:600px){.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:3px 0}.stack td::before{content:attr(data-l);color:var(--mute)}.stack td.n{text-align:right}}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;z-index:60;font-size:14px;display:none;max-width:calc(100vw - 32px)}
+.toast.on{display:block}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z"/></symbol>
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></symbol>
+<symbol id="i-book" viewBox="0 0 24 24"><path d="M4 4h6a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H4zM20 4h-5a2 2 0 0 0-2 2"/><path d="M20 4v14h-6"/></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+<symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+<symbol id="i-pen" viewBox="0 0 24 24"><path d="M4 20l4-1 11-11-3-3L5 16z"/><path d="M14 6l3 3"/></symbol>
+<symbol id="i-left" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+<symbol id="i-right" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+<symbol id="i-max" viewBox="0 0 24 24"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12 20 4l-6 16-3-7z"/></symbol>
+<symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/></symbol>
+<symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></symbol>
+<symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18h10a4 4 0 0 0 .5-8A6 6 0 0 0 6 9.5 4.3 4.3 0 0 0 7 18z"/></symbol>
+<symbol id="i-engine" viewBox="0 0 24 24"><path d="M4 10h3l2-2h5v2h3l1 2h2v5h-2l-1 2h-4l-2 2H7v-4H4z"/></symbol>
+<symbol id="i-models" viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5zM3 13l9 5 9-5"/></symbol>
+</svg>
+
+<header class="top">
+<div class="brand"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg>SmolAgent</div>
+<nav class="nav" aria-label="Main">
+<a href="#chat" data-v="chat"><svg class="ic" aria-hidden="true"><use href="#i-chat"/></svg>Chat</a>
+<a href="#library" data-v="library"><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg>Library</a>
+<a href="#config" data-v="config"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>Settings</a>
+</nav>
+<button class="pill" id="pillBtn" aria-expanded="false" aria-controls="pop"><span class="dot" id="pdot"></span><span class="ptxt" id="ptxt">Ready · both models loaded</span></button>
+</header>
+<div class="sample">Prototype. The brake pad answer uses real pages from your Brake_System.pdf; the other answers are sample data.</div>
+
+<main>
+<div class="pop" id="pop" role="dialog" aria-label="Status details"></div>
+
+<section class="view" id="v-chat" aria-label="Chat">
+<div class="chat">
+<div class="mwrap"><div class="msgs" id="msgs" aria-live="polite"></div><div class="edge top" aria-hidden="true"></div></div>
+<div class="hintp" id="hintp" role="tooltip"></div>
+<form class="composer" id="composer">
+<div id="refL" class="attl"></div><div id="attL" class="attl"></div>
+<div class="crow">
+<div class="cleft"><div class="cbtn"><button class="attb" type="button" id="attB" aria-label="Attach a photo or spec sheet" data-hint="attach"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5l-8.6 8.6a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg></button><input type="file" id="attF" accept="image/*,.pdf" multiple hidden><button class="attb" type="button" id="ptB" aria-pressed="false" aria-label="Point and ask" data-hint="point"><svg class="ic ptic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 3h15A2.5 2.5 0 0 1 22 5.5v10a2.5 2.5 0 0 1-2.5 2.5H10l-5 4v-4h-.5A2.5 2.5 0 0 1 2 15.5v-10A2.5 2.5 0 0 1 4.5 3z" stroke-width="1.8"/><path d="M10.4 8.4a1.7 1.7 0 1 1 2.4 1.6c-.5.25-.8.6-.8 1.2v.3" stroke-width="1.6"/><circle cx="12" cy="13.8" r=".55" fill="currentColor" stroke="none"/></svg></button></div><div class="modew"><button type="button" class="modeb" id="modeB" aria-haspopup="true" aria-expanded="false" aria-label="Answer mode"><span class="mdot"></span><span id="modeL">Auto</span><svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M2 8l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
+<div class="seg modem" id="modeM" role="radiogroup" aria-label="Answer mode" hidden>
+<div class="mh">Answer mode</div>
+<label><input type="radio" name="mode" value="auto" checked><span><b>Auto</b><small>Picks for each question: lookups go Quick, diagnosis and jobs go Thorough.</small></span></label>
+<label><input type="radio" name="mode" value="quick"><span><b>Quick</b><small>Fast answer from the small model, thinking off. Best for torque, capacities, part numbers.</small></span></label>
+<label><input type="radio" name="mode" value="thorough"><span><b>Thorough</b><small>Big model with thinking on. Slower, reads more pages. Best for faults and step-by-step jobs.</small></span></label>
+</div></div></div>
+<label for="q" class="sr" style="position:absolute;left:-9999px">Question</label>
+<div class="qwrap"><textarea id="q" rows="1" placeholder="Ask about a fault or a job"></textarea></div>
+
+<button class="ghost vshow" type="button" id="vShow" aria-label="Show diagram viewer"><svg class="ic" aria-hidden="true"><use href="#i-panel"/></svg> Diagrams</button>
+</div>
+<div class="chrow"><button type="button" class="gpum" id="gpum" data-hint="gpu" aria-label="GPU usage"></button><div id="chint">Enter sends · Shift+Enter for a new line</div><span id="ptHint" class="pthint" hidden>Point mode: click a step, a table row or a spot on a manual page · Esc cancels</span><div class="cxw"><div class="ctxline" aria-hidden="true"><i id="ctxfill"></i></div><div id="ctxm" class="ctxm"></div></div></div>
+</form>
+</div>
+<div class="div" id="divider" role="separator" aria-orientation="vertical" aria-label="Resize chat and viewer" tabindex="0"></div>
+<section class="viewer" aria-label="Diagram viewer">
+<div class="vbar">
+<div class="ttl"><b id="vTitle">No page open</b><span id="vSub">Pick a step to open its diagram</span></div>
+<button id="vPrev" aria-label="Previous page"><svg class="ic" aria-hidden="true"><use href="#i-left"/></svg></button>
+<button id="vNext" aria-label="Next page"><svg class="ic" aria-hidden="true"><use href="#i-right"/></svg></button>
+<button id="vOut" aria-label="Zoom out"><svg class="ic" aria-hidden="true"><use href="#i-minus"/></svg></button>
+<span class="zoomv" id="vZoom">100%</span>
+<button id="vIn" aria-label="Zoom in"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+<button id="vFit" aria-label="Fit page"><svg class="ic" aria-hidden="true"><use href="#i-fit"/></svg></button>
+<button id="vMk" aria-pressed="true" title="Show the AI markup"><svg class="ic" aria-hidden="true"><use href="#i-pen"/></svg> Markup</button>
+<button id="vMax" class="vmaxb" aria-pressed="false" title="Expand the diagram to fill the app"><svg class="ic" aria-hidden="true"><use href="#i-max"/></svg> Expand</button>
+<button id="vWin" title="Open this page in its own window"><svg class="ic" aria-hidden="true"><use href="#i-panel"/></svg> New window</button>
+<button id="vHide" class="vmaxb" title="Hide diagrams: chat fills the window"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+<button id="vClose" class="vclose" aria-label="Close viewer"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+</div>
+<div class="stage" id="stage"><div class="sheet" id="sheet"></div></div>
+<div class="vfoot"><span class="ai"><span class="sw"></span>Orange marks are the AI's: approximate, for finding parts, never for measuring.</span><span style="margin-left:auto">Scroll to zoom, drag to pan</span></div>
+</section>
+</section>
+
+<section class="view" id="v-library" aria-label="Library"><div class="page"><div class="wrap sec" id="libBox"></div></div></section>
+<section class="view" id="v-config" aria-label="Settings"><div class="page"><div class="wrap cfg"><nav class="side" id="side" aria-label="Settings sections"></nav><div id="cfgBox"></div></div></div></section>
+<section class="view" id="v-setup" aria-label="First-run setup"><div class="page"><div class="wiz" id="wizBox"></div></div></section>
+</main>
+
+<aside class="help" id="help" aria-label="Help" aria-hidden="true"></aside>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+{
+const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ic=n=>`<svg class="ic" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+const BODY='Body_Exterior.pdf',ENG='Engine_Electrical.pdf',BRK='Brakes.pdf';
+const RB='Brake_System.pdf';
+const PAGES={
+1034:{doc:RB,pg:34,fig:'N46-10100',title:'Overview, front brakes FN3',img:'pages/brake-p34.jpg',w:910,h:1287,figs:[[280,128,521,618,'N46-10100']]},
+1039:{doc:RB,pg:39,fig:'N46-0008',title:'Brake pads, removing (FN3)',img:'pages/brake-p39.jpg',w:910,h:1287,figs:[[577,740,267,213,'N46-0008']]},
+1040:{doc:RB,pg:40,fig:'N46-0283 / A46-0086 / A46-0087',title:'Caps and guide pins, removing',img:'pages/brake-p40.jpg',w:910,h:1287,figs:[[535,127,266,214,'N46-0283'],[535,382,266,212,'A46-0086'],[535,652,266,212,'A46-0087']]},
+1041:{doc:RB,pg:41,fig:'A46-0089 / A46-0087',title:'Brake pads, installing (FN3)',img:'pages/brake-p41.jpg',w:910,h:1287,figs:[[577,415,267,214,'A46-0089'],[577,737,267,214,'A46-0087']]},
+174:{doc:BODY,pg:174,fig:'N63-10506',title:'Front bumper cover, overview',art:`<path d="M70 300Q300 230 530 300L548 430Q300 480 52 430Z"/><path d="M205 330Q300 306 395 330L390 392Q300 408 210 392Z"/><path d="M215 345H385M213 360H387M212 375H388"/><circle cx="125" cy="400" r="24"/><circle cx="475" cy="400" r="24"/><path d="M60 300Q28 365 52 432M540 300Q572 365 548 432"/><circle cx="92" cy="312" r="7"/><circle cx="508" cy="312" r="7"/><circle cx="300" cy="452" r="7"/>`,co:[[300,262,300,190,1],[92,312,70,200,2],[508,312,530,200,3],[300,452,300,520,4],[125,400,90,520,5]],legend:['Bumper cover','Bolt, 2.0 Nm','Bolt, 2.0 Nm','Bolt, 2.0 Nm','Fog lamp']},
+176:{doc:BODY,pg:176,fig:'N63-10507',title:'Fog lamp, connector',art:`<rect x="150" y="250" width="300" height="190" rx="30"/><circle cx="300" cy="345" r="70"/><circle cx="300" cy="345" r="40"/><rect x="420" y="320" width="70" height="50" rx="6"/><path d="M490 345H560M445 320V300H470V320"/><path d="M430 300l15-14 15 14"/>`,co:[[300,345,300,190,1],[470,300,520,220,2],[525,345,560,450,3]],legend:['Fog lamp','Latch: press to release','Wiring']},
+179:{doc:BODY,pg:179,fig:'N63-10216',title:'Radiator grille trim, clips',art:`<rect x="110" y="250" width="380" height="190" rx="18"/><path d="M130 285H470M130 320H470M130 355H470M130 390H470M130 425H470"/><rect x="170" y="236" width="26" height="16"/><rect x="287" y="236" width="26" height="16"/><rect x="404" y="236" width="26" height="16"/><path d="M183 228V200M300 228V200M417 228V200M175 208l8-10 8 10M292 208l8-10 8 10M409 208l8-10 8 10"/>`,co:[[300,340,300,520,1],[183,244,110,180,2],[417,244,490,180,2]],legend:['Grille trim','Clip: lever up to release']},
+181:{doc:BODY,pg:181,fig:'N63-10508',title:'Bumper cover, removing',art:`<path d="M80 330Q300 270 520 330L535 440Q300 488 65 440Z"/><path d="M120 300Q300 250 480 300" stroke-dasharray="8 8"/><path d="M300 300V230M285 245l15-18 15 18"/><path d="M70 340H30M85 450H40M45 330l-15 10 15 10"/>`,co:[[300,380,300,540,1],[300,230,420,190,2]],legend:['Bumper cover','Pull forward, two people']},
+233:{doc:BRK,pg:233,fig:'N46-10411',title:'Brake caliper, front',art:`<circle cx="300" cy="350" r="150"/><circle cx="300" cy="350" r="55"/><path d="M400 230Q470 300 455 420L415 440Q430 330 380 260Z"/><rect x="430" y="250" width="40" height="30" rx="4"/><rect x="430" y="400" width="40" height="30" rx="4"/><circle cx="450" cy="265" r="7"/><circle cx="450" cy="415" r="7"/>`,co:[[300,350,140,200,1],[420,340,540,330,2],[450,265,540,210,3],[450,415,540,470,3]],legend:['Brake disc','Caliper','Carrier bolt, 120 Nm']},
+412:{doc:ENG,pg:412,fig:'N28-10625',title:'Ignition coils, removing',art:`<rect x="80" y="300" width="440" height="140" rx="10"/><rect x="120" y="250" width="60" height="120" rx="8"/><rect x="220" y="250" width="60" height="120" rx="8"/><rect x="320" y="250" width="60" height="120" rx="8"/><rect x="420" y="250" width="60" height="120" rx="8"/><path d="M150 250V215H450V250M250 215V250M350 215V250"/><path d="M130 205l20-20 20 20"/>`,co:[[150,310,100,190,1],[250,310,250,520,2],[450,215,520,170,3]],legend:['Coil, cylinder 1 (belt side)','Coil, cylinder 2','Connectors: press, then pull']}};
+const DOCORDER=Object.keys(PAGES).map(Number).sort((a,b)=>a-b);
+const SKETCH={
+pads:{cap:'Caliper off the carrier: what comes apart',src:1034,crop:[300,438,480,306],note:'Enlarged from the FN3 overview (p.34). With both guide pins out, the caliper lifts off the carrier. The inner pad stays clipped in the piston, the outer pad sits in the carrier. Hang the caliper on wire; do not let it hang on the hose.',legend:[['9','Brake caliper: lift off the carrier, hang it on wire'],['8','Brake pads: inner from the piston, outer from the carrier'],['10','Guide pins: already out (step 4), refit at 30 Nm'],['11','Caps: already off (step 3)'],['5','Carrier: stays bolted on (bolts 7, 200 Nm)'],['6','Retaining spring: already off (step 1)']],mk:{cx:565,cy:620,rx:55,ry:75,label:'Remove both pads'}},
+wing:{cap:'Bumper cover, left corner, enlarged',src:174,crop:[40,230,240,240],note:'Enlarged from the overview. The clip strip runs along the wing edge above bolt 2.',lab:[[92,312,'2  Bolt, 2.0 Nm (from legend)',150,262],[125,400,'5  Fog lamp',160,440],[66,330,'Clip strip: pull outward',120,300]],mk:{cx:70,cy:340,rx:22,ry:44,label:'Pull outward here'}},
+plug:{cap:'Coil 1 removed: spark plug access',src:412,crop:[90,180,160,220],note:'Lift coil 1 straight up (step from page 412) to reach the plug. Use a 16 mm plug socket.',lab:[[150,310,'1  Coil, cylinder 1',200,290],[150,215,'3  Connector: press, then pull',200,210],[150,370,'Spark plug under coil',200,360]],mk:{cx:150,cy:370,rx:26,ry:22,label:'Check gap and colour'}},
+inj:{cap:'Cylinder 1 area: injector position',src:412,crop:[80,240,220,220],note:'The injector sits below the coil on the intake side. Swap injectors 1 and 2 to test.',lab:[[150,310,'1  Coil, cylinder 1',210,280],[110,420,'Injector, cylinder 1 (intake side)',150,450]],mk:{cx:110,cy:425,rx:26,ry:22,label:'Swap with cylinder 2'}}};
+const wrapT=(t,n)=>{const o=[];let l='';t.split(' ').forEach(w=>{if((l+' '+w).trim().length>n){o.push(l.trim());l=w}else l+=' '+w});if(l.trim())o.push(l.trim());return o};
+const imgSVG=(p,mk,show,vb,pop)=>{const u=new URL(p.img,location.href).href;let m='';if(mk&&show){const P=(mk.label||'').split('\n'),L=[P[0],...wrapT(P.slice(1).join(' '),mk.wrap||46)].filter(Boolean),fs=mk.fs||26,lh=fs*1.3,tw=Math.max(...L.map(l=>l.length))*fs*0.5+fs*1.4,bh=L.length*lh+fs*0.8,right=mk.lx>mk.cx,ex=mk.cx+(right?mk.rx:-mk.rx)*0.75,ey=mk.cy+(mk.ly>mk.cy?mk.ry:-mk.ry)*0.5,sw=fs<20?Math.max(2,fs/4):6,ell=`<ellipse cx="${mk.cx}" cy="${mk.cy}" rx="${mk.rx}" ry="${mk.ry}" fill="none" stroke="#ff6a13" stroke-width="${pop?3:7}"/>`;m=(!mk.label||vb)?ell:`<g fill="none" stroke="#ff6a13" stroke-width="${sw}"><ellipse cx="${mk.cx}" cy="${mk.cy}" rx="${mk.rx}" ry="${mk.ry}"/><path d="M${right?mk.lx:mk.lx+tw} ${mk.ly}L${ex} ${ey}"/></g><rect x="${mk.lx}" y="${mk.ly-bh/2}" width="${tw}" height="${bh}" rx="${fs/3}" fill="#ff6a13" fill-opacity=".96"/><text font-size="${fs}" fill="#1f0c00" font-family="Barlow">${L.map((l,i)=>`<tspan x="${mk.lx+fs*0.7}" y="${mk.ly-bh/2+fs*0.4+lh*(i+0.8)}" font-weight="${i?500:700}">${esc(l)}</tspan>`).join('')}</text>`}
+const hs=!vb&&p.figs?p.figs.map(([x,y,w,h,f],i)=>`<g class="figh" data-fig="${i}"><rect x="${x}" y="${y}" width="${w}" height="${h}" fill="transparent"/><g class="figb"><rect x="${x+w-86}" y="${y+6}" width="80" height="22" rx="5" fill="#1c1c1c"/><text x="${x+w-46}" y="${y+21}" text-anchor="middle" font-size="12" fill="#fff" font-family="Barlow" font-weight="600">⤢ Pop out</text></g></g>`).join(''):'';
+return `<svg viewBox="${vb||`0 0 ${p.w} ${p.h}`}" preserveAspectRatio="xMidYMid ${vb&&!pop?'slice':'meet'}" role="img" aria-label="${esc(p.title)}, page ${p.pg}"><image href="${u}" width="${p.w}" height="${p.h}"/>${m}${hs}</svg>`};
+const pageSVG=(p,mk,show,ai)=>{if(p.img)return imgSVG(p,mk,show);const t=p.co.map(([x,y,lx,ly,n])=>`<path d="M${x} ${y}L${lx} ${ly}" stroke-width="1.5"/><circle cx="${lx}" cy="${ly}" r="15" fill="#fff" stroke-width="2"/><text x="${lx}" y="${ly+5}" text-anchor="middle" font-size="16" fill="#111" stroke="none" font-family="Barlow">${n}</text>`).join('');
+const lg=p.legend.map((s,i)=>`<text x="56" y="${640+i*24}" font-size="17" fill="#222" stroke="none" font-family="Barlow">${i+1}  ${esc(s)}</text>`).join('');
+const m=mk&&show?`<g stroke="#ff6a13" stroke-width="6" fill="none"><ellipse cx="${mk.cx}" cy="${mk.cy}" rx="${mk.rx}" ry="${mk.ry}"/><path d="M${mk.lx+70} ${mk.ly+18}L${mk.cx+(mk.lx>mk.cx?mk.rx:-mk.rx)*0.7} ${mk.cy-mk.ry*0.6}"/></g><rect x="${mk.lx-8}" y="${mk.ly-16}" width="${mk.label.length*9.4+16}" height="34" rx="6" fill="#ff6a13"/><text x="${mk.lx}" y="${mk.ly+7}" font-size="18" fill="#1f0c00" font-family="Barlow" font-weight="600">${esc(mk.label)}</text>`:'';
+return `<svg viewBox="0 0 600 800" role="img" aria-label="${esc(p.title)}, page ${p.pg}"><rect width="600" height="800" fill="#fff"/>${ai?'<rect x="6" y="6" width="588" height="788" fill="none" stroke="#ff6a13" stroke-width="3" stroke-dasharray="12 8"/>':''}<text x="40" y="52" font-size="16" fill="#555" font-family="Barlow">${esc(p.doc)}</text><text x="560" y="52" font-size="16" fill="#555" text-anchor="end" font-family="Barlow">${ai?'Generated by SmolAgent':'Page '+p.pg}</text><path d="M40 66H560" stroke="#999"/><text x="40" y="104" font-size="24" fill="#111" font-family="Barlow Semi Condensed" font-weight="700">${esc(p.title)}</text><g fill="none" stroke="#1c1c1c" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">${p.art}${t}</g><text x="560" y="600" font-size="14" fill="#777" text-anchor="end" font-family="JetBrains Mono">${p.fig}</text><path d="M40 612H560" stroke="#ccc"/>${lg}<path d="M40 770H560" stroke="#ccc"/>${m}</svg>`};
+const imgSketchSVG=(k,p,show)=>{const [cx,cy,cw,ch]=k.crop,hh=Math.round(564*ch/cw),u=new URL(p.img,location.href).href,m=k.mk,y0=92+hh;
+const mk=show?`<ellipse cx="${m.cx}" cy="${m.cy}" rx="${m.rx}" ry="${m.ry}" fill="none" stroke="#ff6a13" stroke-width="5" vector-effect="non-scaling-stroke"/>`:'';
+const tag=show?`<rect x="18" y="${y0+12}" width="${m.label.length*8+14}" height="24" rx="5" fill="#ff6a13"/><text x="25" y="${y0+29}" font-size="14" fill="#1f0c00" font-family="Barlow" font-weight="600">${esc(m.label)}</text>`:'';
+const lg=k.legend.map(([n,t],i)=>`<circle cx="28" cy="${y0+58+i*21}" r="9" fill="#fff" stroke="#1c1c1c" stroke-width="1.5"/><text x="28" y="${y0+62+i*21}" text-anchor="middle" font-size="11" font-weight="700" font-family="Barlow" fill="#111">${n}</text><text x="44" y="${y0+62+i*21}" font-size="13" fill="#222" font-family="Barlow">${esc(t)}</text>`).join('');
+const ny=y0+58+k.legend.length*21+12;
+return `<svg viewBox="0 0 600 800" role="img" aria-label="AI diagram derived from ${esc(p.doc)} page ${p.pg}"><rect width="600" height="800" fill="#fff"/><rect x="6" y="6" width="588" height="788" fill="none" stroke="#ff6a13" stroke-width="3" stroke-dasharray="12 8"/><text x="18" y="30" font-size="12" fill="#555" font-family="Barlow">AI diagram · derived from ${esc(p.doc)} p.${p.pg}</text><text x="582" y="30" font-size="12" fill="#555" text-anchor="end" font-family="Barlow">Approximate</text><path d="M18 40H582" stroke="#999"/><text x="18" y="68" font-size="18" fill="#111" font-family="Barlow Semi Condensed" font-weight="700">${esc(k.cap)}</text><rect x="18" y="80" width="564" height="${hh}" fill="#fff" stroke="#ccc"/><svg x="18" y="80" width="564" height="${hh}" viewBox="${cx} ${cy} ${cw} ${ch}"><image href="${u}" width="${p.w}" height="${p.h}"/>${mk}</svg>${tag}${lg}${k.note.match(/.{1,92}(\s|$)/g).map((l,i)=>`<text x="18" y="${ny+i*17}" font-size="12" fill="#333" font-family="Barlow">${esc(l.trim())}</text>`).join('')}<path d="M18 776H582" stroke="#ccc"/><text x="18" y="792" font-size="11" fill="#777" font-family="Barlow">Enlarged from the manual figure; item numbers are the manual's own, notes by the AI.</text></svg>`};
+const sketchSVG=(k,show=true)=>{if(PAGES[k.src].img)return imgSketchSVG(k,PAGES[k.src],show);const p=PAGES[k.src],[cx,cy,cw,ch]=k.crop,sc=Math.min(520/cw,430/ch),f=v=>(v/sc).toFixed(2);
+const labs=k.lab.map(([x,y,t,tx,ty])=>`<path d="M${x} ${y}L${tx} ${ty}" stroke="#1c1c1c" stroke-width="1.5" vector-effect="non-scaling-stroke"/><circle cx="${x}" cy="${y}" r="${f(4)}" fill="#1c1c1c"/><text x="${tx+3/sc}" y="${ty}" font-size="${f(15)}" fill="#111" font-family="Barlow" font-weight="600" paint-order="stroke" stroke="#fff" stroke-width="${f(4)}">${esc(t)}</text>`).join('');
+const m=k.mk,mk=show?`<ellipse cx="${m.cx}" cy="${m.cy}" rx="${m.rx}" ry="${m.ry}" fill="none" stroke="#ff6a13" stroke-width="6" vector-effect="non-scaling-stroke"/>`:'';
+const tag=show?`<rect x="40" y="572" width="${m.label.length*9.4+16}" height="30" rx="6" fill="#ff6a13"/><text x="48" y="593" font-size="17" fill="#1f0c00" font-family="Barlow" font-weight="600">${esc(m.label)}</text>`:'';
+return `<svg viewBox="0 0 600 800" role="img" aria-label="AI diagram derived from ${esc(p.doc)} page ${p.pg}"><rect width="600" height="800" fill="#fff"/><rect x="6" y="6" width="588" height="788" fill="none" stroke="#ff6a13" stroke-width="3" stroke-dasharray="12 8"/><text x="40" y="52" font-size="16" fill="#555" font-family="Barlow">AI diagram · derived from ${esc(p.doc)} p.${p.pg}</text><text x="560" y="52" font-size="16" fill="#555" text-anchor="end" font-family="Barlow">Approximate</text><path d="M40 66H560" stroke="#999"/><text x="40" y="104" font-size="24" fill="#111" font-family="Barlow Semi Condensed" font-weight="700">${esc(k.cap)}</text>
+<rect x="40" y="126" width="520" height="430" fill="#fafafa" stroke="#ccc"/><svg x="40" y="126" width="520" height="430" viewBox="${cx} ${cy} ${cw} ${ch}">${p.img?`<image href="${new URL(p.img,location.href).href}" width="${p.w}" height="${p.h}"/>`:`<g fill="none" stroke="#1c1c1c" stroke-width="2.5" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round">${p.art.replace(/<(path|rect|circle)/g,'<$1 vector-effect="non-scaling-stroke"')}</g>`}${labs}${mk}</svg>${tag}
+${k.note.match(/.{1,66}(\s|$)/g).map((l,i)=>`<text x="40" y="${640+i*22}" font-size="15" fill="#333" font-family="Barlow">${esc(l.trim())}</text>`).join('')}<path d="M40 770H560" stroke="#ccc"/><text x="40" y="792" font-size="13" fill="#777" font-family="Barlow">Lines, callouts and labels taken from the manual page; enlarged and re-labelled by the AI.</text></svg>`};
+const ANS={
+photo:{kind:'look',badge:'Photo',role:'Thorough',model:'inkling-2-mini',think:true,secs:11,title:'Your photo: front brake caliper, FN3',value:'FN3 caliper',d:'Matched by shape to item 9 on the FN3 overview: single piston, two guide pins with caps (items 10, 11), and a wear-indicator lead on the inner pad. Pads are 14 mm new without backing plate; replace at 2 mm. If your pads look thinner than about 4 mm, the warning lamp will soon come on.',pg:1034,mk:{cx:460,cy:650,rx:70,ry:80,label:'9 Brake caliper (FN3)\nSingle-piston floating caliper with two guide pins under caps. Matched to your photo by its shape and the pin layout.',wrap:40,lx:292,ly:190,fs:12,fig:[50,115,760,640]},searched:['front brake caliper FN3 overview','brake pad wear limit'],sources:[1034]},
+sheet:{kind:'look',badge:'Spec sheet',role:'Thorough',model:'qwen3.8:27b-q4_K_M',think:true,secs:13,title:'Your spec sheet vs the manual',value:'2 of 3 match',d:'Pad thickness 14 mm matches item 8 (p.34). Guide pin torque on your sheet is 35 Nm; the manual says 30 Nm for the guide pins (item 10). 35 Nm is the brake hose banjo bolt (item 12). Disc 312 mm x 25 mm matches item 3.',pg:1034,mk:{cx:386,cy:600,rx:40,ry:70,label:'10 Guide pins: 30 Nm\nYour sheet says 35 Nm. In the manual, 35 Nm belongs to the brake hose banjo bolt (item 12), not the guide pins.',wrap:40,lx:292,ly:190,fs:12,fig:[50,115,760,640]},searched:['front brake specifications','guide pin torque','brake disc dimensions'],sources:[1034]},
+pads:{kind:'howto',role:'Thorough',model:'qwen3.8:27b-q4_K_M',think:true,secs:16,title:'Replacing the front brake pads (FN3 brakes)',intro:'Eight steps from Brake System, Rep. Gr. 46 (p.39 to 41). This is the FN3 caliper; check the PR number on the vehicle data label in the spare wheel well. Replace pads on both sides of the axle.',
+kit:{tools:[['Flat screwdriver','Step 1',[1]],['Ratchet and bit for the guide pins','Steps 4, 7',[4,7]],['Torque wrench 5 to 50 Nm (VAG 1331)','Steps 4, 7',[7]],['Wire or cable tie to hang the caliper','Step 5',[5]],['Syringe to draw brake fluid from the reservoir','Step 6',[6]],['Piston resetting tool (T10145)','Step 6',[6]],['Brake cleaner and a wire brush','Step 6',[6]]],
+fix:[[1,'Pad retaining spring','Pry off, reuse',1,1039],[1,'Connector, pad wear indicator','Unplug; left front only',2,1040],[2,'Cap, guide pin','Pull off, refit',3,1040],[2,'Guide pin','30 Nm',4,1040],[2,'Brake pads, inner + outer','New set per side, both sides',5,1034]]},
+items:[{t:'Remove the wheel and the pad retaining spring',exp:[['Drape a rag over the spring before you lever it off. If it shoots out, the rag catches it instead of your face.', 'FCP Euro, VW Mk5 / Audi brake job', 'https://blog.fcpeuro.com/how-to-change-brake-pads-and-rotors-mk5-vw-and-audi-0']],tips:[['Take the brake fluid reservoir cap off before you start. It makes pushing the piston back later easier.', 'AUTODOC Club', 'https://club.autodoc.co.uk/manuals/how-to-change-front-brake-pads-on-vw-passat-saloon-3c2-replacement-guide-16514'], ['The retaining spring is preloaded and can shoot off sideways. Wear glasses and keep your hand over it while levering.', 'HELLA', 'https://www.hella.com/techworld/ae/technical/brakes/changing-brake-pads-brake-discs-and-brake-calipers/']],det:[['Before', 'Park on level ground, handbrake on, loosen the wheel bolts while the wheel is on the ground, then lift and support the car on a stand. Remove the wheel.'], ['Reusing pads?', 'If the old pads are going back in, mark each one (side, inner or outer) now. The manual warns that swapping positions gives uneven braking.'], ['How', 'The spring hooks into two holes on the outer face of the caliper. Put a flat screwdriver under one end at the arrow (figure N46-0008), lever it out of its hole, then unhook the other end.'], ['Watch out', 'The spring is under tension and can jump. Keep your free hand over it. Do not bend it; it is reused.'], ['Done when', 'The spring is off and nothing is hooked across the caliper face.']],d:'Pry the spring off the caliper with a screwdriver at the arrow, then lift it away.',more:'If you are refitting the old pads, mark which side and position each came from; the manual says fitting them in a different spot gives uneven braking. Lever at the point shown on p.39 and keep a hand over the spring, as it can jump.',pg:1039,mk:{cx:692,cy:826,rx:58,ry:74,label:'Pad retaining spring (item 6 on p.34)\nThe spring clips across the outside of the caliper and holds the pads under tension. Put a flat screwdriver under the end at the arrow and lever it out of the caliper hole, then unhook the other end. Keep your other hand over it; it is under load and can jump off. It is reused, so do not bend it.',lx:150,ly:845,fs:12,fig:[90,650,770,320]},chips:[]},
+{t:'Unplug the pad wear indicator',exp:[['An Audi owner unclipped the wear lead from its bracket very gently, and the wire still came off the sensor at the pad. Budget for a new sensor, which often comes with good pad sets.', 'Audizine forum', 'https://audizine.com/threads/brake-pad-question-and-vcds.970970/'], ['Another owner points out that the sensor simply wears through. A diagnostic tool (VCDS) will not clear the light or tell you which pad tripped it; only a new sensor does.', 'Audizine forum', 'https://audizine.com/threads/brake-pad-question-and-vcds.970970/']],tips:[['On this generation only the front-left pad has a wear sensor. The warning lamp tells you nothing about the other three pads, so look at them by eye.', 'Go-Parts', 'https://www.go-parts.com/garage/ps-2006-2011-volkswagen-passat-disc-brake-pad-set'], ['The wear lead shares a holder on the strut with the ABS sensor and the brake hose. Make sure you unplug the wear lead, not the ABS sensor.', 'HELLA', 'https://www.hella.com/techworld/ae/technical/brakes/changing-brake-pads-brake-discs-and-brake-calipers/']],det:[['Where', 'Follow the thin lead from the inner pad (left front wheel only) up to its connector, marked 1 in figure N46-0283, clipped near the brake hose.'], ['How', 'Press the latch on the connector and pull the two halves straight apart. Unclip the lead from its holder so it can come away with the caliper.'], ['Watch out', 'Do not pull on the wires. Right front: there is no sensor, skip this step.'], ['Note', 'The new pad comes with its own lead; it is plugged back in during step 8. If the warning lamp was on, it goes out once the new lead is connected.'], ['Done when', 'The connector is apart and the lead is free to move with the caliper.']],d:'Separate connector 1 for the brake pad wear indicator.',more:'The wear indicator is on the left front pad only. Press the latch and pull the connector apart; do not pull the lead out of the pad yet.',pg:1040,mk:{cx:688,cy:198,rx:48,ry:42,label:'Connector 1: pad wear indicator\nOnly the left front inner pad has a wear sensor; its lead runs to this connector on the hose bracket. Press the latch and pull the halves apart. Do not pull on the wires. The new pad comes with a new lead; plug it in again in step 8.',lx:150,ly:230,fs:12,fig:[60,110,760,260]}},
+{t:'Remove both guide pin caps',tips:[['Owners use a small flat tool to flick stubborn caps out from the edge. A torn cap is cheap to replace and keeps the pin bore dry.', 'AUTODOC Club', 'https://club.autodoc.co.uk/pdf-manuals/club/vw/passat-3b3/brake-pads/pdf/EN-how-to-change-front-brake-pads-on-vw-passat-3b3-replacement-guide.pdf']],det:[['Where', 'On the inner side of the caliper, top and bottom, two rubber caps (item 11 on p.34) cover the guide pin heads. The arrows in figure A46-0086 point to them.'], ['How', 'Pull each cap straight out with your fingers. If it is stuck, ease the edge with a small screwdriver; do not pierce it.'], ['Check', 'Look at the rubber: if a cap is split or hard, order a new one. Without it, dirt gets into the guide pin bore and the caliper sticks.'], ['Done when', 'Both hex heads of the guide pins are visible.']],d:'Pull off the two caps at the arrows.',more:'The caps keep dirt off the guide pins. Pull them straight out and keep them, they go back on in step 8.',pg:1040,mk:{cx:712,cy:455,rx:42,ry:64,label:'Caps over the guide pins (item 11)\nTwo rubber caps on the inner side of the caliper keep dirt out of the guide pin bores. Pull each one straight out with your fingers or a small screwdriver. Keep them; they are refitted in step 8. Replace a cap if it is torn.',lx:150,ly:470,fs:12,fig:[60,340,760,280]}},
+{t:'Undo both guide pins',exp:[['A first-timer got the first slide pin out easily, then spent over an hour on the second, which would not budge. Penetrating oil and patience: do not round the hex.', 'Audizine forum', 'https://www.audizine.com/threads/caliper-slide-bolt-stuck.616200/']],tips:[['The guide pins take a 7 mm hex (H7) bit. Use a long one: the head sits deep inside the tube under the cap, and a short bit can round it off.', 'AudiWorld forum', 'https://www.audiworld.com/forums/sitemap/t-1721129.html'], ['Lever the pads apart slightly before undoing the pins. It pushes the piston back a little and the caliper comes off more easily.', 'AUTODOC Club', 'https://club.autodoc.co.uk/pdf-manuals/club/vw/passat-3b3/brake-pads/pdf/EN-how-to-change-front-brake-pads-on-vw-passat-3b3-replacement-guide.pdf']],det:[['Tool', 'Ratchet with the hex bit that fits the guide pin head (as shown in figure A46-0087).'], ['How', 'Undo the upper pin, then the lower one, and pull both all the way out of the caliper. They were tightened to 30 Nm, so expect a firm first turn.'], ['Do not', 'Do not undo the brake hose or the banjo bolt (item 12). The hydraulics stay closed for the whole job, so no bleeding is needed.'], ['Check', 'Wipe the pins clean. They should be straight and smooth; corrosion or scoring means they need replacing.'], ['Done when', 'Both pins are out and the caliper is held only by the pads on the carrier.']],d:'Loosen both guide pins at the arrows and pull them out of the caliper.',more:'Use the ratchet and bit as shown in figure A46-0087. The pins are torqued to 30 Nm, so expect some resistance. Keep them clean; they go back in the same way.',pg:1040,mk:{cx:712,cy:722,rx:48,ry:64,label:'Guide pins (item 10), upper and lower\nThe two pins hold the caliper to the carrier and let it slide. Undo both with a ratchet and hex bit as shown, then pull them out. Do not undo the brake hose. Clean the pins and check the bushings; they go back in at 30 Nm in step 7.',lx:150,ly:760,fs:12,fig:[60,595,760,285]},chips:['30 Nm on refit']},
+{t:'Lift off the caliper and remove the pads',exp:[['One owner traced very uneven pad wear to a frozen guide pin: only the piston-side pad was doing any work. If one pad is much thinner, check the pins.', 'AudiWorld forum', 'https://www.audiworld.com/forums/brakes-discussion-71/normal-brake-pad-wear-2775629/']],tips:[['Hang the caliper from the strut spring with a cable tie; it keeps it clear of the work and off the hose.', 'FCP Euro blog', 'https://blog.fcpeuro.com/how-to-replace-front-brakes-on-a-volkswagen-cc-passat-genuine-vw'], ['Check the guide pins and their rubber boots while the caliper is off. Clean them, and replace any boot that is torn.', 'AUTODOC Club', 'https://club.autodoc.co.uk/pdf-manuals/club/vw/cc-358/brake-calipers/pdf/EN-how-to-change-front-brake-caliper-on-vw-cc-358-replacement-guide.pdf']],det:[['How', 'Lift the caliper off the carrier, pulling it away from the disc. The inner pad comes with it, clipped in the piston.'], ['Support it', 'Hang the caliper from the spring or suspension with wire or a cable tie. The manual says its weight must not hang on, or bend, the brake hose.'], ['Pads', 'Pull the inner pad out of the piston. Take the outer pad out of the carrier (item 5), which stays bolted to the hub.'], ['Check', 'Measure the old pads: new is 14 mm without the backing plate, wear limit 2 mm. Look at the disc too: 25 mm new, 22 mm wear limit.'], ['Done when', 'The caliper hangs safely and both pads are out.']],d:'Hang the caliper on wire, then take the pads out of the caliper and carrier.',more:'Do not let the caliper hang on the brake hose and do not undo the hose. The inner pad comes out of the piston, the outer pad out of the carrier.',sk:'pads'},
+{t:'Clean, then press the piston back',exp:[['A member warns that silicone grease is not right for the guide pins; use a dedicated high-temperature guide pin grease (Molykote G-3407 is the one named).', 'Briskoda forum', 'https://www.briskoda.net/forums/topic/505435-front-brake-caliper-slide-pins/']],tips:[['Clean the guide pins and give them a thin coat of special brake grease, not ordinary grease, so the caliper slides freely.', 'AUTODOC Club', 'https://club.autodoc.co.uk/pdf-manuals/club/vw/cc-358/brake-calipers/pdf/EN-how-to-change-front-brake-caliper-on-vw-cc-358-replacement-guide.pdf'], ['A thin smear of anti-squeal paste where the pad ears touch the carrier helps stop squeal. Keep it off the friction surface and the disc.', 'AUTODOC Club', 'https://club.autodoc.co.uk/manuals/how-to-change-rear-brake-pads-on-vw-cc-358-replacement-guide-13863'], ['Make sure the disc surface is clean before fitting the new pads. Brake cleaner on a rag gets fingerprints and grease off.', 'AUTODOC Club', 'https://club.autodoc.co.uk/manuals/how-to-change-front-brake-pads-on-vw-passat-saloon-3c2-replacement-guide-16514']],det:[['Clean', 'Clean the pad seats on the carrier and remove rust with a wire brush, so the new pads slide freely. Clean the caliper with brake cleaner.'], ['Warning', 'Never blow brake dust off with compressed air. The dust is harmful to breathe.'], ['Brake fluid', 'Before pressing the piston back, draw some fluid out of the reservoir with a syringe. Pushing the piston in raises the level; a topped-up reservoir will overflow and the fluid damages paint.'], ['Press back', 'Fit the piston resetting tool T10145 between the piston and the caliper (figure A46-0089) and wind it in slowly until the piston is fully back.'], ['Done when', 'The piston is flush in its bore and the carrier seats are clean.']],d:'Clean the pad seats on the carrier. Draw some fluid from the reservoir, then press the piston back with the resetting tool.',more:'Do not blow the dust off with compressed air; brake dust is harmful. Remove corrosion from the carrier contact surfaces and clean the caliper with a suitable solvent. Before pressing the piston back, take fluid out of the reservoir, or it will overflow if it was topped up.',pg:1041,mk:{cx:700,cy:458,rx:90,ry:44,label:'Piston resetting tool T10145\nNew pads are thicker, so the piston must go fully back into the caliper. First draw some brake fluid out of the reservoir with a syringe, or it will overflow and damage paint. Then fit the tool between the piston and the caliper and wind it in slowly and evenly.',lx:150,ly:560,fs:12,fig:[95,250,760,390]}},
+{t:'Fit the pads and tighten the guide pins',exp:[['On a similar ATE caliper, an owner clipped the inner pad into the piston, set the outer pad in the carrier with ceramic lube on the contact points, then bolted the caliper on with the 7 mm hex guide pins, also lubed.', 'Bob Is The Oil Guy forum', 'https://bobistheoilguy.com/forums/threads/ate-brake-job-96-audi-a4-b5.80639/']],tips:[['Swing the caliper on starting with its lower edge first, then press the top home. It lines up the pin holes with less fiddling.', 'AUTODOC Club', 'https://club.autodoc.co.uk/pdf-manuals/club/vw/cc-358/brake-calipers/pdf/EN-how-to-change-front-brake-caliper-on-vw-cc-358-replacement-guide.pdf'], ['DIY guides confirm the manual: 7 mm hex, 30 Nm on both guide pins.', 'Paul\'s Travel Pictures', 'https://www.paulstravelpictures.com/Volkswagen-Passat-Front-Brake-Pads-Replacement-Guide']],det:[['Outer pad', 'Place the new outer pad into the carrier, friction side facing the disc.'], ['Inner pad', 'Push the inner pad, with its retaining spring, into the piston until it clicks in. The pad with the wear lead goes on the left front.'], ['Caliper', 'Swing the caliper over the pads onto the carrier. Start both guide pins by hand so they do not cross-thread.'], ['Torque', 'Tighten both guide pins to 30 Nm with the torque wrench (VAG 1331), as in figure A46-0087.'], ['Done when', 'Both pins are at 30 Nm and the caliper sits square on the carrier.']],d:'Outer pad into the carrier, inner pad with its spring into the piston. Refit the caliper and tighten both guide pins to 30 Nm.',more:'Make sure the inner pad clip is fully seated in the piston before you swing the caliper on. Tighten both pins with the torque wrench as in figure A46-0087.',pg:1041,mk:{cx:758,cy:812,rx:52,ry:72,label:'Guide pins (item 10): 30 Nm\nPut the outer pad in the carrier and clip the inner pad, with its spring, into the piston. Swing the caliper over the pads onto the carrier, start both guide pins by hand, then tighten each to 30 Nm with the torque wrench as shown.',lx:150,ly:860,fs:12,fig:[95,630,760,330]},chips:['30 Nm']},
+{t:'Refit caps, spring, connector and wheel',exp:[['A 2013 CC owner had a shudder after a winter of the car sitting. The front pads still looked new at 23,000 miles: the rears had worn first.', 'FCP Euro blog', 'https://blog.fcpeuro.com/how-to-replace-front-brakes-on-a-volkswagen-cc-passat-genuine-vw']],tips:[['A light wipe of copper grease on the hub face where the wheel sits stops the wheel sticking to the disc next time.', 'AUTODOC Club', 'https://club.autodoc.co.uk/pdf-manuals/club/touran/1t3/front-brake-pads/pdf/EN-how-to-change-front-brake-pads-on-vw-touran-1t3-replacement-guide.pdf'], ['On the CC the rear pads often wear out before the fronts. It is worth checking the rears while the car is up.', 'FCP Euro blog', 'https://blog.fcpeuro.com/how-to-replace-front-brakes-on-a-volkswagen-cc-passat-genuine-vw']],det:[['Refit', 'Push both caps back over the guide pins. Hook the retaining spring into both holes in the caliper (item 6) so it presses on the pads. Plug the new wear lead into connector 1 and clip it into its holder.'], ['Wheel', 'Fit the wheel and tighten the bolts to the torque in Suspension, Wheels, Steering, Rep. Gr. 44 (Wheels and Tires).'], ['Before driving', 'With the car standing still, press the brake pedal firmly several times until it is hard. This brings the pads against the disc.'], ['Check', 'Top up the brake fluid to the MAX mark if needed. Repeat all eight steps on the other side; pads are always replaced on both sides of the axle.'], ['Bed in', 'Drive gently for the first 200 km and avoid hard stops while the new pads bed in.']],d:'Fit both caps and the retaining spring, plug in the wear indicator, then fit the wheel. Press the brake pedal firmly several times.',more:'Pump the pedal with the car stationary so the pads seat against the disc, then check the brake fluid level. Wheel bolt torque is in Suspension, Wheels, Steering, Rep. Gr. 44. Repeat all steps on the other side.',pg:1034,mk:{cx:746,cy:606,rx:42,ry:70,label:'Spring (item 6): refit last\nHook both ends of the retaining spring into the two holes in the caliper so it presses on the pads. Then fit the caps, plug in the wear indicator and fit the wheel. Pump the brake pedal several times before driving.',wrap:40,lx:292,ly:190,fs:12,fig:[50,115,760,640]}}],
+sources:[1034,1039,1040,1041],searched:['front brake pads removing installing','FN3 guide pin torque','piston resetting tool'],agree:['Both searched on their own: Qwen read pages 34, 39, 40 and 41; Inkling read the same four plus page 42 (FNR-G).','They agreed on all eight steps, and the pages back them.','Step 7 differed. Inkling first gave 35 Nm, read from item 12 on p.34. Qwen showed that item 12 is the brake hose banjo bolt and item 10, the guide pins, is 30 Nm. Inkling checked and agreed: 30 Nm.']},
+howto:{kind:'howto',role:'Thorough',model:'qwen3.8:27b-q4_K_M',think:true,secs:14,title:'Removing the front bumper cover',intro:'Five steps from the body manual. Refit is the reverse; tighten bolts 2, 3 and 4 to 2.0 Nm.',tools:['T25 Torx','Trim tool','A helper'],
+kit:{tools:[['T25 Torx bit and ratchet','Step 2',[2]],['Plastic trim tool','Steps 1, 4',[1,4]],['10 mm socket','Step 2, lower bolt',[2]],['Torque wrench, 1 to 10 Nm','Refit',[]],['A helper','Step 5',[5]]],
+fix:[[3,'Clip, grille trim','Lever up, reuse if not broken',1,179],[4,'Torx T25 screw, wheel-arch liner','2 per side, 2.0 Nm',2,174],[1,'10 mm bolt, lower centre','2.0 Nm',2,174],[2,'Connector, fog lamp','Press latch',3,176],[8,'Clip, wing edge strip','4 per side, pull outward',4,174]]},
+items:[{t:'Release the grille trim',d:'Lever the three upper clips up with a trim tool, then lift the trim out.',more:'Work from the centre clip outward. Slide the trim tool in beside each clip, not on top of it, and lever straight up; twisting snaps the clip heads. The grille trim then lifts out upward. Check each clip: if the head or the legs are cracked, replace it, as a loose trim rattles at speed. The manual shows the clip positions on p.179.',pg:179,mk:{cx:300,cy:244,rx:150,ry:34,label:'3 clips, lever up',lx:330,ly:190}},
+{t:'Undo the side and lower bolts',d:'Bolts 2 and 3 at the wheel-arch liners, bolt 4 underneath the centre.',more:'Turn the steering to full lock to reach bolts 2 and 3 behind each front wheel; they hold the liner to the bumper cover. Bolt 4 is underneath, in the centre of the lower edge, and needs the 10 mm socket. Keep the Torx screws and the 10 mm bolt separate; they are different lengths. On refit, all three are tightened to only 2.0 Nm because they thread into plastic.',pg:174,mk:{cx:300,cy:380,rx:240,ry:95,label:'Bolts 2, 3 and 4',lx:200,ly:540},chips:['2.0 Nm on refit']},
+{t:'Unplug both fog lamps',d:'Press the latch, then pull the plug straight off. Do both sides.',more:'Reach in behind the cover at each fog lamp. Press the latch tab on the top of the connector fully down, then pull the plug straight back. Do not pull on the wires. If the latch is stiff from dirt, press the plug in first, then press the latch and pull. The cover is now free of the wiring on both sides.',pg:176,mk:{cx:457,cy:305,rx:42,ry:30,label:'Press latch',lx:330,ly:220}},
+{t:'Free the cover at the wing edges',d:'Pull the corner outward to release the clip strip along the wing. Work forward from the wheel arch.',more:'Grip the cover just ahead of the wheel arch and pull it outward, away from the wing, until the first clip lets go. Move your hand forward and repeat; there are four clips on each side. Pull outward only, not forward yet, so the cover edge does not scratch the wing paint. Do the other side the same way.',sk:'wing'},
+{t:'Pull the cover forward',d:'With a helper, pull the cover straight forward off the carrier.',more:'With one person at each corner, pull the cover straight forward, keeping it level so the centre guides slide off evenly. Set it down on a soft surface, face down. Before refitting, check the guides on the carrier for breaks, and make sure the fog lamp plugs are clicked in before you push the cover home.',pg:181,mk:{cx:300,cy:265,rx:60,ry:55,label:'Pull forward',lx:360,ly:150}}],
+sources:[174,176,179,181],searched:['front bumper cover removal','bumper cover bolts torque','fog lamp connector']},
+diag:{kind:'diag',role:'Thorough',model:'qwen3.8:27b-q4_K_M',think:true,secs:19,title:'P0301: misfire, cylinder 1',intro:'Three likely causes, most likely first. Check them in this order.',
+items:[{lvl:'Most likely',cls:'bad',t:'Ignition coil, cylinder 1',d:'Swap coil 1 with coil 2 and clear the code. If the fault moves to P0302, replace the coil.',pg:412,mk:{cx:150,cy:310,rx:52,ry:80,label:'Coil 1, belt side',lx:220,ly:540},checks:['Swap coils 1 and 2','Clear codes, test drive','Read codes again']},
+{lvl:'Possible',cls:'warn',t:'Spark plug, cylinder 1',d:'Remove the plug and compare its gap and colour with the others.',sk:'plug',checks:['Check the electrode gap','Look for oil or heavy carbon']},
+{lvl:'Less likely',cls:'',t:'Injector, cylinder 1',d:'Swap injectors 1 and 2. If the fault follows, replace the injector.',sk:'inj',checks:['Swap injectors 1 and 2','Read codes again']}],
+sources:[412],searched:['P0301 cylinder 1 misfire','ignition coil test','spark plug gap']},
+look:{kind:'look',role:'Quick',model:'qwen3:8b-q8_0',think:false,secs:3,title:'Front caliper carrier bolts',value:'120 Nm',d:'Use new bolts. Guide pins are separate: see the same page.',pg:233,mk:{cx:450,cy:340,rx:40,ry:100,label:'Carrier bolts',lx:300,ly:560},sources:[233],searched:['front caliper carrier bolt torque']}};
+const S={view:'chat',webTips:true,webExp:true,refs:[],pointing:false,glass:true,fade:true,att:[],big:new Set(),msgs:[],done:new Set(),sel:null,v:null,z:1,tx:0,ty:0,mk:true,sec:'models',mode:'auto',busy:false,notices:['The RTX 4070 is off: it drives your monitors.'],
+gpus:[{id:'a',name:'NVIDIA GeForce RTX 3090',vram:24,pcie:'4.0 x8',disp:false,on:true},{id:'b',name:'NVIDIA GeForce RTX 3090',vram:24,pcie:'4.0 x8',disp:false,on:true},{id:'c',name:'NVIDIA GeForce RTX 4070',vram:12,pcie:'4.0 x1',disp:true,on:false}],cpu:false,
+models:[{n:'qwen3.8:27b-q8_0',gb:30,have:true,tools:true},{n:'qwen3:8b',gb:5.2,have:true,tools:true},{n:'qwen3:8b-q8_0',gb:8.9,have:true,tools:true},{n:'qwen3.8:27b-q4_K_M',gb:18,have:true,tools:true},{n:'inkling-2-mini',gb:16,have:false,tools:true}],
+roles:{thorough:{prov:'local',model:'qwen3.8:27b-q4_K_M',think:true,load:7.8},quick:{prov:'local',model:'qwen3:8b-q8_0',think:false,load:2.1}},preset:'both',check:{mode:'off',model:'inkling-2-mini'},swap:false,ctx:32768,kv:'f16',
+engine:'builtin',url:'http://localhost:11434',keys:{anthropic:'',openai:'',gemini:''},conn:{},dl:{},wiz:0,lib:false};
+const PRESETS=[{id:'both',nm:'Large + small model, two GPUs',ds:'Each card runs its own model, nothing is split, so both run at full speed.',t:'qwen3.8:27b-q4_K_M',q:'qwen3:8b-q8_0',need:27,gpus:'27B Q4 (18 GB) on card 1, 8B Q8 (9 GB) on card 2'},
+{id:'swap',nm:'Swap models, two GPUs',ds:'Only one model is in memory at a time. A diagnosis question loads the big 27B Q8. A quick lookup unloads it and loads the 27B Q4 instead. Each switch takes a few seconds, longer on a SATA drive.',t:'qwen3.8:27b-q8_0',q:'qwen3.8:27b-q4_K_M',need:34,swap:true,gpus:'Split over both cards, one model at a time'},
+{id:'one',nm:'Long context, two GPUs',ds:'Same 27B Q8 model, no small model. The freed memory lets it read about 4× more manual pages at once.',t:'qwen3.8:27b-q8_0',q:'qwen3.8:27b-q8_0',need:46,ctx:131072,kv:'q8_0',gpus:'27B Q8 (30 GB) + 128k context, over both cards'},
+{id:'xchk',nm:'Dual model consensus, two GPUs',ds:'Two different models, one per 3090. Both research and answer, then debate any difference until they agree.',t:'qwen3.8:27b-q4_K_M',q:'qwen3.8:27b-q4_K_M',c:'inkling-2-mini',need:40,gpus:'Qwen 27B Q4 (18 GB) on card 1, Inkling (16 GB) on card 2'},
+{id:'card',nm:'One model, one GPU',ds:'Smaller 27B for a single 3090 or 4090.',t:'qwen3.8:27b-q4_K_M',q:'qwen3.8:27b-q4_K_M',need:22,gpus:'One card'}];
+const vram=()=>S.cpu?0:S.gpus.filter(g=>g.on).reduce((a,g)=>a+g.vram,0);
+const mdl=n=>S.models.find(m=>m.n===n);
+const toast=t=>{const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)};
+const HELP={
+presets:['Pick how SmolAgent uses your models and GPUs.','A preset fills in every model setting at once: which model answers diagnosis questions (Thorough), which answers quick lookups (Quick), how much text they can read (context), and whether a second model checks the answer. Each card shows what it runs, where it runs, and whether it fits the GPUs you have ticked.','Large + small model runs a 27B on one card and an 8B on the other, both always loaded. Swap keeps only one model in memory and switches as needed. Long context uses one 27B Q8 for everything and spends the spare memory on reading more pages. One model, one GPU fits everything on a single 24 GB card. Dual model consensus runs two different models that each answer, then debate until they agree.','Change it when you add or remove a GPU, when answers feel slow, or when you want answers double-checked.','Long context needs the most memory. Swap pauses a few seconds on each switch, longer on a SATA drive. Consensus takes about 2.5x as long per answer.'],
+thorough:['The model for faults, symptoms and how-to jobs.','Bigger models give more careful answers but are slower. It thinks before it answers.','Used for diagnosis and how-to questions, and whenever you pick Thorough.','Change it to try a different model, or to use a cloud model.','The 27B Q8 model needs about 30 GB; the Q4 version about 18 GB.'],
+quick:['The model for quick lookups like torque and capacities.','A small, fast model is fine here. Thinking is off by default.','Used for lookups, and whenever you pick Quick.','Change it if lookups are slow or wrong.','A bigger Quick model is more accurate but uses more memory.'],
+swap:['Load one model at a time when both do not fit.','When on, SmolAgent unloads one model to load the other as you switch.','Lets you use two big models with less GPU memory.','Turn it off if your models are on a SATA or network drive.','Each switch takes a few seconds on NVMe, much longer on SATA.'],
+gpus:['Tick the GPUs the engine may use.','Unticked GPUs are never used, even when memory runs short. Your choice is remembered per card.','Controls which cards hold the models.','Untick a card that drives your monitors or that you need for something else.','Fewer cards means less memory for models.'],
+engine:['Which Ollama answers your questions.','The built-in engine is SmolAgent\'s own hidden copy of Ollama. You can use your own Ollama instead.','The built-in engine is managed for you: GPUs, memory and updates.','Use your own Ollama if you already run one and keep models there.','GPU choice and memory settings only apply to the built-in engine.'],
+ctx:['How much manual text the model can read at once.','Measured in tokens; 32768 is the default.','More context lets the model read more pages per question.','Lower it if answers are slow on the CPU.','More context uses more GPU memory.'],
+xchk:['A second model checks every answer.','Review: the second model checks each claim against the cited pages and flags anything unsupported. Consensus: both models search and answer on their own. Where they agree and the pages back it, that stands. Where they differ, each must prove its version with page citations and they debate, up to 3 rounds. If they still disagree, you see both versions with their evidence.','Catches claims the manual does not support, missed steps and wrong page numbers.','Turn it on for diagnosis work where a wrong answer costs time or parts.','Review takes about 1.5x as long; Consensus about 2.5x. Both models can still be wrong if the search missed the right page.'],
+keys:['Keys for cloud models.','Keys are stored in Windows Credential Manager, never in a file.','Lets a role use Anthropic, OpenAI or Google Gemini.','Add a key only if you want a cloud model for a role.','Cloud models send your question and manual excerpts to that company.']};
+const tipText=k=>{const [s,hv,what,when,trade]=HELP[k];return `${s}\n\n${hv}\n\nWhat it does: ${what}\nWhen to change it: ${when}\nTrade-off: ${trade}\n\nClick for full help.`};
+const hb=k=>`<button class="ib" type="button" data-help="${k}" data-tip="${esc(tipText(k))}" aria-label="Help: ${esc(HELP[k][0])}">?</button>`;
+const lab=(k,t)=>`<div class="lab"><div><b>${t}</b><small>${esc(HELP[k][0])}</small></div>${hb(k)}</div>`;
+const fitTag=need=>{const h=vram();return h>=need?`<span class="fit ok">Fits: needs about ${need} GB, you have ${h} GB</span>`:`<span class="fit no">Won't fit: needs about ${need} GB, you have ${h} GB</span>`};
+const presetCards=()=>[...PRESETS.filter(p=>!p.c),...PRESETS.filter(p=>p.c)].map(p=>`<button type="button" class="card${S.preset===p.id?' sel':''}" data-preset="${p.id}" aria-pressed="${S.preset===p.id}"><span class="nm">${p.nm}</span><span class="ds">${p.ds}</span><span class="rows">${p.c?`<span>Model 1</span><code>${p.t}</code><span>Model 2</span><code>${p.c}</code><span>Roles</span><span>Both research, answer and check</span>`:`<span>Thorough</span><code>${p.t}</code><span>Quick</span><code>${p.q}</code><span>Context</span><span>${(p.ctx||32768)/1024}k tokens</span>`}<span>GPUs</span><span>${p.gpus||'Shared across ticked GPUs'}</span></span><span class="pfoot">${fitTag(p.need)}<span class="tag two" style="white-space:normal">${p.c?'Two models debate and agree on a combined answer':'One model answers'}</span><span class="tag warn" style="visibility:${p.swap&&!S.swap?'visible':'hidden'}">Turns on model swapping</span><span class="tag acc" style="visibility:${S.preset===p.id?'visible':'hidden'}">Selected</span></span></button>`).join('');
+const gpuList=()=>S.gpus.map(g=>`<label class="gpu${g.on&&!S.cpu?'':' off'}"><input type="checkbox" data-gpu="${g.id}" ${g.on?'checked':''} ${S.cpu?'disabled':''}><span><b>${g.name}</b><span class="vr">${g.vram} GB · PCIe ${g.pcie}</span></span><span>${g.disp?'<span class="tag warn">Drives a monitor</span>':''}</span></label>`).join('')+`<div class="ctl" style="justify-content:space-between"><label class="toggle"><input type="checkbox" id="cpuOnly" ${S.cpu?'checked':''}>CPU only (much slower)</label><span class="tag">${S.cpu?'CPU only':`${vram()} GB across ${S.gpus.filter(g=>g.on).length} GPUs`}</span></div>`;
+const roleRow=r=>{const R=S.roles[r],m=mdl(R.model),cloud=R.prov!=='local';const opts=cloud?(S.conn[R.prov]?S.conn[R.prov]:[]):S.models.map(x=>x.n);
+const st=cloud?(S.conn[R.prov]?'<span class="tag ok">Cloud · connected</span>':'<span class="tag warn">Add a key under Cloud</span>'):(m&&m.have?`<span class="tag ok">Loaded · ${R.load} s</span>`:(S.dl[R.model]!=null?`<span class="bar"><i style="width:${S.dl[R.model]}%"></i></span><span>${S.dl[R.model]}%</span>`:`<span class="tag bad">Not downloaded</span><button type="button" data-dl="${esc(R.model)}">Download ${m?m.gb+' GB':''}</button>`));
+return `<div class="role"><div class="rn"><b>${r==='thorough'?'Thorough':'Quick'}</b><small>${r==='thorough'?'Faults and how-to':'Lookups'}</small></div>
+<select data-rprov="${r}" aria-label="${r} provider"><option value="local"${!cloud?' selected':''}>This PC</option><option value="anthropic"${R.prov==='anthropic'?' selected':''}>Anthropic</option><option value="openai"${R.prov==='openai'?' selected':''}>OpenAI</option><option value="gemini"${R.prov==='gemini'?' selected':''}>Google Gemini</option></select>
+<select data-rmodel="${r}" aria-label="${r} model">${opts.length?opts.map(o=>`<option${o===R.model?' selected':''}>${esc(o)}</option>`).join(''):'<option>Test a key first</option>'}</select>
+<div class="st">${cloud?'':`<label class="toggle"><input type="checkbox" data-think="${r}" ${R.think?'checked':''}>Thinking</label>`}${st}</div></div>`};
+const SECS=[['models','Models','models'],['gpus','GPUs','chip'],['engine','Engine','engine'],['cloud','Cloud','cloud'],['web','Web extras','book'],['display','Display','panel']];
+const renderCfg=()=>{$('#side').innerHTML=SECS.map(([k,t,i])=>`<a href="#config" data-sec="${k}" aria-current="${S.sec===k}">${ic(i)}${t}</a>`).join('')+`<a href="#setup" data-v="setup">${ic('wrench')}Run setup again</a>`;
+let h='';
+if(S.sec==='models')h=`<div class="sec"><header><h2>Models</h2><p>Pick a preset, or set each role yourself below.</p></header>
+<div class="box sec"><div class="lab" style="justify-content:space-between"><div><b>Presets</b><small>${esc(HELP.presets[0])}</small></div>${hb('presets')}</div><div class="cards pre">${presetCards()}</div></div>
+<div class="box sec"><div class="lab" style="justify-content:space-between"><div><b>Custom setup</b><small>Pick your own model for each kind of question. A preset fills this in for you. Change anything here and it becomes Custom; pick a preset card to go back.</small></div><div style="display:flex;gap:8px;align-items:center">${S.preset==='custom'?'<span class="tag warn">Custom</span>':`<span class="tag">From preset: ${esc(PRESETS.find(x=>x.id===S.preset)?.nm||'')}</span>`}${hb('thorough')}</div></div><div class="roles">${roleRow('thorough')}${roleRow('quick')}</div>
+<div class="row"><div><div class="lab"><div><b>Two-model check</b><small>A second, different model checks or debates every answer.</small></div>${hb('xchk')}</div></div><div class="ctl"><select id="chkMode" aria-label="Two-model check mode"><option value="off"${S.check.mode==='off'?' selected':''}>Off</option><option value="review"${S.check.mode==='review'?' selected':''}>Review: second model checks the answer</option><option value="consensus"${S.check.mode==='consensus'?' selected':''}>Consensus: both research, debate, agree</option></select><select id="chkModel" aria-label="Checker model">${S.models.map(m=>`<option${m.n===S.check.model?' selected':''}>${esc(m.n)}</option>`).join('')}</select></div></div>
+<div class="row"><div>${lab('swap','Model swapping')}</div><div class="ctl"><label class="toggle"><input type="checkbox" id="swapT" ${S.swap?'checked':''}>${S.swap?'On':'Off'}</label><span style="color:var(--mute);font-size:13px">Last loads: Thorough ${S.roles.thorough.load} s, Quick ${S.roles.quick.load} s</span></div></div>
+<details class="row" style="display:block"><summary style="cursor:pointer;font-weight:600">Advanced</summary><div class="row" style="border:0"><div>${lab('ctx','Context')}</div><div class="ctl"><input type="number" id="ctx" value="${S.ctx}" step="1024" min="4096" style="width:140px"><span style="color:var(--mute)">tokens</span></div></div>
+<div class="row"><div><div class="lab"><div><b>KV cache</b><small>q8_0 halves the memory the context uses.</small></div></div></div><div class="ctl"><label class="toggle"><input type="radio" name="kv" value="f16" ${S.kv==='f16'?'checked':''}>f16 (default)</label><label class="toggle"><input type="radio" name="kv" value="q8_0" ${S.kv==='q8_0'?'checked':''}>q8_0</label></div></div></details></div>
+<div class="box sec"><b>Models on this PC</b><div style="overflow-x:auto"><table class="mdl"><thead><tr><th>Name</th><th>Size</th><th>Tools</th><th></th></tr></thead><tbody>${S.models.map(m=>`<tr><td><code>${esc(m.n)}</code></td><td class="n">${m.gb} GB</td><td>${m.tools?'Yes':'No'}</td><td class="ctl" style="justify-content:flex-end">${m.have?`<button type="button" data-use="thorough" data-m="${esc(m.n)}">Use for Thorough</button><button type="button" data-use="quick" data-m="${esc(m.n)}">Use for Quick</button>`:(S.dl[m.n]!=null?`<span class="bar"><i style="width:${S.dl[m.n]}%"></i></span>`:`<button type="button" data-dl="${esc(m.n)}">Download</button>`)}</td></tr>`).join('')}</tbody></table></div>
+<div class="ctl"><input type="text" id="pullName" placeholder="qwen3:8b or hf.co/unsloth/Qwen3.8-27B-GGUF:Q8_0" style="flex:1"><button type="button" id="pullBtn">Download</button></div></div></div>`;
+if(S.sec==='gpus')h=`<div class="sec"><header><h2>GPUs</h2><p>Ticked cards are the only ones the engine uses.</p></header><div class="box sec">${lab('gpus','Use these GPUs')}${gpuList()}</div></div>`;
+if(S.sec==='engine')h=`<div class="sec"><header><h2>Engine</h2><p>Where questions are answered on this PC.</p></header><div class="box sec">${lab('engine','Engine')}<div class="cards">
+<button type="button" class="card${S.engine==='builtin'?' sel':''}" data-eng="builtin"><span class="nm">Built-in engine</span><span class="ds">Managed for you, hidden, on port 11435.</span><span class="tag ok" style="align-self:flex-start">Running · Ollama v0.40.9 · 2 GPUs</span></button>
+<button type="button" class="card${S.engine==='own'?' sel':''}" data-eng="own"><span class="nm">My own Ollama</span><span class="ds">Use an Ollama you already run.</span><span class="tag" style="align-self:flex-start">GPU settings do not apply</span></button></div>
+${S.engine==='own'?`<div class="row"><div><div class="lab"><div><b>Ollama address</b><small>Usually http://localhost:11434</small></div></div></div><div class="ctl"><input type="text" id="url" value="${esc(S.url)}" style="flex:1"><button type="button" id="urlT">Test</button></div></div>`:`<div class="row"><div><div class="lab"><div><b>Models folder</b><small>Where the engine keeps downloaded models.</small></div></div></div><div class="ctl"><input type="text" value="C:\\Users\\Warwick\\AppData\\Local\\SmolAgent\\models" style="flex:1" aria-label="Models folder"></div></div>
+<div class="row"><div><div class="lab"><div><b>Engine version</b><small>Update installs the newest Ollama, which may be newer than the tested v0.40.9.</small></div></div></div><div class="ctl"><button type="button" data-t="Engine restarted">Restart</button><button type="button" data-t="Checking for a newer Ollama…">Update</button></div></div>`}</div></div>`;
+if(S.sec==='cloud')h=`<div class="sec"><header><h2>Cloud</h2><p>Optional. A role set to a cloud model sends questions and manual excerpts to that company.</p></header><div class="box sec">${lab('keys','API keys')}${[['anthropic','Anthropic (Claude)'],['openai','OpenAI'],['gemini','Google Gemini']].map(([k,t])=>`<div class="row"><div><b>${t}</b>${S.conn[k]?`<small class="tag ok" style="display:inline-block;margin-left:6px">Connected · ${S.conn[k].length} models</small>`:''}</div><div class="ctl"><input type="password" data-key="${k}" placeholder="Paste API key" value="${esc(S.keys[k])}" style="flex:1" aria-label="${t} API key"><button type="button" data-test="${k}">Test</button></div></div>`).join('')}</div></div>`;
+if(S.sec==='web')h=`<div class="sec"><header><h2>Web extras</h2><p>Extra context from the internet, shown under each step when you press Expand. The manual stays the authority. With both off, SmolAgent never goes online.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Community tips</b><small>Tips and tricks from DIY guides and parts suppliers, with a link to each source. Shown in a blue box marked “not in the manual”.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wTips" ${S.webTips?'checked':''}>${S.webTips?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Owner experiences</b><small>What owners report from doing the job themselves, gathered from forums, with links. Shown in a purple box.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="wExp" ${S.webExp?'checked':''}>${S.webExp?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>How it works</b><small>A web search runs once per job, after the manual answer, and the results are kept with the chat. Your question goes to the search provider; your manuals and files never do.</small></div></div></div><div class="ctl"></div></div></div></div>`;
+if(S.sec==='display')h=`<div class="sec"><header><h2>Display</h2><p>How the chat looks.</p></header><div class="box sec"><div class="row" style="border:0"><div><div class="lab"><div><b>Glass chat bar</b><small>The message box floats over the chat with a frosted, see-through background, and the chat scrolls under it. Turn off for a solid bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="glassT" ${S.glass?'checked':''}>${S.glass?'On':'Off'}</label></div></div><div class="row"><div><div class="lab"><div><b>Fade at the top of the chat</b><small>Messages blur out as they scroll under the title bar.</small></div></div></div><div class="ctl"><label class="toggle"><input type="checkbox" id="fadeT" ${S.fade?'checked':''}>${S.fade?'On':'Off'}</label></div></div></div></div>`;
+$('#cfgBox').innerHTML=h};
+const LIB=[['Body_Exterior.pdf',412,96],['Body_Interior.pdf',388,71],['Engine_Mechanical.pdf',521,130],['Engine_Electrical.pdf',466,88],['Fuel_Injection_Ignition.pdf',302,64],['Brakes.pdf',244,57],['Suspension_Steering.pdf',318,79],['Wiring_Diagrams.pdf',890,860]];
+const renderLib=()=>{$('#libBox').innerHTML=`<header><h2>Library</h2><p style="color:var(--mute);margin:4px 0 0">8 manuals · 3,541 pages · 1,445 diagram pages read with OCR</p></header>
+<div class="box ctl" style="justify-content:space-between"><span><b>Folder</b> <code>D:\\Manuals\\VW CC 2014</code></span><span class="ctl"><button type="button" data-t="Choose a folder: opens Windows' folder picker">Change folder</button><button type="button" id="reidx">${S.lib?'Indexing…':'Check for new PDFs'}</button></span></div>
+<div class="box" style="overflow-x:auto"><table class="lib stack"><thead><tr><th>Manual</th><th>Pages</th><th>Diagram pages</th><th>Status</th></tr></thead><tbody>${LIB.map(([n,p,d])=>`<tr><td data-l="Manual"><b>${n}</b></td><td class="n" data-l="Pages">${p}</td><td class="n" data-l="Diagram pages">${d}</td><td data-l="Status"><span class="tag ok">Indexed</span></td></tr>`).join('')}</tbody></table></div>`};
+const WSTEPS=['Engine','GPUs','Models','Download','Ready'];
+const renderWiz=()=>{const i=S.wiz;let b='';
+if(i===0)b=`<h2>Which engine should answer questions?</h2><p style="color:var(--mute)">You can change this later in Settings.</p><div class="cards"><button type="button" class="card${S.engine==='builtin'?' sel':''}" data-eng="builtin"><span class="nm">Built-in engine</span><span class="ds">Recommended. SmolAgent downloads and manages its own hidden Ollama (1.5 GB).</span></button><button type="button" class="card${S.engine==='own'?' sel':''}" data-eng="own"><span class="nm">My own Ollama</span><span class="ds">Use an Ollama you already run, with your own models.</span></button></div>`;
+if(i===1)b=`<h2>Which GPUs may it use?</h2><p style="color:var(--mute)">A card that drives your monitors starts unticked when you have other GPUs. Unticked cards are never used.</p><div class="sec">${gpuList()}</div>`;
+if(i===2)b=`<h2>Pick a model setup</h2><p style="color:var(--mute)">Each card checks the GPUs you ticked.</p><div class="cards pre">${presetCards()}</div>`;
+if(i===3){const need=[...new Set([S.roles.thorough.model,S.roles.quick.model])].map(mdl).filter(Boolean);b=`<h2>Download</h2><p style="color:var(--mute)">About ${(1.5+need.filter(m=>!m.have).reduce((a,m)=>a+m.gb,0)).toFixed(1)} GB. You can keep using the app while this runs.</p><div class="box sec">${['Engine (Ollama v0.40.9)|1.5'].concat(need.map(m=>m.n+'|'+m.gb)).map(x=>{const [n,g]=x.split('|'),p=S.dl['w'+n]??0;return `<div class="ctl"><code style="flex:1">${esc(n)}</code><span style="width:60px;text-align:right">${g} GB</span><span class="bar" style="max-width:240px"><i style="width:${p}%"></i></span><span style="width:44px;text-align:right">${p}%</span></div>`}).join('')}<div><button type="button" class="pri" id="wDl">Start download</button></div></div>`}
+if(i===4)b=`<h2>Ready</h2><p>Both models are loaded. Ask about a fault code, a symptom or a job.</p><div class="box"><dl style="display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0"><dt>Engine</dt><dd style="margin:0">${S.engine==='builtin'?'Built-in':'Your Ollama'}</dd><dt>GPUs</dt><dd style="margin:0">${S.cpu?'CPU only':S.gpus.filter(g=>g.on).map(g=>g.name.replace('NVIDIA GeForce ','')).join(', ')}</dd><dt>Thorough</dt><dd style="margin:0"><code>${S.roles.thorough.model}</code></dd><dt>Quick</dt><dd style="margin:0"><code>${S.roles.quick.model}</code></dd></dl></div>`;
+$('#wizBox').innerHTML=`<h1 style="font-size:30px">Set up SmolAgent</h1><div class="stepper">${WSTEPS.map((s,j)=>`<span class="${j===i?'on':j<i?'done':''}">${j+1}. ${s}</span>`).join('')}</div><div class="sec">${b}</div><div class="wnav"><button type="button" id="wBack" ${i===0?'disabled':''}>Back</button><button type="button" class="pri" id="wNext">${i===4?'Start chatting':'Next'}</button></div>`};
+const thumb=it=>it.sk?`<button type="button" class="thumb sk" data-open="sk:${it.sk}" aria-label="Open AI diagram">${sketchSVG(SKETCH[it.sk],true)}</button>`:`<button type="button" class="thumb" data-open="pg:${it.pg}" aria-label="Open page ${PAGES[it.pg].pg}">${PAGES[it.pg].img&&it.mk?imgSVG(PAGES[it.pg],{...it.mk,label:''},true,`${it.mk.cx-200} ${it.mk.cy-150} 400 300`):pageSVG(PAGES[it.pg],it.mk,true)}</button>`;
+const needRow=(k,n)=>{const T=k.tools.filter(t=>(t[2]||[]).includes(n)),F=k.fix.filter(f=>f[3]===n);if(!T.length&&!F.length)return '';return `<span class="need">${T.length?`<span class="nh">Tools</span><span>${T.map(t=>esc(t[0])).join(' · ')}</span>`:''}${F.length?`<span class="nh">Fasteners</span><span>${F.map(f=>`<b>${f[0]}×</b> ${esc(f[1])} <i>${esc(f[2])}</i>`).join('<br>')}</span>`:''}</span>`};
+const needBtn=(k,n,id)=>{const r=needRow(k,n);if(!r)return '';const c=k.tools.filter(t=>(t[2]||[]).includes(n)).length+k.fix.filter(f=>f[3]===n).reduce((x,f)=>x+f[0],0);const o=S.needOpen===id;return `<span class="needw"><button type="button" class="needb" data-need="${id}" aria-expanded="${o}" title="Tools and fasteners for this step">${ic('wrench')}<span>${c}</span></button>${o?`<span class="needp" role="dialog" aria-label="Tools and fasteners for step ${n}">${r}</span>`:''}</span>`};
+const kitBox=(k,mi)=>`<details class="kit" ${S.kitMin?'':'open'}><summary><b>Tools and fasteners</b> <span>${k.fix.reduce((a,f)=>a+f[0],0)} fasteners · ${k.tools.length} tools</span></summary><div class="kitg"><div><h4>Tools</h4><ul>${k.tools.map(([t,w])=>`<li><b>${esc(t)}</b><span>${esc(w)}</span></li>`).join('')}</ul></div><div><h4>Fasteners and clips</h4><table class="kt"><thead><tr><th>Qty</th><th>Type</th><th>Note</th><th>Step</th></tr></thead><tbody>${k.fix.map(([q,t,n,st,pg])=>`<tr><td class="n">${q}×</td><td>${esc(t)}</td><td>${esc(n)}</td><td><button type="button" class="kstep" data-open="pg:${pg}" data-raw="1">${st} · p.${PAGES[pg].pg}</button></td></tr>`).join('')}</tbody></table></div></div></details>`;
+const srcBtn=pg=>pg?`<button type="button" class="srcb" data-open="pg:${pg}" data-raw="1" title="Open the manual page without the AI markup">Source · ${PAGES[pg].doc.replace('.pdf','')} p.${PAGES[pg].pg}</button>`:'';
+const metaLine=a=>`<div class="meta"><span class="tag acc">${a.badge||(a.kind==='howto'?'How-to':a.kind==='diag'?'Diagnosis':'Lookup')}</span>${S.check.mode==='consensus'?`<span class="tag">Two-model consensus</span><code>${esc(S.roles.thorough.model)}</code><span>+</span><code>${esc(S.check.model)}</code>`:`<span class="tag">${a.role}</span><code>${a.model}</code><span>thinking ${a.think?'on':'off'}</span>`}<span>· ${a.secs} s</span>${S.check.mode==='review'?`<span class="tag ok">Checked by ${esc(S.check.model)} · 1 correction</span>`:S.check.mode==='consensus'?'<span class="tag ok">Agreed · 1 difference resolved</span>':''}</div>`;
+const srcs=a=>`${a.kind!=='look'&&S.check.mode==='consensus'?`<details class="how" open><summary>How the two models agreed</summary><ul>${a.agree?a.agree.map(x=>`<li>${esc(x)}</li>`).join('')+'</ul></details>':`<li>Both searched on their own: Qwen read 4 pages, Inkling read 5.</li><li>They agreed on steps 1, 3, 4 and 5, and the pages back them.</li><li>Step 2 differed. Inkling said 3.5 Nm (p.173), Qwen said 2.0 Nm (p.174). Round 1: p.173 covers cars built to 01/2011, p.174 from 01/2011. Both agreed 2.0 Nm for this car.</li></ul></details>`}`:''}<details class="how"><summary>How it found this</summary><ul>${a.searched.map(s=>`<li>Searched "${esc(s)}"</li>`).join('')}<li>Read ${a.sources.length} page${a.sources.length>1?'s':''} and marked up the diagrams</li></ul></details>`;
+const renderAns=(a,mi)=>{if(a.kind==='look')return `<article class="ans">${metaLine(a)}<h3>${esc(a.title)}</h3><div class="big">${a.value}</div><p>${esc(a.d)}</p><ol class="steps"><li class="step${S.sel===mi+'-0'?' sel':''}" data-sid="${mi}-0" data-open="pg:${a.pg}" data-mk="${mi}-0"><span class="num">p</span><span class="stxt"><b>${PAGES[a.pg].title}</b><span class="chips">${srcBtn(a.pg)}</span></span>${thumb(a)}</li></ol>${srcs(a)}</article>`;
+const n=a.items.length,d=a.items.filter((_,i)=>S.done.has(mi+'-'+i)).length;
+return `<article class="ans">${metaLine(a)}<h3>${esc(a.title)}</h3><p>${esc(a.intro)}</p>${a.kit?kitBox(a.kit,mi):''}<div class="meta" style="margin:0"><span>${d} of ${n} ${a.kind==='diag'?'checked':'done'}</span></div><div class="prog"><i style="width:${n?d/n*100:0}%"></i></div>
+<ol class="steps">${a.items.map((it,i)=>{const id=mi+'-'+i,dn=S.done.has(id);return `<li class="step${S.sel===id?' sel':''}${dn?' done':''}${S.big.has(id)?' xp':''}" data-sid="${id}" data-open="${it.sk?'sk:'+it.sk:'pg:'+it.pg}" data-mk="${id}"><span class="num">${dn?'✓':i+1}</span><span class="stxt">${it.lvl?`<span class="lvl" style="color:var(--${it.cls||'mute'})">${it.lvl}</span>`:''}<b>${esc(it.t)}</b>${esc(it.d)}${S.big.has(id)?(it.det?`<dl class="det">${it.det.map(([h,t])=>`<dt>${esc(h)}</dt><dd>${esc(t)}</dd>`).join('')}</dl>`:it.more?`<span class="more">${esc(it.more)}</span>`:'')+(S.webTips&&it.tips?`<span class="tips"><span class="th">From the community · not in the manual</span><span class="ts">Tips from owners and DIY guides on the web. Unofficial: the manual steps and specs above take priority.</span>${it.tips.map(([t,src,u])=>`<span class="tip"><span>${esc(t)}</span><a href="${u}" target="_blank" rel="noopener">${esc(src)} ↗</a></span>`).join('')}</span>`:'')+(S.webExp&&it.exp?`<span class="tips exp"><span class="th">Owner experiences</span><span class="ts">What people report from doing this job, gathered from forums. Some are from VW-group cars with the same caliper. Read as stories, not instructions.</span>${it.exp.map(([t,src,u])=>`<span class="tip"><span>“${esc(t)}”</span><a href="${u}" target="_blank" rel="noopener">${esc(src)} ↗</a></span>`).join('')}</span>`:''):''}${it.checks?`<ul class="checks">${it.checks.map(c=>`<li>${esc(c)}</li>`).join('')}</ul>`:''}<span class="chips">${srcBtn(it.pg||SKETCH[it.sk].src)}<label class="tick"><input type="checkbox" data-done="${id}" ${dn?'checked':''}>${a.kind==='diag'?'Checked':'Done'}</label>${a.kit?needBtn(a.kit,i+1,id):''}<button type="button" class="needb" data-big="${id}" aria-pressed="${S.big.has(id)}" title="${S.big.has(id)?'Back to the short version':'Show the full instructions for this step'}">${ic('max')}<span>${S.big.has(id)?'Collapse':'Expand'}</span></button>${(it.chips||[]).map(c=>`<span class="tag">${esc(c)}</span>`).join('')}${it.pg?'':'<span class="tag warn">AI diagram</span>'}</span></span>${thumb(it)}</li>`}).join('')}</ol>${srcs(a)}</article>`};
+const renderMsgs=()=>{const box=$('#msgs');const end=box.scrollHeight-box.scrollTop-box.clientHeight<80;
+box.innerHTML=S.msgs.map((m,i)=>m.who==='me'?`<div class="me">${m.refs&&m.refs.length?`<div class="mrefs">${m.refs.map((r,i)=>`<span>📍 ${esc(r.label)}</span>`).join('')}</div>`:''}${m.att&&m.att.length?`<div class="matt">${m.att.map(f=>f.url?`<img src="${f.url}" alt="${esc(f.name)}">`:`<span class="fi">📄 ${esc(f.name)}</span>`).join('')}</div>`:''}${esc(m.text)}</div>`:m.who==='work'?`<div class="work"><b>${m.role} · <code>${m.model}</code> · ${m.t} s</b><ul>${m.lines.map(l=>`<li>${esc(l)}</li>`).join('')}</ul></div>`:renderAns(m.a,i)).join('');
+if(end)box.scrollTop=box.scrollHeight;
+window.__ctx&&__ctx()};
+const findItem=id=>{const [mi,ii]=id.split('-').map(Number);const a=S.msgs[mi]&&S.msgs[mi].a;if(!a)return null;return a.kind==='look'?a:a.items[ii]};
+const stage=$('#stage'),sheet=$('#sheet');
+const layout=()=>{if(!S.v)return;const W=stage.clientWidth,H=stage.clientHeight,pp=S.v.kind==='pg'?PAGES[S.v.id]:null,ar=pp&&pp.img?pp.h/pp.w:800/600,bw=Math.min(W-32,(H-32)/ar);sheet.style.width=bw+'px';sheet.style.height=bw*ar+'px';S.base={bw,bh:bw*ar}};
+const applyT=()=>{sheet.style.transform=`translate(${S.tx}px,${S.ty}px) scale(${S.z})`;$('#vZoom').textContent=Math.round(S.z*100)+'%'};
+const fit=()=>{layout();if(!S.base)return;S.z=1;S.tx=(stage.clientWidth-S.base.bw)/2;S.ty=(stage.clientHeight-S.base.bh)/2;applyT();S.home=[S.z,S.tx,S.ty]};
+const animT=()=>{sheet.style.transition='transform .42s cubic-bezier(.25,1.6,.45,1)';applyT();clearTimeout(S.at);S.at=setTimeout(()=>sheet.style.transition='',450)};
+const goHome=()=>{if(!S.home)return fit();[S.z,S.tx,S.ty]=S.home;animT();if(S.vfig)S.vf=[S.z,S.tx,S.ty]};
+const snap=()=>{if(!S.home)return;const [hz,hx,hy]=S.home,r=S.z/hz;if(r>0.82&&r<1.22&&Math.hypot(S.tx-hx,S.ty-hy)<Math.max(70,stage.clientWidth*.12))goHome()};
+const zoomAt=(f,cx,cy)=>{const nz=Math.min(6,Math.max(.5,S.z*f));S.tx=cx-(cx-S.tx)*nz/S.z;S.ty=cy-(cy-S.ty)*nz/S.z;S.z=nz;applyT()};
+const drawSheet=()=>{if(!S.v){sheet.innerHTML='';return}if(S.v.kind==='sk'){const s=SKETCH[S.v.id];sheet.innerHTML=sketchSVG(s,S.mk);$('#vTitle').textContent='AI diagram · '+s.cap;$('#vSub').textContent=`Derived from ${PAGES[s.src].doc} p.${PAGES[s.src].pg} · approximate`}else{const p=PAGES[S.v.id];sheet.innerHTML=pageSVG(p,S.v.mk,S.mk);$('#vTitle').textContent=p.title;$('#vSub').textContent=`${p.doc} · page ${p.pg} · ${p.fig}`;window.__pins&&__pins()}
+$('#vPrev').disabled=$('#vNext').disabled=S.v.kind==='sk'};
+const narrow=matchMedia('(max-width: 899px)');
+const openV=(ref,mk)=>{const [k,id]=ref.split(':');S.v={kind:k==='sk'?'sk':'pg',id:k==='sk'?id:Number(id),mk};$('#v-chat').classList.remove('nov');if(narrow.matches)$('#v-chat').classList.add('vopen');S.vfig=null;drawSheet();fit();if(mk&&mk.fig&&S.v.kind==='pg')zoomTo(mk.fig)};
+const zoomTo=([fx,fy,fw,fh])=>{const p=PAGES[S.v.id];if(!p||!p.img||!S.base)return;const W=stage.clientWidth,H=stage.clientHeight,k=S.base.bw/p.w,z=Math.min((W-48)/(fw*k),(H-48)/(fh*k),8);S.z=z;S.tx=(W-fw*k*z)/2-fx*k*z;S.ty=(H-fh*k*z)/2-fy*k*z;applyT();S.vfig=[fx,fy,fw,fh];S.vf=[S.z,S.tx,S.ty];S.home=[S.z,S.tx,S.ty]};
+let popN=0;
+const openPop=fi=>{const p=PAGES[S.v&&S.v.id];if(!p||!p.figs)return;const [x,y,w,h,f]=p.figs[fi],mk=S.v.mk,inF=mk&&mk.cx>x&&mk.cx<x+w&&mk.cy>y&&mk.cy<y+h;const el=document.createElement('div');el.className='fpop';const W=Math.min(520,stage.clientWidth-40),H=Math.round(W*h/w)+40+(inF?90:0);el.style.cssText=`left:${20+popN%4*24}px;top:${20+popN%4*24}px;width:${W}px;height:${Math.min(H,stage.clientHeight-40)}px`;popN++;el.innerHTML=`<div class="fph"><b>${esc(f)} · ${esc(p.doc.replace('.pdf',''))} p.${p.pg}</b><span><button type="button" class="ghost" data-pz="-" aria-label="Zoom out">−</button><button type="button" class="ghost" data-pz="+" aria-label="Zoom in">+</button><button type="button" class="ghost" data-pz="0">Reset</button><button type="button" class="ghost" data-pz="x" aria-label="Close">×</button></span></div><div class="fpb"><div class="fpi">${imgSVG(p,inF?mk:null,S.mk,`${x} ${y} ${w} ${h}`,true)}</div></div>${inF?`<div class="fnote"><b>${esc((mk.label||'').split('\n')[0])}</b> ${esc((mk.label||'').split('\n').slice(1).join(' '))}</div>`:''}`;el.st={z:1,x:0,y:0};stage.appendChild(el)};
+const popT=(el,anim)=>{const i=el.querySelector('.fpi');i.style.transition=anim?'transform .42s cubic-bezier(.25,1.6,.45,1)':'';i.style.transform=`translate(${el.st.x}px,${el.st.y}px) scale(${el.st.z})`};
+const popSnap=el=>{const t=el.st;if(t.z<1.2&&t.z>0.8&&Math.hypot(t.x,t.y)<60){el.st={z:1,x:0,y:0};popT(el,true)}};
+stage.addEventListener('pointerdown',e=>{const el=e.target.closest('.fpop');if(!el||e.target.closest('button'))return;const hd=e.target.closest('.fph'),bd=e.target.closest('.fpb');if(!hd&&!bd)return;e.stopPropagation();stage.querySelectorAll('.fpop').forEach(o=>o.style.zIndex=20);el.style.zIndex=21;const s0={x:e.clientX,y:e.clientY,l:el.offsetLeft,t:el.offsetTop,px:el.st.x,py:el.st.y};const mv=ev=>{if(hd){el.style.left=s0.l+ev.clientX-s0.x+'px';el.style.top=s0.t+ev.clientY-s0.y+'px'}else{el.st.x=s0.px+ev.clientX-s0.x;el.st.y=s0.py+ev.clientY-s0.y;popT(el)}};const up=()=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);if(bd)popSnap(el)};addEventListener('pointermove',mv);addEventListener('pointerup',up)},true);
+stage.addEventListener('wheel',e=>{const bd=e.target.closest('.fpb');if(!bd)return;e.preventDefault();const el=bd.closest('.fpop'),r=bd.getBoundingClientRect(),cx=e.clientX-r.left,cy=e.clientY-r.top,t=el.st,k=Math.exp(-e.deltaY*.0015),nz=Math.min(10,Math.max(.5,t.z*k));t.x=cx-(cx-t.x)*nz/t.z;t.y=cy-(cy-t.y)*nz/t.z;t.z=nz;popT(el);clearTimeout(el.wt);el.wt=setTimeout(()=>popSnap(el),220)},{passive:false});
+stage.addEventListener('click',e=>{const b=e.target.closest('[data-pz]');if(!b)return;e.stopPropagation();const el=b.closest('.fpop'),t=el.st,v=b.dataset.pz;if(v==='x'){el.remove();return}if(v==='0'){el.st={z:1,x:0,y:0};popT(el,true);return}const bd=el.querySelector('.fpb'),k=v==='+'?1.25:0.8,cx=bd.clientWidth/2,cy=bd.clientHeight/2,nz=Math.min(10,Math.max(.5,t.z*k));t.x=cx-(cx-t.x)*nz/t.z;t.y=cy-(cy-t.y)*nz/t.z;t.z=nz;popT(el,true)},true);
+stage.addEventListener('dblclick',e=>{const el=e.target.closest('.fpop');if(!el)return;e.stopPropagation();el.st={z:1,x:0,y:0};popT(el,true)},true);
+const pageNav=d=>{if(!S.v||S.v.kind==='sk')return;const i=DOCORDER.indexOf(S.v.id),n=DOCORDER[(i+d+DOCORDER.length)%DOCORDER.length];S.v={kind:'pg',id:n,mk:null};drawSheet();fit()};
+const pill=()=>{window.renderGpuSafe&&renderGpuSafe();const cons=S.check.mode==='consensus';const sg=document.querySelector('.modew');if(sg)sg.style.display=cons?'none':'';const ch=document.getElementById('chint');if(ch)ch.textContent=(cons?'Two-model consensus: both models answer every question · ':'')+'Enter sends · Shift+Enter for a new line';const busy=S.busy;$('#pdot').className='dot'+(busy?' busy':'');$('#ptxt').textContent=busy?busy:(S.roles.thorough.prov==='local'&&!mdl(S.roles.thorough.model)?.have?'Thorough model not downloaded':'Ready · both models loaded')};
+const renderPop=()=>{$('#pop').innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center"><b>Status</b><button class="ghost" type="button" id="popX" aria-label="Close">${ic('x')}</button></div><dl><dt>Engine</dt><dd>${S.engine==='builtin'?'Built-in, running on port 11435':'Your Ollama at '+esc(S.url)}</dd><dt>GPUs</dt><dd>${S.cpu?'CPU only':S.gpus.filter(g=>g.on).map(g=>g.name.replace('NVIDIA GeForce ','')).join(', ')}</dd><dt>Thorough</dt><dd><code>${esc(S.roles.thorough.model)}</code>, loaded in ${S.roles.thorough.load} s</dd><dt>Quick</dt><dd><code>${esc(S.roles.quick.model)}</code>, loaded in ${S.roles.quick.load} s</dd></dl>${S.notices.map((n,i)=>`<div class="note"><p>${esc(n)}</p><button type="button" data-dismiss="${i}">Dismiss</button></div>`).join('')||'<p style="color:var(--mute);font-size:14px;margin:6px 0 0">No notices.</p>'}`};
+const route=(q,mode)=>{if(mode==='quick')return 'look';if(mode==='thorough')return /torque|spec|capacity/i.test(q)?'look':/\b[pbcu][0-9a-f]{4}\b|misfir|noise|leak|stall|why|fault|warning light/i.test(q)?'diag':(/brake|pad/i.test(q)?'pads':'howto');
+return /\b[pbcu][0-9a-f]{4}\b|misfir|noise|leak|stall|why|diagnos|fault|warning light/i.test(q)?'diag':/torque|\bspec|capacity|where is|fuse|part number/i.test(q)?'look':/brake|pad/i.test(q)?'pads':'howto'};
+const ask=q=>{if(S.busy||(!q.trim()&&!S.att.length&&!S.refs.length))return;const att=S.att;S.att=[];renderAtt();const refs=S.refs;S.refs=[];renderRefs();const mode=$('input[name=mode]:checked').value,kind=refs.length?'point':att.length?(att.some(f=>f.url)?'photo':'sheet'):route(q,mode),a=kind==='point'?pointAns(refs,q.trim()):JSON.parse(JSON.stringify(ANS[kind]));if(mode==='thorough'&&kind==='look'){a.role='Thorough';a.model=S.roles.thorough.model;a.think=true;a.secs=9}
+S.msgs.push({who:'me',text:q||(refs.length?'Explain this':att.some(f=>f.url)?'What is this?':'Check this against the manual'),att,refs});const w={who:'work',role:a.role,model:a.model,t:0,lines:[`Routed to ${a.role}${mode==='auto'?' (Auto)':''}`]};S.msgs.push(w);S.busy=`${a.role} is answering…`;pill();renderMsgs();$('#msgs').scrollTop=1e9;
+const lines=a.searched.map(s=>`Searched "${s}"`).concat(a.sources.map(p=>`Read ${PAGES[p].doc} p.${PAGES[p].pg}`),[a.kind==='look'?'Writing the answer':'Marking up the diagrams']);let k=0;
+const tick=setInterval(()=>{w.t++;if(k<lines.length)w.lines.push(lines[k++]);renderMsgs();if(k>=lines.length&&w.t>=lines.length){clearInterval(tick);const mi=S.msgs.indexOf(w);S.msgs[mi]={who:'bot',a};S.busy=false;pill();renderMsgs();const first=a.kind==='look'?a:a.items.find(x=>x.pg)||a.items[0];S.sel=mi+'-'+(a.kind==='look'?0:a.items.indexOf(first));renderMsgs();openV(first.sk?'sk:'+first.sk:'pg:'+first.pg,first.mk)}},450)};
+const setView=v=>{S.view=['chat','library','config','setup'].includes(v)?v:'chat';$$('.view').forEach(e=>e.classList.toggle('on',e.id==='v-'+S.view));$$('.nav a').forEach(a=>a.setAttribute('aria-current',a.dataset.v===S.view?'page':'false'));
+if(S.view==='config')renderCfg();if(S.view==='library')renderLib();if(S.view==='setup')renderWiz();if(S.view==='chat'){renderMsgs();requestAnimationFrame(fit)}};
+const openHelp=k=>{const [s,hv,what,when,trade]=HELP[k];let pc='';if(k==='presets'){const v=vram(),best=v>=44?'Large + small model, two GPUs':v>=22?'One model, one GPU':'a smaller model';pc=`You have ${v} GB on the ticked GPUs, so <b>${best}</b> is the best fit.`}
+if(k==='gpus')pc=S.gpus.map(g=>`${esc(g.name)}: ${g.vram} GB, PCIe ${g.pcie}${g.disp?', drives a monitor':''}`).join('<br>');if(k==='ctx')pc='32768 tokens is right for your GPUs.';
+const h=$('#help');h.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center"><h3>${esc(s)}</h3><button class="ghost" type="button" id="helpX" aria-label="Close help">${ic('x')}</button></div><p style="color:var(--mute)">${esc(hv)}</p><h4>What it does</h4><p>${esc(what)}</p><h4>When to change it</h4><p>${esc(when)}</p><h4>Trade-offs</h4><p>${esc(trade)}</p>${pc?`<div class="pc"><b>On this PC</b><br>${pc}</div>`:''}`;h.classList.add('on');h.setAttribute('aria-hidden','false');$('#helpX').focus()};
+const setPreset=id=>{const p=PRESETS.find(x=>x.id===id);S.preset=id;Object.assign(S.roles.thorough,{prov:'local',model:p.t,think:true});Object.assign(S.roles.quick,{prov:'local',model:p.q,think:false});S.check=p.c?{mode:'consensus',model:p.c}:{mode:'off',model:S.check.model};S.ctx=p.ctx||32768;S.kv=p.kv||'f16';if(p.c)download(p.c);
+if(p.swap&&!S.swap){S.swap=true;toast('Model swapping turned on for the Swap preset')}else toast(p.nm+' selected')};
+const download=n=>{if(S.dl[n]!=null)return;S.dl[n]=0;const t=setInterval(()=>{S.dl[n]=Math.min(100,S.dl[n]+7);if(S.dl[n]>=100){clearInterval(t);delete S.dl[n];const m=mdl(n);if(m)m.have=true;else S.models.push({n,gb:5,have:true,tools:true});toast(n+' downloaded');pill()}if(S.view==='config')renderCfg()},200)};
+document.addEventListener('toggle',e=>{if(e.target.classList&&e.target.classList.contains('kit'))S.kitMin=!e.target.open},true);
+document.addEventListener('click',e=>{if(S.needOpen&&!e.target.closest('.needw')){S.needOpen=null;renderMsgs()}const t=e.target.closest('button,a,li.step,input');if(!t)return;const d=t.dataset;
+if(d.need){S.needOpen=S.needOpen===d.need?null:d.need;renderMsgs();return}
+if(d.big){S.big.has(d.big)?S.big.delete(d.big):S.big.add(d.big);renderMsgs();return}
+if(t.matches('.nav a,.side a[data-v]')){e.preventDefault();location.hash=d.v;return}
+if(d.sec){e.preventDefault();S.sec=d.sec;renderCfg();return}
+if(d.help){openHelp(d.help);return}
+if(t.id==='helpX'){$('#help').classList.remove('on');$('#help').setAttribute('aria-hidden','true');return}
+if(t.id==='pillBtn'){const p=$('#pop'),on=!p.classList.contains('on');renderPop();p.classList.toggle('on',on);t.setAttribute('aria-expanded',on);return}
+if(t.id==='popX'){$('#pop').classList.remove('on');$('#pillBtn').setAttribute('aria-expanded','false');return}
+if(d.dismiss!=null){S.notices.splice(Number(d.dismiss),1);renderPop();return}
+if(d.ask){$('#q').value=d.ask;ask(d.ask);$('#q').value='';return}
+if(d.done){const id=d.done;t.checked?S.done.add(id):S.done.delete(id);renderMsgs();e.stopPropagation();return}
+if(t.matches('input'))return;
+if(d.open&&d.raw){openV(d.open,null);e.stopPropagation();return}
+if(d.open){const li=t.closest('li.step'),sid=li?li.dataset.sid:null;if(sid){S.sel=sid;const it=findItem(sid);renderMsgs();openV(d.open,it&&it.mk)}else openV(d.open,null);return}
+if(t.matches('li.step')){S.sel=d.sid;const it=findItem(d.sid);renderMsgs();openV(d.open,it&&it.mk);return}
+if(d.preset){setPreset(d.preset);S.view==='setup'?renderWiz():renderCfg();pill();return}
+if(d.eng){S.engine=d.eng;S.view==='setup'?renderWiz():renderCfg();return}
+if(d.dl){download(d.dl);renderCfg();return}
+if(d.use){Object.assign(S.roles[d.use],{prov:'local',model:d.m});S.preset='custom';toast(`${d.use==='thorough'?'Thorough':'Quick'} now uses ${d.m}`);renderCfg();return}
+if(d.test){const k=d.test,v=$(`[data-key=${k}]`).value.trim();if(!v){toast('Paste a key first');return}S.keys[k]=v;toast('Testing…');setTimeout(()=>{S.conn[k]=k==='anthropic'?['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']:['sample-model-a','sample-model-b'];toast('Connected');renderCfg()},700);return}
+if(d.t){toast(d.t);return}
+if(t.id==='pullBtn'){const v=$('#pullName').value.trim();if(v){download(v);renderCfg()}else toast('Type a model name first');return}
+if(t.id==='urlT'){toast('Connected to your Ollama: 6 models');return}
+if(t.id==='reidx'){S.lib=true;renderLib();setTimeout(()=>{S.lib=false;renderLib();toast('No new PDFs')},1400);return}
+if(t.id==='vIn'){zoomAt(1.25,stage.clientWidth/2,stage.clientHeight/2);return}
+if(t.id==='vOut'){zoomAt(.8,stage.clientWidth/2,stage.clientHeight/2);return}
+if(t.id==='vFit'){fit();return}
+if(t.id==='vMk'){S.mk=!S.mk;t.setAttribute('aria-pressed',S.mk);drawSheet();return}
+if(t.id==='vPrev'){pageNav(-1);return}
+if(t.id==='vNext'){pageNav(1);return}
+if(t.id==='vMax'){const on=$('#v-chat').classList.toggle('vmax');t.setAttribute('aria-pressed',on);t.setAttribute('aria-label',on?'Back to chat':'Expand viewer');requestAnimationFrame(fit);return}
+if(t.id==='vWin'){let ok=false;try{const u=URL.createObjectURL(new Blob([sheet.innerHTML],{type:'image/svg+xml'}));ok=!!window.open(u,'_blank')}catch(_){}toast(ok?'Opened in a new window':'In the app this opens the page in its own window you can move to another screen');return}
+if(t.id==='vHide'){$('#v-chat').classList.add('nov');$('#v-chat').classList.remove('vmax');return}
+if(t.id==='vShow'){$('#v-chat').classList.remove('nov');requestAnimationFrame(fit);return}
+if(t.id==='vClose'){$('#v-chat').classList.remove('vopen');return}
+if(t.id==='wNext'){if(S.wiz===4){location.hash='chat';return}S.wiz++;renderWiz();return}
+if(t.id==='wBack'){S.wiz=Math.max(0,S.wiz-1);renderWiz();return}
+if(t.id==='wDl'){t.disabled=true;const keys=['wEngine (Ollama v0.40.9)'].concat([...new Set([S.roles.thorough.model,S.roles.quick.model])].map(n=>'w'+n));keys.forEach(k=>S.dl[k]=mdl(k.slice(1))?.have?100:0);const iv=setInterval(()=>{let all=true;keys.forEach(k=>{if(S.dl[k]<100){S.dl[k]=Math.min(100,S.dl[k]+9);all=false}});renderWiz();if(all){clearInterval(iv);keys.forEach(k=>{const m=mdl(k.slice(1));if(m)m.have=true});toast('Downloads finished')}},180);return}});
+document.addEventListener('change',e=>{const t=e.target,d=t.dataset;
+if(d.gpu){S.gpus.find(g=>g.id===d.gpu).on=t.checked;if(!S.gpus.some(g=>g.on)){S.cpu=true;toast('No GPU ticked, so CPU only is on')}S.view==='setup'?renderWiz():renderCfg();return}
+if(t.id==='cpuOnly'){S.cpu=t.checked;S.view==='setup'?renderWiz():renderCfg();return}
+if(t.id==='swapT'){S.swap=t.checked;renderCfg();return}
+if(t.id==='wTips'){S.webTips=t.checked;renderCfg();renderMsgs();return}
+if(t.id==='wExp'){S.webExp=t.checked;renderCfg();renderMsgs();return}
+if(t.id==='glassT'){S.glass=t.checked;applyLook();renderCfg();return}
+if(t.id==='fadeT'){S.fade=t.checked;applyLook();renderCfg();return}
+if(d.rprov){const R=S.roles[d.rprov];R.prov=t.value;R.model=t.value==='local'?S.models[0].n:'';S.preset='custom';renderCfg();return}
+if(d.rmodel){S.roles[d.rmodel].model=t.value;S.preset='custom';renderCfg();return}
+if(d.think){S.roles[d.think].think=t.checked;S.preset='custom';renderCfg();return}
+if(t.id==='chkMode'){S.check.mode=t.value;S.preset='custom';renderCfg();pill();return}
+if(t.id==='chkModel'){S.check.model=t.value;return}
+if(t.id==='ctx'){S.ctx=Math.max(4096,Math.round(Number(t.value)||32768));return}
+if(t.name==='kv'){S.kv=t.value;return}
+if(t.name==='mode'){S.mode=t.value;return}});
+const applyLook=()=>{const c=document.querySelector('.chat');c.classList.toggle('glass',!!S.glass);c.classList.toggle('fade',!!S.fade)};
+new ResizeObserver(()=>{const c=document.querySelector('.chat'),f=$('#composer'),r=f.querySelector('.crow');c.style.setProperty('--ch',f.offsetHeight+'px');f.style.setProperty('--solid',(f.offsetHeight-r.offsetTop+10)+'px')}).observe($('#composer'));
+applyLook();
+const estTok=()=>1400+S.msgs.reduce((t,m)=>t+(m.who==='me'?Math.ceil((m.text||'').length/4)+(m.att?m.att.length*900:0)+(m.refs?m.refs.length*500:0):m.who==='bot'&&m.a?600+(m.a.sources||[]).length*1500+(m.a.items||[]).length*120:0),0);
+const renderCtx=()=>{const el=$('#ctxm');if(!el)return;const max=S.ctx||32768,t=estTok(),r=Math.min(1,t/max),f=$('#ctxfill');if(f){f.style.width=(r*100).toFixed(1)+'%';f.style.backgroundSize=r>0?(100/r).toFixed(0)+'% 100%':'100% 100%';const c=r>=.85?'255,50,50':r>=.6?'245,166,35':'46,204,113',g=(3+r*r*22).toFixed(1),a=(.35+r*.6).toFixed(2);f.style.boxShadow=`0 0 ${g}px rgba(${c},${a}),0 0 ${(g/2).toFixed(1)}px rgba(${c},${a})`;f.classList.toggle('hot',r>=.85)}el.innerHTML=`<span class="ctxl">Context</span><b class="ctxn ${r>=.85?'r':r>=.6?'a':''}">${(t/1000).toFixed(1)}k <span>/ ${Math.round(max/1024)}k · ${Math.round(r*100)}%</span></b>`;el.title=`About ${t.toLocaleString()} of ${max.toLocaleString()} tokens used in this chat. Older turns are summarised when it fills.`};
+const setPoint=on=>{S.pointing=on;document.body.classList.toggle('pointing',on);$('#ptB').setAttribute('aria-pressed',on);$('#ptHint').hidden=!on};
+const renderRefs=()=>{$('#refL').innerHTML=S.refs.map((r,i)=>`<div class="refc"><span class="pinn">${i+1}</span><span title="${esc(r.label)}">${esc(r.label)}</span><button type="button" class="ghost" data-refx="${i}" aria-label="Remove">${ic('x')}</button></div>`).join('');drawPins()};
+const drawPins=()=>{sheet.querySelectorAll('.pin').forEach(p=>p.remove());if(!S.v||S.v.kind!=='pg')return;const p=PAGES[S.v.id];if(!p||!p.img)return;S.refs.forEach((r,i)=>{if(r.kind==='page'&&r.pg===S.v.id){const d=document.createElement('div');d.className='pin';d.textContent=i+1;d.style.left=r.x/p.w*100+'%';d.style.top=r.y/p.h*100+'%';sheet.appendChild(d)}})};
+document.addEventListener('click',e=>{if(!S.pointing)return;if(e.target.closest('#composer')||e.target.closest('.fpop'))return;const inMsgs=e.target.closest('#msgs'),inSheet=e.target.closest('#sheet');if(!inMsgs&&!inSheet)return;e.preventDefault();e.stopPropagation();let ref=null;
+if(inSheet&&S.v&&S.v.kind==='pg'){const p=PAGES[S.v.id],r=sheet.getBoundingClientRect(),x=Math.round((e.clientX-r.left)/r.width*(p.w||600)),y=Math.round((e.clientY-r.top)/r.height*(p.h||800)),f=(p.figs||[]).find(([fx,fy,fw,fh])=>x>=fx&&x<=fx+fw&&y>=fy&&y<=fy+fh);ref={kind:'page',pg:S.v.id,x,y,fig:f,label:`${p.doc.replace('.pdf','')} p.${p.pg} · ${f?'figure '+f[4]:'this spot on the page'}`}}
+else if(inMsgs){const li=e.target.closest('li.step'),tr=e.target.closest('.kit tr'),art=e.target.closest('article.ans');if(li){const it=findItem(li.dataset.sid),n=+li.dataset.sid.split('-')[1]+1;ref={kind:'step',sid:li.dataset.sid,label:`Step ${n} · ${it.t||it.title||''}`}}else if(tr&&tr.cells.length>1){ref={kind:'text',label:`Fastener · ${tr.cells[0].textContent} ${tr.cells[1].textContent}`.trim()}}else if(art){ref={kind:'text',label:`Answer · ${art.querySelector('h3')?.textContent||''}`}}}
+if(ref){S.refs.push(ref);renderRefs();setPoint(false);$('#q').focus()}},true);
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&S.pointing)setPoint(false)});
+$('#ptB').addEventListener('click',()=>setPoint(!S.pointing));
+$('#refL').addEventListener('click',e=>{const b=e.target.closest('[data-refx]');if(b){S.refs.splice(+b.dataset.refx,1);renderRefs()}});
+const pointAns=(refs,q)=>{const r=refs[0],pads=ANS.pads;let it=null,n=0;if(r.kind==='step'){it=findItem(r.sid);n=+r.sid.split('-')[1]+1}else if(r.kind==='page'){let best=1e9;pads.items.forEach((x,i)=>{if(x.pg===r.pg&&x.mk){const d=Math.hypot(x.mk.cx-r.x,x.mk.cy-r.y);if(d<best){best=d;it=x;n=i+1}}})}
+const pg=r.kind==='page'?r.pg:(it&&(it.pg||(it.sk&&SKETCH[it.sk].src)))||1034,p=PAGES[pg];
+const why=it?(it.more||it.d):'That part of the answer comes from the pages listed under it.';
+const mk=r.kind==='page'?{cx:r.x,cy:r.y,rx:46,ry:46,label:`You pointed here (${refs.length>1?refs.length+' marks':'1 mark'})\n${it?`This is step ${n}: ${it.t}. `:''}${why}`,lx:120,ly:Math.max(160,Math.min(1100,r.y)),fs:12,fig:r.fig?[Math.max(40,r.fig[0]-480),r.fig[1]-60,r.fig[2]+500,r.fig[3]+120]:[Math.max(0,r.x-380),Math.max(0,r.y-220),760,440]}:it&&it.mk;
+return {kind:'look',badge:'Pointed question',role:'Thorough',model:S.roles.thorough.model,think:true,secs:9,title:r.kind==='step'?`About step ${n}: ${it?it.t:''}`:`About the spot you marked on p.${p.pg}`,value:it&&it.chips&&it.chips.length?it.chips[0]:(r.fig?r.fig[4]:`p.${p.pg}`),d:`${q?`You asked: "${q}". `:''}${why}`,pg,mk,searched:[r.label],sources:[pg]}};
+window.__ctx=renderCtx;window.__pins=drawPins;renderCtx();
+const HINTS={attach:['Attach a photo or spec sheet','Give the AI something to look at alongside your question.',['Click to pick photos (JPG, PNG) or PDF spec sheets.','Or drag files onto the message box, or paste a screenshot with Ctrl+V.','Photos are matched to parts in the manuals; spec sheets are checked against the manual values.','Each file shows as a chip; click × to remove it before sending.']],
+point:['Point and ask','Ask about something without having to describe it.',['Click this button: the cursor becomes a crosshair.','Click a step, a fasteners row, or any spot on a manual page (a blue pin marks it).','A chip appears above the box. Type your question, or press Enter for "Explain this".','The answer zooms to what you marked. Esc cancels.']]};
+const hp=$('#hintp');let hT=null;
+const showHint=(b,now)=>{clearTimeout(hT);hT=setTimeout(()=>{const H=HINTS[b.dataset.hint],[t,d,l]=typeof H==='function'?H():H;hp.innerHTML=`<b>${t}</b>${d}<ul>${l.map(x=>`<li>${x}</li>`).join('')}</ul><span class="k">Right-click the button to show this again</span>`;const r=b.getBoundingClientRect();hp.style.left=Math.max(8,Math.min(innerWidth-316,r.left))+'px';hp.classList.add('on');hp.style.top=(r.top-hp.offsetHeight-10)+'px'},now?0:450)};
+const hideHint=()=>{clearTimeout(hT);hp.classList.remove('on')};
+document.querySelectorAll('[data-hint]').forEach(b=>{b.addEventListener('mouseenter',()=>showHint(b));b.addEventListener('mouseleave',hideHint);b.addEventListener('focus',()=>showHint(b));b.addEventListener('blur',hideHint);b.addEventListener('click',hideHint);b.addEventListener('contextmenu',e=>{e.preventDefault();showHint(b,true);setTimeout(hideHint,6000)})});
+const gpuLoad=()=>{const on=S.gpus.filter(g=>g.on);const sz=n=>(mdl(n)||{}).gb||0;const t=S.roles.thorough.model,q=S.roles.quick.model,ctxGb=(S.ctx||32768)/32768*2.2;
+let use=on.map(()=>0.6);if(S.cpu||!on.length)return [];
+if(on.length===1){use[0]+=sz(t)+(q!==t?sz(q):0)+ctxGb}else if(S.preset==='both'||S.check.mode==='consensus'){use[0]+=sz(t)+ctxGb;use[1]+=(S.check.mode==='consensus'?sz(S.check.model):sz(q))+ctxGb*.7}else{const tot=sz(t)+(q!==t&&!S.swap?sz(q):0)+ctxGb;use=use.map(u=>u+tot/on.length)}
+return on.map((g,i)=>({g,i,used:Math.min(g.vram,use[i]),util:S.busy?(i===0||S.check.mode==='consensus'?88+Math.random()*10:6+Math.random()*8):1+Math.random()*4,temp:S.busy?66+Math.random()*6:38+Math.random()*4}))};
+const renderGpu=()=>{const el=$('#gpum');if(!el)return;const L=gpuLoad();if(!L.length){el.innerHTML='<span class="gl">CPU only</span>';return}el.innerHTML=L.map(x=>{const r=x.used/x.g.vram,c=r>.92?'r':r>.75?'a':'g';return `<span class="gb" aria-label="GPU ${x.i+1}: ${x.used.toFixed(1)} of ${x.g.vram} GB, ${Math.round(x.util)}% busy"><span class="gn">${x.i+1}</span><span class="gv"><i class="${c}" style="width:${(r*100).toFixed(0)}%"></i></span><span class="gt">${x.used.toFixed(1)}<em>G</em> <b class="${c==='g'?'':c}">${Math.round(r*100)}%</b></span><span class="gu ${x.util>50?'hot':''}" style="height:${Math.max(2,x.util/100*12).toFixed(1)}px" title="${Math.round(x.util)}% busy"></span></span>`}).join('')};
+HINTS.gpu=()=>{const L=gpuLoad();return ['GPUs',L.length?'Live memory and load for each GPU SmolAgent is using. Bar and numbers = VRAM used (GB and %); the small column on the right = how busy the card is right now.':'Running on the CPU. No GPU is ticked in Settings.',L.map(x=>`<b style="display:inline;font-size:13px">${x.i+1} · ${esc(x.g.name.replace('NVIDIA GeForce ',''))}</b>: ${x.used.toFixed(1)} / ${x.g.vram} GB VRAM, ${Math.round(x.util)}% busy, ${Math.round(x.temp)} °C`).concat(['Click to open the GPU settings.'])]};
+renderGpu();setInterval(renderGpu,1500);window.renderGpuSafe=renderGpu;
+$('#gpum').addEventListener('click',()=>{S.sec='gpus';location.hash='config'});
+const setModeL=()=>{const v=$('input[name=mode]:checked').value;$('#modeL').textContent=v[0].toUpperCase()+v.slice(1);$('#modeB').dataset.m=v};
+const modeOpen=o=>{$('#modeM').hidden=!o;$('#modeB').setAttribute('aria-expanded',o)};
+$('#modeB').addEventListener('click',e=>{e.stopPropagation();modeOpen($('#modeM').hidden)});
+$('#modeM').addEventListener('change',()=>{setModeL();setTimeout(()=>modeOpen(false),120)});
+document.addEventListener('click',e=>{if(!e.target.closest('.modew'))modeOpen(false)});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')modeOpen(false)});
+setModeL();
+const renderAtt=()=>{$('#attL').innerHTML=S.att.map((f,i)=>`<div class="attc">${f.url?`<img src="${f.url}" alt="">`:'<span class="fi">PDF</span>'}<span title="${esc(f.name)}">${esc(f.name)}</span><button type="button" class="ghost" data-attx="${i}" aria-label="Remove ${esc(f.name)}">${ic('x')}</button></div>`).join('')};
+const addFiles=fs=>{[...fs].forEach(f=>{if(!/^image\//.test(f.type)&&!/\.pdf$/i.test(f.name))return;S.att.push({name:f.name||'Pasted image',url:/^image\//.test(f.type)?URL.createObjectURL(f):null})});renderAtt();$('#q').focus()};
+$('#attB').addEventListener('click',()=>$('#attF').click());
+$('#attF').addEventListener('change',e=>{addFiles(e.target.files);e.target.value=''});
+$('#attL').addEventListener('click',e=>{const b=e.target.closest('[data-attx]');if(b){S.att.splice(+b.dataset.attx,1);renderAtt()}});
+$('#q').addEventListener('paste',e=>{const fs=[...(e.clipboardData||{}).files||[]];if(fs.length){e.preventDefault();addFiles(fs)}});
+const cp=$('#composer');['dragenter','dragover'].forEach(t=>cp.addEventListener(t,e=>{e.preventDefault();cp.classList.add('drop')}));['dragleave','drop'].forEach(t=>cp.addEventListener(t,e=>{e.preventDefault();cp.classList.remove('drop')}));cp.addEventListener('drop',e=>addFiles(e.dataTransfer.files));
+$('#composer').addEventListener('submit',e=>{e.preventDefault();const q=$('#q');ask(q.value);q.value='';q.style.height=''});
+$('#q').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#composer').requestSubmit()}});
+$('#q').addEventListener('input',e=>{const q=e.target;q.style.height='auto';q.style.height=Math.max(84,Math.min(220,q.scrollHeight))+'px'});
+let drag=null;
+stage.addEventListener('pointerdown',e=>{if(e.target.closest('.fpop')||S.pointing)return;drag={x:e.clientX,y:e.clientY,tx:S.tx,ty:S.ty};stage.setPointerCapture(e.pointerId);stage.classList.add('pan')});
+stage.addEventListener('pointermove',e=>{if(!drag)return;S.tx=drag.tx+e.clientX-drag.x;S.ty=drag.ty+e.clientY-drag.y;applyT()});
+const endDrag=e=>{if(drag&&e&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<4){const f=document.elementFromPoint(e.clientX,e.clientY)?.closest('.figh');if(f){drag=null;stage.classList.remove('pan');openPop(+f.dataset.fig);return}}drag=null;stage.classList.remove('pan');snap()};stage.addEventListener('pointerup',endDrag);stage.addEventListener('pointercancel',endDrag);
+stage.addEventListener('wheel',e=>{if(e.target.closest('.fpop'))return;e.preventDefault();clearTimeout(S.wt);S.wt=setTimeout(snap,220);const r=stage.getBoundingClientRect();zoomAt(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top)},{passive:false});
+stage.addEventListener('dblclick',e=>{if(e.target.closest('.fpop'))return;goHome()});
+const dv=$('#divider'),vc=$('#v-chat');let dd=false;
+dv.addEventListener('pointerdown',e=>{dd=true;dv.classList.add('drag');dv.setPointerCapture(e.pointerId)});
+dv.addEventListener('pointermove',e=>{if(!dd)return;const r=vc.getBoundingClientRect();vc.style.setProperty('--split',Math.min(72,Math.max(28,(e.clientX-r.left)/r.width*100))+'%')});
+dv.addEventListener('pointerup',()=>{dd=false;dv.classList.remove('drag');fit()});
+dv.addEventListener('keydown',e=>{const cur=parseFloat(getComputedStyle(vc).getPropertyValue('--split'))||46;if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();vc.style.setProperty('--split',Math.min(72,Math.max(28,cur+(e.key==='ArrowLeft'?-3:3)))+'%');fit()}});
+dv.addEventListener('dblclick',()=>{vc.style.setProperty('--split','46%');fit()});
+const ro=new ResizeObserver(()=>{if(S.vfig&&S.vf&&S.vf[0]===S.z&&S.vf[1]===S.tx&&S.vf[2]===S.ty){layout();zoomTo(S.vfig)}else fit()});ro.observe(stage);
+addEventListener('hashchange',()=>setView(location.hash.slice(1)));
+S.msgs=[{who:'me',text:'How do I replace the front brake pads?'},{who:'bot',a:JSON.parse(JSON.stringify(ANS.pads))}];S.done.add('1-0');S.sel='1-1';
+renderMsgs();pill();setView(location.hash.slice(1)||'chat');
+const it=findItem('1-1');setTimeout(()=>openV('pg:'+it.pg,it.mk),60);
+}
+</script>
+</body>
+</html>

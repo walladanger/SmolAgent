@@ -56,21 +56,70 @@ def lib_with_sample(tmp_path, embedder, _sample_pdf):
     return lib
 
 
-from smolagents import ChatMessage, ChatMessageToolCall, Model  # noqa: E402
-from smolagents.models import ChatMessageToolCallFunction  # noqa: E402
+# ---- fake models for the Stage 2 loop ----
+# ScriptedModel keeps v0.3's test shape: generate(messages, tools_to_call_from=...) returns a ChatMessage whose
+# tool_calls follow `script`; a "final_answer" entry becomes the answer text. A shim backend turns that into
+# Deltas for the agent loop. Messages reach generate() in the old shape too (content = list of parts).
+import json as _json  # noqa: E402
+
+
+class TokenUsage:
+    def __init__(self, input_tokens=0, output_tokens=0):
+        self.input_tokens, self.output_tokens = input_tokens, output_tokens
+
+
+class _Fn:
+    def __init__(self, name, arguments):
+        self.name, self.arguments = name, arguments
+
+
+class ChatMessageToolCall:
+    def __init__(self, id, type, function):
+        self.id, self.type, self.function = id, type, function
+
+
+class ChatMessage:
+    def __init__(self, role="assistant", content="", tool_calls=None, token_usage=None):
+        self.role, self.content, self.tool_calls, self.token_usage = role, content, tool_calls, token_usage
 
 
 def _call(name, args, i):
-    return ChatMessage(role="assistant", content="", tool_calls=[
-        ChatMessageToolCall(id=f"call_{i}", type="function",
-                            function=ChatMessageToolCallFunction(name=name, arguments=args))])
+    return ChatMessage(role="assistant", content="", tool_calls=[ChatMessageToolCall(f"call_{i}", "function",
+                                                                                     _Fn(name, args))])
 
 
-class ScriptedModel(Model):
-    """Fake model: step 1 searches, step 2 returns `answer` via final_answer."""
+class _Shim(app.Backend):
+    provider = "local"
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+
+    def _stream(self, model, messages, tools, think, fmt, options, stop):
+        legacy = [{"role": m["role"], "content": [{"type": "text", "text": m.get("content") or ""}]
+                   + [{"type": "image", "image": i} for i in m.get("images") or []]} for m in messages]
+        msg = self.owner.generate(legacy, tools_to_call_from=tools or None, response_format=fmt)
+        content, calls = msg.content or "", []
+        for tc in msg.tool_calls or []:
+            name, args = tc.function.name, tc.function.arguments
+            if name == "final_answer":
+                ans = args.get("answer") if isinstance(args, dict) else args
+                content = ans if isinstance(ans, str) else _json.dumps(ans)
+            elif tools:
+                calls.append({"id": tc.id, "name": name, "arguments": args if isinstance(args, dict) else {}})
+        if content:
+            yield app.Delta("content", content)
+        if calls:
+            yield app.Delta("tool_calls", tool_calls=calls)
+        u = msg.token_usage
+        yield app.Delta("done", usage={"tokens_in": u.input_tokens, "tokens_out": u.output_tokens} if u else {})
+
+
+class ScriptedModel(app.ChatModel):
+    """Fake model: step 1 searches, step 2 returns `answer` (the script's final_answer)."""
 
     def __init__(self, answer="Loosen guide bolts (sample.pdf, p.1)"):
-        super().__init__(model_id="scripted")
+        super().__init__(_Shim(self), "scripted")
         self.script = [("search_manuals", {"query": "remove caliper"}), ("final_answer", {"answer": answer})]
         self.calls = 0
 
@@ -80,11 +129,11 @@ class ScriptedModel(Model):
         return _call(name, args, self.calls)
 
 
-class RaisingModel(Model):
-    """Fake model whose generate() raises `exc`."""
+class RaisingModel(app.ChatModel):
+    """Fake model whose requests raise `exc`."""
 
     def __init__(self, exc):
-        super().__init__(model_id="raising")
+        super().__init__(_Shim(self), "raising")
         self.exc = exc
 
     def generate(self, messages, **kwargs):

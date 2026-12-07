@@ -67,18 +67,43 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Direct dependencies and their licenses (their transitive dependencies carry
 their own licenses, mostly MIT, BSD and Apache-2.0):
 
-  gradio, gradio_client      Apache-2.0
-  smolagents                 Apache-2.0
-  litellm                    MIT
   fastembed                  Apache-2.0
   onnxruntime                MIT
   rapidocr-onnxruntime       Apache-2.0
   PyMuPDF                    GNU AGPL-3.0 or Artifex commercial license
                              (source: https://github.com/pymupdf/PyMuPDF)
-  rank-bm25                  Apache-2.0
+  sqlite-vec                 MIT or Apache-2.0
   numpy                      BSD-3-Clause
   requests                   Apache-2.0
   keyring                    MIT
   Pillow                     MIT-CMU (HPND)
   pywebview                  BSD-3-Clause
+  python-docx                MIT
+  openpyxl                   MIT
+  segno                      BSD-3-Clause (QR code for sending phone photos)
+  strands-agents             Apache-2.0 (the Strands agent loop, Settings → Agent loop)
+    ollama (Python client)   MIT
+    anthropic                MIT
+    openai                   Apache-2.0
+    google-genai             Apache-2.0
+    boto3, botocore          Apache-2.0
+    opentelemetry-*          Apache-2.0
+    mcp                      MIT
+    pydantic                 MIT
+    httpx                    BSD-3-Clause
   PyInstaller (bootloader)   GPL-2.0 with the PyInstaller bootloader exception
+
+
+4. Bundled fonts (ui/fonts/)
+----------------------------
+  Barlow, Barlow Semi Condensed   SIL Open Font License 1.1, Copyright 2017 The Barlow Project Authors
+                                  (https://github.com/jpt/barlow)
+  JetBrains Mono                  SIL Open Font License 1.1, Copyright 2020 The JetBrains Mono Project Authors
+                                  (https://github.com/JetBrains/JetBrainsMono)
+  Packaged by Fontsource (https://fontsource.org). The full license text is in ui/fonts/OFL.txt.
+
+
+5. Bundled JavaScript (ui/)
+---------------------------
+  Mermaid 11.17.2 (ui/mermaid.min.js)   MIT, Copyright (c) 2014 - 2022 Knut Sveidqvist
+                                        (https://github.com/mermaid-js/mermaid). Draws the job diagrams.

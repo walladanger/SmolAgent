@@ -2,34 +2,46 @@
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).parent  # SPECPATH = packaging/
 WIN = sys.platform == "win32"
 
 datas = []
-# smolagents: its prompt templates (smolagents/prompts/*.yaml, a data-only folder with no __init__.py) are
-# loaded at agent creation via importlib.resources; static analysis can't see them.
-for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "rapidocr_onnxruntime", "fastembed", "smolagents"):
+for pkg in ("rapidocr_onnxruntime", "fastembed", "docx"):  # docx: the blank Word template
     datas += collect_data_files(pkg)
 datas += [
     (str(ROOT / "packaging" / "models"), "models"),
     (str(ROOT / "THIRD_PARTY_NOTICES.txt"), "."),
+    (str(ROOT / "ui"), "ui"),  # the HTML interface (v0.3): ui_dir() finds it under sys._MEIPASS
 ]
 
 hiddenimports = []
-for pkg in ("gradio", "gradio_client", "uvicorn", "smolagents", "keyring.backends"):
+for pkg in ("keyring.backends",):
     hiddenimports += collect_submodules(pkg)
-hiddenimports += ["webview"]
+hiddenimports += ["webview", "docx", "openpyxl", "segno"]  # docx, openpyxl: Settings → Logs exports (imported on use)
 binaries = []
-# litellm imports most of its submodules lazily/dynamically, and tiktoken finds its encodings through the
-# tiktoken_ext namespace plugin; PyInstaller's static analysis sees neither, so collect them whole.
-# (tokenizers and jinja2 are already picked up by PyInstaller's hooks/analysis: the frozen --selftest passes.)
-for pkg in ("litellm", "tiktoken", "tiktoken_ext"):
+# sqlite_vec loads its vec0 extension (a DLL next to its __init__) with SQLite's load_extension: collect it.
+# (Stage 2 removed smolagents and LiteLLM: the own loop's model calls go through app.py's own backends.)
+for pkg in ("sqlite_vec", "vtracer"):  # vtracer: a compiled abi3 module (catalogue v2 figure traces)
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
     hiddenimports += h
+# Strands (Stage 2 challenger loop, Settings → Agent loop): imported lazily by app._strands_kit(), so name its
+# pieces. model_info.json is data; OpenTelemetry finds its context through entry points and Strands reads package
+# versions, so their metadata goes in too. The selftest's strands-roundtrip step runs it in the frozen build.
+datas += collect_data_files("strands")
+for dist in ("strands-agents", "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-instrumentation",
+             "opentelemetry-instrumentation-threading", "ollama", "anthropic", "openai", "google-genai", "mcp"):
+    try:
+        datas += copy_metadata(dist)
+    except Exception:  # noqa: BLE001 - a missing optional dist must not stop the build
+        pass
+hiddenimports += ["strands", "strands.agent.conversation_manager", "strands.hooks", "strands.tools.tools",
+                  "strands.models.ollama", "strands.models.openai", "strands.models.anthropic", "strands.models.gemini",
+                  "opentelemetry.context.contextvars_context", "ollama", "anthropic", "openai", "google.genai"]
+hiddenimports += collect_submodules("opentelemetry.sdk")
 if WIN:
     hiddenimports += ["webview.platforms.edgechromium", "webview.platforms.winforms", "clr"]
     for pkg in ("webview", "clr_loader", "pythonnet"):  # WebView2 loader + .NET interop DLLs, Python.Runtime.dll
@@ -45,7 +57,6 @@ a = Analysis(
     datas=datas,
     hiddenimports=hiddenimports,
     excludes=["tkinter", "torch", "matplotlib.tests", "pytest"],
-    module_collection_mode={"gradio": "py"},  # gradio inspects its own source files
 )
 pyz = PYZ(a.pure)
 exe = EXE(

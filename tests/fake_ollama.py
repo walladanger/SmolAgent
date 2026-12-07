@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODELS: dict[str, dict] = {}  # name -> {"size", "modified_at", "capabilities"}
 REQUESTS: list[str] = []  # "METHOD /path" of every request except GET /_requests
+CHAT_BODIES: list[dict] = []  # every /api/chat request body, for on-the-wire checks (GET /_chat_bodies)
 LOADED: dict[str, int] = {}  # name -> size_vram, in load order
 STATE: dict = {"vram": None}  # VRAM budget in bytes; None = unlimited
 GENERATES: list[list] = []  # [model, keep_alive] of every /api/generate, in order
@@ -48,6 +49,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/_requests":
             return self._json({"requests": REQUESTS})
+        if self.path == "/_chat_bodies":
+            return self._json({"bodies": CHAT_BODIES})
         if self.path == "/_generates":
             return self._json({"generates": GENERATES})
         if self.path.startswith("/_last"):
@@ -97,13 +100,13 @@ class Handler(BaseHTTPRequestHandler):
                 out["load_duration"] = MODELS[name].get("load_ns", 1_000_000_000)
             return self._json(out)
         if self.path == "/api/chat":
-            # Always answer with a final_answer tool call, the way Ollama reports tool calls.
-            self._body()
+            # Always answer straight away in plain content: the app's own loop ends on a reply with no tool calls.
+            CHAT_BODIES.append(self._body())
             return self._json({
                 "model": "fake", "created_at": "2026-01-01T00:00:00Z", "done": True, "done_reason": "stop",
-                "message": {"role": "assistant", "content": "", "tool_calls": [
-                    {"function": {"name": "final_answer", "arguments": {"answer": CHAT_ANSWER}}}]},
-                "prompt_eval_count": 10, "eval_count": 5})
+                "message": {"role": "assistant", "content": CHAT_ANSWER},
+                "prompt_eval_count": 10, "eval_count": 5, "total_duration": 150_000_000,
+                "prompt_eval_duration": 50_000_000, "eval_duration": 90_000_000})  # real Ollama always sends these
         if self.path == "/api/show":
             name = self._name()
             if name not in MODELS:

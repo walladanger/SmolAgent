@@ -7,6 +7,7 @@
 AppId={{09E276BF-D9CA-405B-B16A-F083C4EC493A}
 AppName=SmolAgent
 AppVersion={#MyAppVersion}
+AppVerName=SmolAgent {#MyAppVersion}
 AppPublisher=walladanger
 DefaultDirName={localappdata}\Programs\SmolAgent
 DefaultGroupName=SmolAgent
@@ -15,24 +16,38 @@ OutputDir=Output
 OutputBaseFilename=SmolAgent-Setup-{#MyAppVersion}
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\SmolAgent.exe
+UninstallDisplayName=SmolAgent
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 DisableProgramGroupPage=yes
+; Upgrading over a running SmolAgent: close it first (its engine exits with it), don't restart it afterwards.
+CloseApplications=yes
+RestartApplications=no
+; Show the shortcut box ticked on every install, upgrades included (otherwise an upgrade repeats the old choice).
+UsePreviousTasks=no
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
+
+[InstallDelete]
+; An upgrade replaces the bundled libraries wholesale: files left over from an older version (e.g. the v0.2
+; Gradio UI) would otherwise sit next to the new ones and can break imports.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "..\dist\SmolAgent\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{autoprograms}\SmolAgent"; Filename: "{app}\SmolAgent.exe"
-Name: "{autodesktop}\SmolAgent"; Filename: "{app}\SmolAgent.exe"; Tasks: desktopicon
+Name: "{autoprograms}\SmolAgent"; Filename: "{app}\SmolAgent.exe"; WorkingDir: "{app}"; Comment: "Ask your car-repair manuals"
+Name: "{autodesktop}\SmolAgent"; Filename: "{app}\SmolAgent.exe"; WorkingDir: "{app}"; Comment: "Ask your car-repair manuals"; Tasks: desktopicon
 
 [Run]
+; Load every library once during setup (Windows scans each DLL the first time it is loaded), so the first
+; launch doesn't pay for it. Never fails the install; touches no user data.
+Filename: "{app}\SmolAgent.exe"; Parameters: "--prewarm"; StatusMsg: "Preparing SmolAgent for its first launch..."; Flags: runhidden waituntilterminated
 Filename: "{app}\SmolAgent.exe"; Description: "Launch SmolAgent"; Flags: nowait postinstall skipifsilent
 
 ; Uninstall removes only the app folder. %LOCALAPPDATA%\SmolAgent (index, engine, models) is left alone.

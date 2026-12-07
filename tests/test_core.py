@@ -8,6 +8,13 @@ from app import Core, Event, EngineError, NO_TOOLS_WARNING, Status, render_page
 from conftest import CITES_P1_P2, FAKE_OLLAMA, RaisingModel, ScriptedModel  # noqa: F401
 
 
+def _pull(core, name):
+    """What Settings → Download does on the server: pull, then tell Core (Server.start_pull)."""
+    for _ in core.models().pull(name):
+        pass
+    core.model_pulled(name)
+
+
 def test_render_page_cached(core_with_sample):
     p1 = render_page(core_with_sample.library, "sample.pdf", 2)
     m = p1.stat().st_mtime_ns
@@ -196,7 +203,7 @@ def _engine_core(sample_home, monkeypatch, urls):
     monkeypatch.setattr(core, "_capabilities", lambda base, model, timeout=2: ["completion", "tools"])
     monkeypatch.setattr(app.RoleSlots, "ensure", lambda self, want, *a, **k: app.Ensure(want, None, False))
 
-    def fake_build(s, role_name, engine_url=None, can_think=True):
+    def fake_build(s, role_name, engine_url=None, can_think=True, vision=False):
         built.append(engine_url)
         return ScriptedModel(answer=CITES)
     monkeypatch.setattr(app, "build_model", fake_build)
@@ -221,11 +228,13 @@ def test_engine_restart_on_new_port_rebuilds_model_and_keeps_memory(sample_home,
     core, built, state = _engine_core(sample_home, monkeypatch, ["http://127.0.0.1:11435"])
     sess = core.new_session()
     list(core.ask("a", sess))
-    agent, steps = sess.agent, len(sess.agent.memory.steps)
+    before = list(sess.messages)
     core.engine.url = "http://127.0.0.1:11437"
     assert list(core.ask("b", sess))[-1].kind == "answer"
     assert built == ["http://127.0.0.1:11435", "http://127.0.0.1:11437"]
-    assert sess.agent is agent and agent.model is core._role_models['thorough'][1] and len(agent.memory.steps) > steps
+    # same conversation, new model: the history carries over to the rebuilt model
+    assert sess.messages[:len(before)] == before and len(sess.messages) > len(before)
+    assert sess.model is core._role_models['thorough'][1]
 
 
 def test_build_model_exception_is_standard_error(sample_home, monkeypatch):
@@ -343,10 +352,11 @@ def test_core_applies_gpus_and_default_roles(tmp_home, monkeypatch):
     core.start_engine()
     assert seen == ["GPU-aaa,GPU-bbb"] and core.gpus() == found["gpus"]
     s = core.get_settings()
-    assert app.role(s, "thorough")[1] == "qwen3.8:27b-q8_0" and app.role(s, "quick")[1] == "qwen3:8b"
+    assert app.role(s, "thorough")[1] == "qwen3.8:27b-q4_K_M" and app.role(s, "quick")[1] == "qwen3:8b-q8_0"
+    assert s.preset == "both"
     assert s.roles_set is True
     saved = json.loads((app.data_dir() / "config.json").read_text())
-    assert saved["roles_set"] is True and saved["thorough_model"] == "qwen3.8:27b-q8_0"
+    assert saved["roles_set"] is True and saved["thorough_model"] == "qwen3.8:27b-q4_K_M"
     assert saved["gpus"] == ["GPU-aaa", "GPU-bbb"]
     assert len(core.notices) == 1
     found["gpus"] = _fake_gpus("aaa", "bbb", "ccc")
@@ -588,7 +598,7 @@ def test_core_starts_from_v1_config(tmp_home, monkeypatch):
     assert s.pdf_folder == "D:/Manuals" and s.theme == "Ocean" and s.num_ctx == 32768 and s.provider == "engine"
     assert core.status() == Status(False, "Add your Anthropic (Claude) API key in Settings.")
     saved = json.loads((tmp_home / "config.json").read_text())
-    assert saved["config_version"] == 2 and saved["pdf_folder"] == "D:/Manuals" and "cloud_model" not in saved
+    assert saved["config_version"] == 3 and saved["pdf_folder"] == "D:/Manuals" and "cloud_model" not in saved
 
 
 # ---- Task 5 fix round 1: :latest canonicalisation, preload/ask serialisation, both_fit reset ----
@@ -697,10 +707,8 @@ def test_pull_then_ask_switches_roles_without_reloads(sample_home, fake_ollama_u
     core.set_settings(s)
     monkeypatch.setattr(app, "build_model", lambda *a, **k: ScriptedModel(answer=CITES_P1_P2))
     core.preload_roles()  # like Save after a preset, before the models are pulled
-    pm = app.PullManager(core)
     for name in ("big:1", "small:1"):
-        assert pm.start(name) == ""
-        pm._thread.join(10)
+        _pull(core, name)
         _join(core, "preload_thread")
     assert core.both_fit is True and core.notices == []
     n = len(_gens(fake_ollama_url))
@@ -723,9 +731,7 @@ def test_pull_forgets_cached_capabilities(tmp_home, fake_ollama_url):
     core = Core()
     _ext(core, fake_ollama_url, "x:1", "x:1")
     core._caps["x:1"] = ["completion"]  # cached before a re-pull
-    pm = app.PullManager(core)
-    pm.start("x:1")
-    pm._thread.join(10)
+    _pull(core, "x:1")
     _join(core, "preload_thread")
     assert "x:1" not in core._caps or "tools" in core._caps["x:1"]
 
@@ -889,7 +895,6 @@ def test_spill_notice_when_a_resident_model_is_partly_on_cpu(tmp_home, fake_olla
     assert rep is not None and rep.both_fit is True  # one model: nothing to swap (R11)
     note = "Thorough and Quick model (big:1) doesn't fully fit in VRAM; part of it runs on the CPU (slower)."
     assert core.notices == [note]
-    assert note in app.load_times_md(core)
     core.engine.gpu_visible = "-1"  # CPU only: nothing to say
     core.preload_roles()
     assert core.notices == []
@@ -928,16 +933,14 @@ def _cloud_core(sample_home, monkeypatch, exc):
 
 
 def test_rejected_cloud_key_at_question_time_is_explained(sample_home, monkeypatch):
-    import litellm
-    err = litellm.AuthenticationError(message="AnthropicException - invalid x-api-key", llm_provider="anthropic",
-                                      model="claude-x")
+    err = app.BackendError("HTTP 401: invalid x-api-key", status_code=401)
     core = _cloud_core(sample_home, monkeypatch, err)
     evs = list(core.ask("why?", core.new_session()))
     assert evs[-1] == Event("error", "Anthropic (Claude) rejected the API key. "
                                      "Paste a new one under Settings → Cloud and press Test.")
 
 
-def test_cloud_401_without_litellm_type_is_explained_and_other_errors_unchanged(sample_home, monkeypatch):
+def test_cloud_401_from_any_exception_is_explained_and_other_errors_unchanged(sample_home, monkeypatch):
     class Unauthorized(Exception):
         status_code = 401
     core = _cloud_core(sample_home, monkeypatch, Unauthorized("401 Unauthorized"))

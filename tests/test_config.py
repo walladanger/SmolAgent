@@ -13,7 +13,7 @@ Q4 = "qwen3.8:27b-q4_K_M"
 
 def test_defaults():
     s = Settings()
-    assert s.num_ctx == 32768 and s.config_version == 2
+    assert s.num_ctx == 32768 and s.config_version == 3
     assert s.gpus is None and s.swapping is True and s.gpus_known == []
 
 
@@ -27,7 +27,7 @@ def test_presets(name, pair):
     assert s0.roles_set is False and s0.thorough_model == "qwen3:8b"
 
 
-@pytest.mark.parametrize("vram,pair", [(48, A), (44, A), (24, (Q4, Q4)), (22, (Q4, Q4)),
+@pytest.mark.parametrize("vram,pair", [(48, (Q4, "qwen3:8b-q8_0")), (44, (Q4, "qwen3:8b-q8_0")), (24, (Q4, Q4)), (22, (Q4, Q4)),
                                        (12, ("qwen3:8b",) * 2), (0, ("qwen3:8b",) * 2)])
 def test_default_roles(vram, pair):
     assert default_roles(vram) == pair
@@ -87,8 +87,8 @@ def test_load_settings_migrates_and_moves_key(tmp_home, monkeypatch):
     s = load_settings()
     assert store[("SmolAgent", "anthropic_api_key")] == "sk"
     assert ("SmolAgent", "cloud_api_key") not in store
-    assert s.config_version == 2 and s.theme == "Ocean" and s.thorough_provider == "anthropic"
-    assert json.loads((tmp_home / "config.json").read_text())["config_version"] == 2
+    assert s.config_version == 3 and s.theme == "Ocean" and s.thorough_provider == "anthropic"
+    assert json.loads((tmp_home / "config.json").read_text())["config_version"] == 3
 
 
 def test_load_settings_survives_keyring_errors(tmp_home, monkeypatch):
@@ -101,7 +101,7 @@ def test_load_settings_survives_keyring_errors(tmp_home, monkeypatch):
     monkeypatch.setattr(app.keyring, "set_password", boom)
     monkeypatch.setattr(app.keyring, "delete_password", boom)
     s = load_settings()
-    assert s.config_version == 2 and s.quick_model == "claude-x"
+    assert s.config_version == 3 and s.quick_model == "claude-x"
 
 
 @pytest.mark.parametrize("q,mode,expected", [
@@ -143,8 +143,8 @@ def test_load_settings_non_int_version_is_treated_as_v1(tmp_home, monkeypatch, v
     tmp_home.mkdir(parents=True, exist_ok=True)
     (tmp_home / "config.json").write_text(json.dumps({"config_version": ver, "theme": "Ocean"}))
     s = load_settings()
-    assert s.config_version == 2 and s.theme == "Ocean"
-    assert json.loads((tmp_home / "config.json").read_text())["config_version"] == 2
+    assert s.config_version == 3 and s.theme == "Ocean"
+    assert json.loads((tmp_home / "config.json").read_text())["config_version"] == 3
 
 
 def test_load_settings_survives_save_error_after_migration(tmp_home, monkeypatch):
@@ -155,4 +155,4 @@ def test_load_settings_survives_save_error_after_migration(tmp_home, monkeypatch
         raise PermissionError("read-only config folder")
     monkeypatch.setattr(app, "save_settings", read_only)
     s = load_settings()
-    assert s.config_version == 2 and s.thorough_provider == "anthropic" and s.theme == "Ocean"
+    assert s.config_version == 3 and s.thorough_provider == "anthropic" and s.theme == "Ocean"

@@ -1,57 +1,132 @@
 # SmolAgent
 
-Local desktop chat that agentically searches your car-repair PDFs (text and OCR'd diagrams) with Hugging Face smolagents. It runs its own headless Ollama engine, so nothing leaves your PC unless you pick a cloud provider for a role.
+Local desktop app that answers car-repair questions from your own PDF workshop manuals (text and OCR'd
+diagrams) with its own agent loop and a knowledge-store database. It runs its own hidden Ollama engine, so nothing leaves your PC unless
+you pick a cloud model for a role or turn on the web extras.
 
 ## Install
 
 The repo is private. Sign in to GitHub, open **Releases**, and download `SmolAgent-Setup-<version>.exe`.
 
-1. Run the installer (no admin needed). Pick your PDF folder, or leave it blank and choose it in the app.
-2. Windows SmartScreen may warn that the app is unrecognized (it is unsigned). Click **More info**, then **Run anyway**.
-3. First launch downloads the engine (about 1.5 GB). Then click **Pull role models** in Chat (or pull from Settings). Models are never pulled without a click.
+1. Run the installer (no admin needed). It asks for your PDF folder; you can leave it blank and choose it in
+   the app.
+2. Windows SmartScreen may warn that the app is unrecognized (it is unsigned). Click **More info**, then
+   **Run anyway**.
+3. The first launch opens **Set up SmolAgent**: engine → GPUs → model setup → download → your manuals folder.
+   The engine (about 1.5 GB) and the models download with progress bars; then SmolAgent reads your PDFs once.
+   You can run the wizard again from Settings.
 
-## What's new in v0.2
+## What's new in v0.3
 
-- **GPU picker.** Tick which NVIDIA GPUs the engine may use, or choose CPU only.
-- **Two roles, Thorough and Quick.** Each has its own provider, model and thinking switch. Chat routes each question automatically, or you pick Auto / Quick / Thorough.
-- **Presets A, B, C** fill both roles in one click. Model swapping can be turned off for slow drives.
-- **Cloud providers per role.** Anthropic, OpenAI and Google Gemini, one key each, kept in the system keyring.
-- **Bigger context and KV cache choice.** Local context defaults to 32768 tokens; KV cache can be q8_0 to halve its memory.
-- **Help on every Settings control.** A one-line hint, a hover tip and a full explanation behind the small info button.
+- **A new interface** (replaces the v0.2 Gradio UI): a chat on the left, the manual page on the right.
+- **Step cards with the manual's real diagrams.** Each step links to its page; the viewer opens zoomed on the
+  step's figure and the instruction lines next to it. Zoom, pan, snap back, pop a figure out into its own
+  window, or open the page in a new window.
+- **Orange markup on the real figures.** The ring goes on the part: on the manual's black arrows for
+  "-arrows-" steps, else on the part's legend number followed along its leader line, or wherever a loaded
+  vision model finds it. Notes are built from the step. Approximate: for finding parts, never for measuring.
+- **AI diagrams.** When a step's page has no drawing of its part, the closest real manual figure is shown,
+  enlarged, with the manual's own legend (the matched item first). Never invented art.
+- **Tools and fasteners** for the whole job and per step, **Expand** for the full instructions of a step.
+- **Preset cards** (Large + small model, Swap models, Long context, One model one GPU, Dual model consensus)
+  with a "Fits" badge for your ticked GPUs, and a Custom setup.
+- **Two-model check.** Review (a second model checks every value against the cited page) or Consensus (both
+  models research and answer, every difference is debated and only a quote from the manual page settles it).
+- **Attachments and point-and-ask.** Attach a photo of a part (needs a vision model) or a spec sheet PDF
+  (every value is checked against the manuals). Point at a step, a fastener row or a spot on a page and ask
+  about it.
+- **Web extras** (off by default): community tips and owner experiences under each expanded step, with links,
+  clearly marked as not from the manual. DuckDuckGo, or Brave Search with your API key. Both off = SmolAgent
+  never goes online.
+- **Context meter** (real token counts from the engine; older turns are summarised at 85 %) and a live
+  **GPU readout** (VRAM, load, temperature from `nvidia-smi`).
+- **Library screen**: choose the folder, index with progress, open any manual.
+- Fonts are bundled: the interface works fully offline.
 
 ## GPUs
 
-Settings > GPUs lists each NVIDIA GPU found by `nvidia-smi` (name, memory in GB, PCIe link, and a screen mark if it drives a display). GPUs are detected when the engine starts, so on a first run the list appears once the engine download has finished and the engine has started. When both roles use a cloud provider the engine isn't started at all, and the list stays empty until a role is Local and the engine is started. Models run only on the ticked GPUs; unticked ones are hidden from the engine. **CPU only** ignores every GPU (much slower). By default all GPUs are used. With no NVIDIA GPU the engine runs on the CPU.
+Settings → GPUs lists each NVIDIA GPU found by `nvidia-smi`. Models run only on the ticked GPUs. A GPU that
+drives a monitor starts unticked when you have another GPU; **CPU only** ignores every GPU (much slower). The
+built-in engine places each model on one card when it fits, so the Large + small and Consensus presets put one
+model on each card.
 
-On the first run, the role models are chosen from the total GPU memory in use: 44 GB or more gets preset A, 22 GB or more gets `qwen3.8:27b-q4_K_M` for both roles, anything less (or CPU only) gets `qwen3:8b` for both.
+## Presets and roles
 
-## Thorough and Quick roles, presets, swapping
-
-- **Thorough** answers diagnosis questions (why, intermittent, noise, fault codes such as `P0301`, and similar). **Quick** answers look-ups (torque, capacity, fuse, part number). In Chat, **Auto** picks one from the question; Quick or Thorough forces it.
-- Thinking is on for Thorough and off for Quick by default. It applies to local models that support it.
-- **Presets** (all local, Thorough thinking on, Quick off):
-  - **A**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3:8b`. Both stay loaded. Needs about 44 GB of GPU memory or more.
-  - **B**: Thorough `qwen3.8:27b-q8_0`, Quick `qwen3.8:27b-q4_K_M`. One loaded at a time; needs Model swapping.
-  - **C**: `qwen3.8:27b-q8_0` for both roles. Never reloads.
-- **Role models stay loaded** while SmolAgent runs (v0.1 unloaded a model after 10 idle minutes), so answers start without a reload. A model that stops being a role model is unloaded; on quit, the built-in engine stops and an external Ollama is asked to unload the models SmolAgent loaded.
-- **Model swapping** unloads one role's model to load the other when both do not fit. Settings shows each role's load time, and says so when the two role models don't both fit or one runs partly on the CPU. If swapping is on and a load takes over 20 seconds, turn swapping off or move the models to an SSD.
-- **Context** defaults to 32768 tokens (an old 16384 setting is upgraded once). Lower it if answers are slow on CPU.
+- **Thorough** answers how-to and diagnosis questions, **Quick** answers look-ups (torque, capacity, fuse,
+  part number). **Auto** picks one from the question; Quick or Thorough forces it.
+- A preset card sets both roles, the context size, the KV cache and the two-model check at once. Changing
+  anything under Custom setup marks it **Custom**; click a card to go back.
+- First run picks a card from the GPU memory you ticked: 44 GB or more gets Large + small, 22 GB or more gets
+  One model one GPU, less (or CPU only) gets `qwen3:8b` for both roles.
+- Settings from v0.2 carry over: presets A, B and C become Large + small, Swap models and Long context.
+- **Model swapping** unloads one role's model to load the other when both do not fit; turn it off if your
+  models live on a slow drive.
 
 ## Cloud providers
 
-Each role can use Local or a cloud provider: Anthropic (Claude), OpenAI or Google Gemini. Paste a key under Settings > Cloud and press **Test** to check it and list that provider's models. Keys live in the system keyring (Windows Credential Manager), never in the config file. A key saved by v0.1 is moved to its provider automatically. Cloud roles send your question and the manual pages found to that provider.
-
-## Settings help
-
-Every Settings control has three layers of help: a one-line hint under its label, a longer tip when you hover it, and a full explanation (what it does, when to change it, trade-offs, plus a note about this PC for GPUs, presets and context) in a side panel when you click its small info button.
+Each role can use a cloud model: Anthropic (Claude), OpenAI or Google Gemini. Paste a key under Settings →
+Cloud and press **Test**. Keys live in Windows Credential Manager, never in the config file. A cloud role sends
+your question and the manual pages found to that provider.
 
 ## Runs alongside normal Ollama
 
-SmolAgent's engine listens on `127.0.0.1:11435` (fallback 11436-11460), never on 11434. A normal Ollama install is untouched. The engine shows up in Task Manager as `smolagent-engine.exe`.
+SmolAgent's engine listens on `127.0.0.1:11435` (fallback 11436-11460), never on 11434, and shows up in Task
+Manager as `smolagent-engine.exe`. A normal Ollama install is untouched. You can also point SmolAgent at your
+own Ollama (Settings → Engine).
 
 ## Data
 
-Everything lives in `%LOCALAPPDATA%\SmolAgent` (index, engine, models, logs, config). Uninstalling the app leaves it in place; delete it by hand to remove everything. Override the location with the `SMOLAGENT_HOME` environment variable.
+Everything lives in `%LOCALAPPDATA%\SmolAgent` (index, page cache, engine, models, chats, uploads, web cache,
+logs, config). Uninstalling leaves it in place; delete it by hand to remove everything. Override the location
+with the `SMOLAGENT_HOME` environment variable.
+
+## Performance meter and stress test
+
+Settings → **Performance** shows each GPU live (VRAM, load, temperature, power, clocks), CPU and RAM, and
+every model in memory with its state and last speed. **Stress test** runs fixed, seeded workloads (no answer
+checking) on the models you tick: cold load, single-model speed (short and 4k/16k/32k prompts, a 1,024-token
+answer, thinking on/off, structured JSON, a step-card answer through the agent), a concurrency ramp (with the
+R1 check when 2 local + 2 cloud models are picked), context stress, a soak, and the app's own search, render,
+OCR, indexing and agent-loop times. Any GPU at the temperature limit (85 °C by default) stops the run; cloud
+models are opt-in per provider with a token cap. Each run saves `report.html` + `report.json` under
+`%LOCALAPPDATA%\SmolAgent\perf\<date>`, listed under Past runs.
+
+From the command line:
+
+```
+python app.py --stress                                   # role models; cold load, speed, ramp, context, internals
+python app.py --stress --tests speed,ramp --models qwen3.8:27b-q4_K_M,qwen3:8b
+python app.py --stress --tests soak --minutes 30
+python app.py --stress --models qwen3:8b,openai/gpt-5-mini --cloud openai   # cloud models are opt-in
+```
+
+## Logs
+
+Settings → **Logs** keeps two logs for every run of the app, each at its own level (Off · Errors · Normal ·
+Detailed · Everything):
+
+- **App**: startup, settings changes, engine start/stop/install, model downloads, loads and where they were
+  placed, indexing, questions and answers, stress tests, what you click, and every error with its traceback.
+  Detailed adds every request to the app's server (never the query string), placement decisions, each file
+  indexed and the question text.
+- **Models**: every request to a model: model, role, purpose, options, tokens in and out, time, speed, tool
+  calls and their results, a reply preview, and the council's claims, ballots and verdicts. Detailed adds the
+  messages sent (images as a short note), the whole reply and the thinking; Everything adds the raw response.
+
+Each run gets a folder, `%LOCALAPPDATA%\SmolAgent\logs\<yyyy-mm-dd_hh-mm-ss>\` with `app.jsonl` and
+`models.jsonl` (one JSON object per line). The save location can be changed (the logs move with it); old runs
+are deleted past the last 30 or 500 MB (both settable), never the current one. The viewer filters by log, level
+and text, follows the current run live, and exports what it shows as Markdown, PDF, Word, Excel, CSV, HTML,
+text or JSON Lines. API keys, saved keys and the interface token are redacted before anything is written:
+they never reach a log or an export.
+
+## Quick start (Windows, from source)
+
+Double-click **`Start SmolAgent.bat`**. The first run finds or installs Python 3.12 (winget), makes the app's own
+environment in `.venv`, installs the packages, warms up once and puts a SmolAgent shortcut on the desktop; later
+runs start straight away and only reinstall packages when `requirements.txt` changes. Problems: see
+`launcher.log`, or run `Start SmolAgent.bat --console` to keep the console open.
+**`Start SmolAgent with Windows.bat`** turns starting at Windows log-in on or off.
 
 ## Run from source
 
@@ -61,16 +136,16 @@ Python 3.12.
 pip install -r requirements.txt
 python app.py                 # opens the window
 python app.py --no-window     # prints a local URL to open in a browser
-python app.py --selftest      # index a sample PDF and check two searches
+python app.py --selftest      # sample PDF: index, search, agent, cloud imports, server, page render
 ```
+
+Open `ui/index.html` straight from disk to see the interface with sample data (demo mode).
 
 Tests: `pip install -r requirements-dev.txt` then `python -m pytest -q`.
 
 ## Build
 
-GitHub Actions (`.github/workflows/build-windows.yml`) builds the installer on a tag push (`v*`) or manual run, and attaches it to the Release. Packaging files are in `packaging/`.
-
-## Roadmap
-
-- HTML window instead of the Gradio UI
-- Hugging Face model search
+GitHub Actions (`.github/workflows/build-windows.yml`) runs the tests, builds the app with PyInstaller,
+selftests the exe (including a headless check of the interface server) and builds the installer, on a tag push
+(`v*`) or a manual run. Packaging files are in `packaging/`. The plan and status of v0.3 are in
+`docs/roadmap/ROADMAP-v0.3.md`.
