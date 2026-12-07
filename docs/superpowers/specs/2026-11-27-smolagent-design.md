@@ -1,6 +1,6 @@
 # SmolAgent — Design
 
-**Date:** 2026-11-27 (rev. 2026-11-28: built-in engine + model manager) · **Status:** approved by Warwick · **Repo:** `walladanger/smolagent`
+**Date:** 2026-11-27 (rev. 2026-11-28: built-in engine + model manager) · **Status:** approved by the owner · **Repo:** `walladanger/smolagent`
 
 ---
 
@@ -8,7 +8,7 @@
 
 A quick, simple, effective way to search ~50 car-repair PDFs by asking questions in a normal chat thread. An agent (Hugging Face **smolagents**) searches the PDFs as many times as it needs, reads the relevant pages, and answers on screen with either **diagnostic clues** or a **basic how-to guide**, showing the manual pages (including diagrams) it used.
 
-It runs its own **headless LLM engine**, a renamed copy of Ollama on its own port with its own models folder. That lets it run alongside Warwick's normal Ollama, and models are searched, pulled and selected from inside the app.
+It runs its own **headless LLM engine**, a renamed copy of Ollama on its own port with its own models folder. That lets it run alongside the owner's normal Ollama, and models are searched, pulled and selected from inside the app.
 
 Completely standalone: no code, files, data, or research from any other project.
 
@@ -48,16 +48,16 @@ Completely standalone: no code, files, data, or research from any other project.
 - Installing it needs a manual Python or dependency setup, or a separate Ollama install.
 - A multi-GB **installer file**. The engine (~1.5 GB download) and models download separately. Total disk use is expected to be several GB.
 - Answers that need fiddling with settings to get anything useful.
-- The built-in engine interferes with Warwick's normal Ollama (port, models, or process).
+- The built-in engine interferes with the owner's normal Ollama (port, models, or process).
 
 ## 5. Constraints
 
 - Target: Windows 11 x64. Per-user install, no admin needed.
 - Python **3.12** (`rapidocr-onnxruntime` requires < 3.13).
 - ONNX Runtime only for embeddings and OCR. No PyTorch.
-- Manuals are **English**, confirmed by Warwick, so the English-only embedding model is fine.
-- The repo `walladanger/smolagent` is **private**. Release downloads need Warwick signed in to GitHub.
-- The repo is created **from Warwick's PC** (the cloud workspace's GitHub login is broken).
+- Manuals are **English**, confirmed by the owner, so the English-only embedding model is fine.
+- The repo `walladanger/smolagent` is **public**. Release downloads need the owner signed in to GitHub.
+- The repo is created **from the dev PC** (the cloud workspace's GitHub login is broken).
 - **Engine source:** Ollama's official GitHub release assets `ollama-windows-amd64.zip` (1.48 GB in v0.40.9), plus `ollama-windows-amd64-rocm.zip` (245 MB) only if an AMD GPU is detected. Both are verified against the release's `sha256sum.txt`. Ollama is MIT-licensed, so renaming the exe and redistributing it is allowed. Attribution goes in `THIRD_PARTY_NOTICES.txt`.
 - GitHub release files must be < 2 GiB. The installer stays far below that because the engine isn't bundled.
 
@@ -65,12 +65,12 @@ Completely standalone: no code, files, data, or research from any other project.
 
 | Decision | Options | Picked | Why |
 |---|---|---|---|
-| Relation to other projects | reuse an existing pipeline / clean standalone | **Clean standalone** | Warwick: keep this completely separate and simple |
+| Relation to other projects | reuse an existing pipeline / clean standalone | **Clean standalone** | the owner: keep this completely separate and simple |
 | Where the LLM runs | local only / cloud only / both via settings | **Both, default local** | Free and offline day to day, with a stronger cloud model available for hard diagnoses. One `LiteLLMModel` code path covers both. |
 | Diagrams | OCR + show page image / OCR + vision captions / OCR only | **OCR + show page image** | Labels are searchable and you see the actual diagram. No hours-long captioning pass. |
-| UI | A stock smolagents `GradioUI` / B custom Gradio Blocks / C hand-built HTML | **B now, C on the roadmap** | B gives tabs and thumbnails at a third of C's work. Warwick wants HTML long-term. |
-| Local LLM | use the separately installed Ollama / built-in headless engine | **Built-in engine, External Ollama still selectable** | Warwick: self-contained, and able to run two at once |
-| Engine shipping | A download on first launch / B bundle in installer / C NVIDIA-only trimmed bundle | **A** (Warwick) | Small installer, engine updates without rebuilding. B is ~1.8 GB, close to GitHub's 2 GiB file cap. C is fragile across Ollama releases and breaks AMD. |
+| UI | A stock smolagents `GradioUI` / B custom Gradio Blocks / C hand-built HTML | **B now, C on the roadmap** | B gives tabs and thumbnails at a third of C's work. The owner wants HTML long-term. |
+| Local LLM | use the separately installed Ollama / built-in headless engine | **Built-in engine, External Ollama still selectable** | the owner: self-contained, and able to run two at once |
+| Engine shipping | A download on first launch / B bundle in installer / C NVIDIA-only trimmed bundle | **A** (the owner) | Small installer, engine updates without rebuilding. B is ~1.8 GB, close to GitHub's 2 GiB file cap. C is fragile across Ollama releases and breaks AMD. |
 | Model search | Ollama library (tools filter) + pull-by-name / also a Hugging Face GGUF search tab | **Ollama library + pull-by-name** (builder's call) | Nearly everything listed works with the agent. Many HF GGUFs lack tool-calling templates, and HF pulls have had redirect errors. |
 
 ## 7. Design
@@ -215,7 +215,7 @@ Gradio Blocks app, opened in its own window via `pywebview` (WebView2, included 
   - Cloud model id and API key.
   - Theme picker with 3–4 built-in Gradio themes, applied on restart.
   - Test connection.
-- **UI choice: option B, custom Gradio Blocks** (Warwick's pick).
+- **UI choice: option B, custom Gradio Blocks** (the owner's pick).
 - **Core API kept separate from the UI:** the UI only calls a small core API:
   - `ask(question, session)`
   - `index_folder(path)`
@@ -271,9 +271,9 @@ smolagent/
 
 ### 7.11 Repo creation and delivery
 
-- **Create the repo:** private `walladanger/smolagent`, empty, via github.com/new in the Claude desktop app's built-in browser on Warwick's PC. Warwick may need to sign in to GitHub there once.
+- **Create the repo:** public `walladanger/smolagent`, empty, via github.com/new in the Claude desktop app's built-in browser on the dev PC. The owner may need to sign in to GitHub there once.
 - **Push:** attach the repo to the cloud session with push access, then push from there.
-- **Local clone:** `D:\GitHub\smolagent`, set up at acceptance.
+- **Local clone:** `<repo root>`, set up at acceptance.
 - **First release:** tag `v0.1.0`. Actions builds the installer and attaches `SmolAgent-Setup-0.1.0.exe` to the Release.
 
 ### 7.12 Testing
@@ -290,7 +290,7 @@ smolagent/
   - the tools warning
   - search parsing against a saved copy of the real ollama.com search page
 - **Engine smoke (CI, Windows):** a real engine download, a real tiny tool model, one real answer.
-- **Acceptance on Warwick's PC:**
+- **Acceptance on the dev PC:**
   - Normal Ollama runs on 11434 while SmolAgent's engine runs on 11435, and both answer.
   - Task Manager shows `smolagent-engine.exe`.
   - 5 real questions (2 diagnosis, 2 how-to, 1 diagram lookup), each with a sensible answer and correct page images.
@@ -308,7 +308,7 @@ smolagent/
 1. **Hand-built HTML window (option C).** Replace the Gradio UI with a custom HTML/JS chat page in the pywebview window. It talks to the same core API (§7.8) through a small local HTTP or pywebview JS bridge, and adds a side pane that shows the cited page or diagram full-size next to the answer. Gradio is dropped from the bundle.
 2. **Hugging Face GGUF search tab** in the model manager: Hub search with a `gguf` filter, showing quant files and sizes, and pulling via `hf.co/{repo}:{quant}` with the tools-capability check.
 
-## 10. Builder's calls made in this doc (for Warwick to check)
+## 10. Builder's calls made in this doc (for the owner to check)
 
 - `ToolCallingAgent` over `CodeAgent`.
 - Custom Gradio Blocks UI in a pywebview window.

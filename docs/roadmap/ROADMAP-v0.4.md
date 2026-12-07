@@ -49,7 +49,7 @@ in the manual."
 
 ## Hard requirements
 
-- **R1 Two local + two cloud at the same time.** On the owner's PC (2 × RTX 3090; RTX 4070 not used by
+- **R1 Two local + two cloud at the same time.** On the owner's PC (two compute GPUs; the display GPU not used by
   choice), two local models and two cloud models run concurrently: in a council, as researcher + checkers,
   or side by side. Pass/fail in the stress test (Stage 0 onwards) and in acceptance.
 - **R2 Scales with the hardware.** Nothing counts models or GPUs in code. Every extra GPU allows another
@@ -245,7 +245,7 @@ Recommended, waiting for the owner (recommended choice first):
 - **K1 Knowledge store timing. Ruling (owner, 2026-12-01):** P1–P2 right after Stage 1; video (P3) and the
   Revline pack export (P4) after Stage 6, so video is in v0.4, not v0.5.
 - **K2 Data types. Ruling (owner, 2026-12-01):** manuals (PDF), decoded diagnostic data (CarApp / Revline pack,
-  linked live to `walladanger/obd-decode-project-vw`), YouTube how-to videos downloaded with the owner's
+  linked live to `example/diagnostic-packs`), YouTube how-to videos downloaded with the owner's
   permission and clearly attributed (e.g. a VW master mechanic), all growing fast. Revline is fed from the store.
   Clips open at the exact moment with a 3 s lead-in.
 - **B1 Check set** (answer quality; speed and load are the stress test's job, Stage 0). Two parts:
@@ -798,7 +798,7 @@ BACKENDS: `LlamaCppBackend`), `ui/*` (placement shown on model panels), `tests/t
 local models placed one per card on 6 GPUs; a model too big for one card gets split; reasons for
 queued/won't-fit; admission never over-commits VRAM across two engines; R1 on fake engines.
 
-**Done when.** On the owner's PC two local models (one per 3090) + two cloud run at once on Ollama, on
+**Done when.** On the owner's PC two local models (one per compute GPU) + two cloud run at once on Ollama, on
 llama.cpp and with one model on each engine (R1); a simulated 6-GPU inventory places 6 local + 2 cloud (R2).
 
 ## Stage 10: Model panels: one model by default, "+" to add as many as fit  [ ]
@@ -970,15 +970,15 @@ session is not a target (R5).
 6. **Speculative decoding bake-off** (owner, 2026-12-06; needs Stage 9's llama.cpp engine). A small draft
    model from the same family (same tokenizer, e.g. a 0.6–1.7B Qwen for a 27B Qwen) proposes tokens and the
    big model checks them in one pass, so output is unchanged and only speed moves. Stress-test workloads,
-   each run with the draft off and on: the single-3090 27B and the 27B split over both 3090s; draft on the
-   same card as its model vs the other 3090 (GPU only: the owner never runs a draft on CPU, 2026-12-06); a few
+   each run with the draft off and on: the 27B on one compute GPU and the 27B split over both compute GPUs; draft on the
+   same card as its model vs the other compute GPU (GPU only: the owner never runs a draft on CPU, 2026-12-06); a few
    draft lengths; VRAM left over on each card, so spare VRAM goes to the draft or to more context, never wasted. Measured: generation tokens/s, time to first
    token, the draft's acceptance rate, extra VRAM, and the same check-set answers (any change is a bug).
    It runs alongside the other GPU loads in the R1 set-up (2 local + 2 cloud) to show whether the gain holds
    when a card is shared. Result: a per-panel **Draft model** setting (Off by default) with the measured
    best pairing recorded in the model profile (Stage 8). NVIDIA Model Optimizer was reviewed for this and
    not taken (2026-12-06): its checkpoints target TensorRT/TensorRT-LLM rather than GGUF, and FP8/FP4 need
-   Ada/Blackwell, not the 3090s.
+   Ada/Blackwell, not the compute GPUs.
 
 ## Stage 13: Acceptance on the owner's PC and v0.4.0 release  [ ]
 
@@ -1046,7 +1046,7 @@ transcript quote, so the quote rule carries over unchanged.
 | 2026-12-05 | cat-1 | V4.20 | Catalogue v2 part 1, from the owner's radiator report (step card showed the rear-lid lock: the old picker matched legend item "Lock" to "lock carrier"; reproduced by `test_radiator_answer_never_shows_the_trunk` on the old code). Store schema 2 (columns added in place; `systems`, `parts`, `part_mentions`, `catalogue_flags`); rules pass `_catalogue_source` (Rep. gr. → system from `SYSTEM_SEED`, zone/side from section and page titles, header/footer noise and clean text, legends and steps tied to their own figure by position, parts by normalised name with their area) at import and by `recatalogue()` from the store at start-up; page SVGs (glyph outlines) and figure traces (vtracer, 2× enlarged so 1-px lines survive) with a viewer badge to switch trace/original past 3×; `pick_figure` (step → page → procedure → cross-reference → section → nearby → area; never another zone); search ranks the question's area first and filters by `systems`/`zones`; `catalogue` tool. vtracer added (3.2 MB). Note: `DESIGN-library-import-and-data-files.md` also plans schema 2; whichever lands second takes 3. |
 | 2026-12-05 | cat-1 | V4.20 | Final review (self-review): a step with no page of its own took the answer's first source page as its area (`own=0` now marks that page as a file hint only); lone common part words (bolt, lock…) no longer give a text an area. Rebased on build/v0.4-stage2-agentloop b943f6c. 629 tests pass; `--selftest` OK. |
 | 2026-12-05 | 10b | (this commit) | Owner, after vLLM Semantic Router v0.5: a decision model before everything (D11: CPU and RAM by default, GPU optional; auto-loads the model it picks). Stage 10b added. Built now (T10b.0, "just build"): car-system and area tags on every manual page (rules at import and once on older stores, `page_tags`), search keeps to the question's system with relaxation and a "left out" count, `system` argument on the search tool, follow-ups inherit the system, tool timeline shows it. Owner check: ask a radiator how-to on his manuals; the trunk-lid page must not appear, and the tool line should read "N hits · cooling". |
-| 2026-12-06 | 12 | (this commit) | Owner: add speculative decoding as a bake-off. Stage 9 step 1: optional draft model on `LlamaCppEngine`; Stage 12 step 6: draft off/on bake-off on the 3090s (same card, other card, CPU; draft lengths; acceptance rate; answers unchanged; under R1 load). NVIDIA Model Optimizer reviewed and not taken (TensorRT-only output, FP8/FP4 need newer GPUs). |
+| 2026-12-06 | 12 | (this commit) | Owner: add speculative decoding as a bake-off. Stage 9 step 1: optional draft model on `LlamaCppEngine`; Stage 12 step 6: draft off/on bake-off on the compute GPUs (same card, other card, CPU; draft lengths; acceptance rate; answers unchanged; under R1 load). NVIDIA Model Optimizer reviewed and not taken (TensorRT-only output, FP8/FP4 need newer GPUs). |
 | 2026-12-06 | 9 | (this commit) | Owner: move Stage 9 (llama.cpp, engine pool, placement, admission control) ahead, right after T6.2; speculative decoding bake-off tracked as T9.7. |
 | 2026-12-06 | 2 | (this commit) | Owner: Stage 2 bake-off (T2.1–T2.3) is the next project, ahead of T6.2 and Stage 9. |
 | 2026-12-06 | 12 | (this commit) | Owner: drafts run on GPU only, sharing a card with a main model; bake-off reports VRAM left over per card. |

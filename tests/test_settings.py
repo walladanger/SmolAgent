@@ -52,7 +52,7 @@ def test_patch_validates_choices_and_leaves_the_preset():
 
 def test_first_run_applies_the_preset_card(tmp_home, monkeypatch):
     core = app.Core(home=tmp_home)
-    two = [app.GpuInfo(f"GPU-{i}", "RTX 3090", 24576, 4, 8, False) for i in range(2)]
+    two = [app.GpuInfo(f"GPU-{i}", "compute GPU", 24576, 4, 8, False) for i in range(2)]
     monkeypatch.setattr(core, "_detect", lambda: two)
     core._apply_gpus()
     s = core.get_settings()

@@ -1,12 +1,12 @@
 # SmolAgent v0.3: acceptance on the target PC (roadmap Stage 15)
 
-For Warwick, on the Windows 11 PC with 2 × RTX 3090 + RTX 4070. Tick each box; anything that fails, note what
+For the owner, on the Windows 11 PC with two compute GPUs and a display GPU. Tick each box; anything that fails, note what
 you saw (a screenshot is best) and hand it back. Everything in this list has been built and tested with
 scripted models and a fake Ollama; what is left needs your GPUs, your models, GitHub and the internet.
 
 ## 0. Build
 
-- [ ] Push the branch: in `D:\GitHub\SmolAgent` run `git push origin build/v0.3`.
+- [ ] Push the branch: in `<repo root>` run `git push origin build/v0.3`.
 - [ ] Run Windows CI: GitHub → Actions → build-windows → Run workflow → branch `build/v0.3` (tick
       "engine smoke" once). Or: `gh workflow run build-windows.yml --ref build/v0.3 -R walladanger/SmolAgent`.
 - [ ] The run is green, including the new step "Headless UI smoke test".
@@ -17,7 +17,7 @@ scripted models and a fake Ollama; what is left needs your GPUs, your models, Gi
 - [ ] Install `SmolAgent-Setup-0.0.0-dev.exe` from the CI artifact over v0.2.
 - [ ] Settings → Models: your v0.2 preset shows as the matching card (A → Large + small, B → Swap,
       C → Long context), or Custom if you had changed the roles.
-- [ ] Settings → GPUs: both 3090s ticked, the 4070 unticked with "Drives a monitor".
+- [ ] Settings → GPUs: both compute GPUs ticked, the display GPU unticked with "Drives a monitor".
 - [ ] Library: your manuals are listed (pages, diagram pages, indexed date); Open shows page 1.
 - [ ] Optional, on a spare Windows user: a fresh install opens the setup wizard, downloads, indexes, and the
       first question gets an answer without opening Settings.
@@ -27,7 +27,7 @@ scripted models and a fake Ollama; what is left needs your GPUs, your models, Gi
 - [ ] Large + small: 27B Q4 on card 1, 8B Q8 on card 2.
 - [ ] Swap models: one model at a time; a diagnosis question loads the 27B Q8, a look-up swaps to the Q4.
 - [ ] Long context: 27B Q8 split over both cards, 128k context.
-- [ ] One model, one GPU: untick one 3090 first; 27B Q4 on the other.
+- [ ] One model, one GPU: untick one compute GPU first; 27B Q4 on the other.
 - [ ] Dual model consensus: Qwen 27B Q4 on one card, Inkling-2-mini on the other. If both land on the same
       card, say so: the fix is two engine instances (ruling R15 in the roadmap).
 
@@ -59,7 +59,7 @@ Ask: *"How do I replace the front brake pads?"*
 ## 5. Viewer
 
 - [ ] Zoom (wheel, buttons), pan, snap back, double-click home, pop out a figure, New window, Expand.
-- [ ] Smooth (aim: 60 fps) on the 4070's monitors.
+- [ ] Smooth (aim: 60 fps) on the display GPU's monitors.
 
 ## 6. Attachments and point-and-ask (needs a vision model: Inkling-2-mini as Thorough or as the check model)
 
@@ -73,7 +73,7 @@ Ask: *"How do I replace the front brake pads?"*
 - [ ] The line under the message box fills as the chat grows; "Context x.xk / 32k · n%" changes after each
       answer. Past 85 % the work log says the earlier turns were summarised.
 - [ ] The GPU readout under the mode button matches `nvidia-smi` (VRAM GB and %, busy column); hover shows
-      name, VRAM, load and temperature; the 4070 is not shown while unticked.
+      name, VRAM, load and temperature; the display GPU is not shown while unticked.
 
 ## 8. Release
 
