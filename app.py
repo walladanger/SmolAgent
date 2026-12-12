@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import gzip
 import hashlib
 import inspect
@@ -122,6 +123,11 @@ class Settings:
     chat_notify_sound: bool = True  # … and play a short chime
     chat_notify_after_s: int = 30
     monitor_items: list[str] = field(default_factory=lambda: list(MONITOR_DEFAULT))  # donuts in the monitor pill
+    # Settings → Library → PDF parser (Docling): auto | vlm_2b | standard | legacy (PARSER_MODES)
+    parser_mode: str = "auto"  # auto = Granite-Docling-v2-2B on a CUDA GPU, Docling Standard on CPU
+    docling_ocr: str = "auto"  # Standard pipeline OCR: auto (scanned pages only) | on | off
+    docling_model_status: str = ""  # "" (not tried) | ready | failed | unavailable: the 2B download at setup
+    docling_model_error: str = ""
 
 
 # v0.3 presets (roadmap Decision 7). need_gb: VRAM the preset needs across the ticked GPUs.
@@ -1038,8 +1044,9 @@ class Chunk:
     file: str
     page: int
     chunk_idx: int
-    kind: str  # "text" | "diagram"
+    kind: str  # "text" | "diagram" | "table" | "figure" (the last two come from Docling)
     text: str
+    meta: dict | None = None  # Docling: type, bbox, parser, heading_path, caption (stored in chunks.meta_json)
 
 
 _ocr_engine = None
@@ -1152,6 +1159,500 @@ def make_sample_pdf(path: Path) -> None:
     doc.close()
 
 
+# ===== DOCLING =====
+# Docling (IBM, MIT licence) is the document-understanding layer: it reads a manual's layout, tables, figures, captions
+# and headings, so a chunk knows whether it is a table, which page box it came from and which section it sits in.
+# It runs fully on this PC: models live in data_dir()/models/docling and every converter is built with
+# artifacts_path pointing there, so Docling raises instead of downloading anything at index time.
+#
+# Verified against docling 2.158.0 (docling-core 2.110.0):
+# * The 2B model is the VLM preset "granite_docling_v2_2b" (Hugging Face repo ibm-granite/granite-docling-v2-2b).
+#   Docling's own VLM default is the smaller "granite_docling_v2_500m"; SmolAgent always asks for the 2B explicitly.
+# * docling.utils.model_downloader.download_models() has no vlm_model= argument: the 2B is selected with
+#   with_granite_docling_v2_2b=True. It lands in <output_dir>/ibm-granite--granite-docling-v2-2b.
+# * The CLI equivalent is `docling-tools models download granite_docling_v2_2b -o <dir>` (a positional model name).
+# * VlmConvertOptions.from_preset(), VlmPipelineOptions and docling.pipeline.vlm_pipeline.VlmPipeline are as in the
+#   Docling docs; the 2B runs on Transformers >= 5.23 in bfloat16.
+# The page renders, figure crops, legends and the catalogue stay on PyMuPDF: Docling only replaces the text chunks.
+
+DOCLING_VLM_PRESET = "granite_docling_v2_2b"
+DOCLING_VLM_REPO = "ibm-granite/granite-docling-v2-2b"
+DOCLING_VLM_EST_BYTES = 4_700_000_000  # ~2.2B parameters in bf16 plus the processor files (progress estimate only)
+DOCLING_CHUNKER_VERSION = 1  # bump when docling_to_chunks() changes what it emits: the parse cache is keyed by it
+PARSER_MODES = ("auto", "vlm_2b", "standard", "legacy")
+PARSER_LABELS = {"auto": "Auto (recommended)", "vlm_2b": "Docling VLM 2B (GPU preferred)",
+                 "standard": "Docling Standard (CPU-friendly)", "legacy": "Legacy parser"}
+PARSER_IDS = {"vlm_2b": "docling_vlm_2b", "standard": "docling_standard", "legacy": "legacy"}
+DOCLING_SETUP_ITEM = "docling-2b"  # the wizard's download row for Granite-Docling-v2-2B
+DOCLING_OCR_MODES = ("auto", "on", "off")  # Standard pipeline OCR: auto = only when the PDF has image-only pages
+CHUNK_KINDS = ("text", "diagram", "table", "figure")  # what a manual's chunks can be
+
+
+class DoclingUnavailable(IngestError):
+    """Docling (or the model a mode needs) isn't installed here."""
+
+
+def docling_models_dir() -> Path:
+    """Where SmolAgent keeps Docling's models: $SMOLAGENT_DOCLING_MODELS, else data_dir()/models/docling."""
+    env = os.environ.get("SMOLAGENT_DOCLING_MODELS")
+    return Path(env) if env else data_dir() / "models" / "docling"
+
+
+@functools.lru_cache(maxsize=1)
+def docling_available() -> bool:
+    """True when the docling package can be imported (it isn't bundled in the PyInstaller build)."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("docling") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+@functools.lru_cache(maxsize=1)
+def cuda_available() -> bool:
+    """True when PyTorch is installed with CUDA and sees a GPU. Never raises (no torch = False). Cached: importing
+    torch takes seconds and the answer can't change while the app runs."""
+    import importlib.util
+
+    try:
+        if importlib.util.find_spec("torch") is None:
+            return False
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def choose_docling_mode(config_mode: str = "auto", cuda: bool | None = None, available: bool | None = None) -> str:
+    """The parser to run: an explicit setting wins; Auto picks the 2B VLM on a CUDA GPU and the Standard pipeline on
+    CPU. Without Docling installed every Docling mode resolves to the legacy parser."""
+    mode = config_mode if config_mode in PARSER_MODES else "auto"
+    if mode == "legacy":
+        return "legacy"
+    if not (docling_available() if available is None else available):
+        return "legacy"
+    if mode != "auto":
+        return mode
+    return "vlm_2b" if (cuda_available() if cuda is None else cuda) else "standard"
+
+
+def docling_model_path(models_dir: Path | None = None) -> Path:
+    return Path(models_dir or docling_models_dir()) / DOCLING_VLM_REPO.replace("/", "--")
+
+
+def docling_model_present(models_dir: Path | None = None) -> bool:
+    """The 2B model's folder holds its config and weights (a half-finished download has no weights yet)."""
+    p = docling_model_path(models_dir)
+    return (p / "config.json").is_file() and any(p.glob("*.safetensors"))
+
+
+def docling_standard_ready(models_dir: Path | None = None) -> bool:
+    """The Standard pipeline's layout model is in SmolAgent's models folder (download_models() fetches it, with
+    TableFormer and the OCR models, before the 2B). Without it Docling would go online, so SmolAgent doesn't run it."""
+    d = Path(models_dir or docling_models_dir())
+    try:
+        return any(p.is_dir() and "layout" in p.name.lower() for p in d.iterdir())
+    except OSError:
+        return False
+
+
+def ensure_docling_models(progress_callback: Callable[[int, str], None] | None = None,
+                          output_dir: Path | None = None, force: bool = False,
+                          downloader: Callable[..., Any] | None = None) -> dict:
+    """Download Granite-Docling-v2-2B (and the Standard pipeline's layout, table and OCR models) if they aren't here.
+    Returns {"status": "present" | "downloaded" | "failed" | "unavailable", "path": ..., "error": ...}. Never raises:
+    a failed download only means indexing uses the Standard pipeline. progress_callback(pct, text) is called while it
+    runs (pct is estimated from the bytes on disk, since Docling's downloader has no progress hook)."""
+    with _docling_download_lock:  # startup, the wizard and a re-index may all ask at once: one download
+        return _ensure_docling_models(progress_callback, output_dir, force, downloader)
+
+
+_docling_download_lock = threading.Lock()
+
+
+def _ensure_docling_models(progress_callback, output_dir, force, downloader) -> dict:
+    out = Path(output_dir or docling_models_dir())
+    path = docling_model_path(out)
+    say = progress_callback or (lambda pct, text: None)
+    if not force and docling_model_present(out):
+        say(100, "Docling model (2B) already downloaded")
+        return {"status": "present", "path": str(path), "error": None}
+    if downloader is None:
+        if not docling_available():
+            return {"status": "unavailable", "path": str(path),
+                    "error": "Docling isn't installed in this build; the legacy parser is used."}
+        try:
+            from docling.utils.model_downloader import download_models as downloader
+        except Exception as e:
+            return {"status": "failed", "path": str(path), "error": f"Docling's downloader can't load: {_one_line(e)}"}
+    out.mkdir(parents=True, exist_ok=True)
+    say(0, "Downloading Docling document-understanding model (2B)")
+    TELEMETRY.app("docling", f"Downloading {DOCLING_VLM_REPO} to {out}")
+    done = threading.Event()
+
+    def watch() -> None:  # progress from the bytes written so far
+        while not done.wait(1.0):
+            pct = min(99, int(_dir_bytes(path) * 100 / DOCLING_VLM_EST_BYTES)) if path.exists() else 0
+            say(pct, "Downloading Docling document-understanding model (2B)")
+
+    watcher = threading.Thread(target=watch, name="docling-download-progress", daemon=True)
+    watcher.start()
+    try:
+        downloader(output_dir=out, force=force, progress=False, with_granite_docling_v2_2b=True)
+    except Exception as e:
+        TELEMETRY.warning("docling", f"Docling model download failed: {_one_line(e)}; indexing uses the Standard "
+                                     "pipeline until it is repaired (Settings → Library → Download/repair).")
+        return {"status": "failed", "path": str(path), "error": _one_line(e)}
+    finally:
+        done.set()
+        watcher.join(timeout=2)
+    if not docling_model_present(out):
+        return {"status": "failed", "path": str(path), "error": "the download finished but the model files are missing"}
+    say(100, "Docling model (2B) downloaded")
+    TELEMETRY.app("docling", f"Docling model ready in {path}")
+    return {"status": "downloaded", "path": str(path), "error": None}
+
+
+def docling_status(s: "Settings | None" = None) -> dict:
+    """Settings → Library status line: is Docling installed, is the 2B model here, where, and the parser in use."""
+    s = s or Settings()
+    avail = docling_available()
+    cuda = cuda_available() if avail else False
+    ready = avail and docling_standard_ready()
+    active = choose_docling_mode(s.parser_mode, cuda=cuda, available=avail)
+    if active != "legacy" and not ready and not (active == "vlm_2b" and docling_model_present()):
+        active = "legacy"  # as Library.effective_parser(): no models here yet, no Docling
+    return {"installed": avail, "cuda": cuda, "model_present": docling_model_present(),
+            "model_path": str(docling_model_path()), "model_id": DOCLING_VLM_PRESET,
+            "model_status": s.docling_model_status, "model_error": s.docling_model_error,
+            "setting": s.parser_mode, "active": active, "standard_ready": ready, "labels": PARSER_LABELS}
+
+
+def pdf_precheck(pdf_path: Path, rel: str = "") -> dict:
+    """Open the PDF with PyMuPDF before handing it to Docling: clear errors for a missing, corrupt or
+    password-protected file, and the number of image-only pages (scans), which turns OCR on in Auto."""
+    import pymupdf as fitz
+
+    name = rel or Path(pdf_path).name
+    if not Path(pdf_path).is_file():
+        raise IngestError(f"{name}: file not found")
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception as e:
+        raise IngestError(f"cannot open {name}: the PDF looks damaged ({_one_line(e)})") from e
+    with doc:
+        if doc.needs_pass or doc.is_encrypted:
+            raise IngestError(f"{name} is password-protected; remove the password and index it again")
+        n = doc.page_count
+        if n == 0:
+            raise IngestError(f"{name} has no pages")
+        image_only = 0
+        for page in doc:
+            if len(page.get_text().strip()) < OCR_MIN_TEXT_CHARS and page.get_images():
+                image_only += 1
+    return {"pages": n, "image_only_pages": image_only}
+
+
+_converters: dict[tuple, Any] = {}  # built converters (they load their models once)
+_converters_lock = threading.Lock()
+
+
+def build_vlm_converter(models_dir: Path | None = None):
+    """Docling's VLM pipeline with Granite-Docling-v2-2B, reading the model from SmolAgent's models folder only."""
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import VlmConvertOptions, VlmPipelineOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+    from docling.pipeline.vlm_pipeline import VlmPipeline
+
+    opts = VlmPipelineOptions(artifacts_path=str(models_dir or docling_models_dir()))
+    opts.vlm_options = VlmConvertOptions.from_preset(DOCLING_VLM_PRESET)
+    return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_cls=VlmPipeline,
+                                                                              pipeline_options=opts)})
+
+
+def build_standard_converter(models_dir: Path | None = None, ocr: bool = False):
+    """Docling's standard PDF pipeline: layout + TableFormer (accurate mode), OCR only when asked (scans); runs on CPU."""
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    opts = PdfPipelineOptions(artifacts_path=str(models_dir or docling_models_dir()))  # never downloads at index time
+    opts.do_table_structure = True
+    opts.table_structure_options.mode = TableFormerMode.ACCURATE  # owner: accuracy first (spec tables)
+    opts.table_structure_options.do_cell_matching = True
+    opts.do_ocr = bool(ocr)
+    return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)})
+
+
+def _converter(mode: str, models_dir: Path | None, ocr: bool, factory: Callable | None):
+    if factory is not None:
+        return factory(mode, models_dir, ocr)
+    key = (mode, str(models_dir or docling_models_dir()), ocr if mode == "standard" else None)
+    with _converters_lock:
+        if key not in _converters:
+            _converters[key] = (build_vlm_converter(models_dir) if mode == "vlm_2b"
+                                else build_standard_converter(models_dir, ocr))
+        return _converters[key]
+
+
+def _is_oom(e: BaseException) -> bool:
+    text = f"{type(e).__name__}: {e}".lower()
+    return "outofmemory" in text.replace(" ", "") or "out of memory" in text
+
+
+def _is_model_missing(e: BaseException) -> bool:
+    text = str(e)  # docling 2.158: FileNotFoundError per model; RuntimeError when the folder itself is missing
+    return isinstance(e, FileNotFoundError) or "not found in artifacts_path" in text or (
+        "artifacts_path" in text and "not valid" in text)
+
+
+_docling_retry_tried = False  # docling_parse() already tried to download a missing 2B model in this run
+
+
+def docling_parse(pdf_path: Path, mode: str = "auto", models_dir: Path | None = None, ocr: str = "auto",
+                  converter_factory: Callable | None = None, ensure: Callable[[], dict] | None = None,
+                  rel: str = "") -> tuple[Any, str, list[str]]:
+    """Convert one PDF. Returns (DoclingDocument, the mode that produced it, fallback events). The 2B VLM falls back to
+    the Standard pipeline once on CUDA out-of-memory, and on a missing model after one download attempt. Raises
+    IngestError for files Docling can't read at all (the caller then uses the legacy parser)."""
+    mode = choose_docling_mode(mode)
+    if mode == "legacy":
+        raise DoclingUnavailable("Docling isn't installed; using the legacy parser")
+    name = rel or Path(pdf_path).name
+    info = pdf_precheck(Path(pdf_path), name)
+    use_ocr = ocr == "on" or (ocr == "auto" and info["image_only_pages"] > 0)
+    events: list[str] = []
+
+    def run(m: str):
+        res = _converter(m, models_dir, use_ocr, converter_factory).convert(str(pdf_path), raises_on_error=False)
+        status = str(getattr(getattr(res, "status", None), "value", getattr(res, "status", "success")))
+        if status == "failure" or getattr(res, "document", None) is None:
+            errs = "; ".join(_one_line(getattr(e, "error_message", e)) for e in getattr(res, "errors", []) or [])
+            raise IngestError(f"Docling couldn't read {name}" + (f": {errs}" if errs else ""))
+        if status == "partial_success":
+            events.append(f"{name}: Docling read only part of the file")
+        return res.document
+
+    if mode == "vlm_2b":
+        global _docling_retry_tried
+        while True:
+            try:
+                return run("vlm_2b"), "vlm_2b", events
+            except Exception as e:
+                if _is_oom(e):
+                    events.append(f"{name}: the 2B model ran out of GPU memory; retried with the Standard pipeline")
+                elif _is_model_missing(e) and not _docling_retry_tried:
+                    _docling_retry_tried = True  # once per app run, not once per manual
+                    st = (ensure or ensure_docling_models)()
+                    if st.get("status") in ("present", "downloaded"):
+                        events.append(f"{name}: the 2B model was missing and has been downloaded")
+                        with _converters_lock:  # rebuild: the old converter failed to load its model
+                            _converters.pop(("vlm_2b", str(models_dir or docling_models_dir()), None), None)
+                        continue
+                    events.append(f"{name}: the 2B model isn't downloaded ({st.get('error')}); "
+                                  "used the Standard pipeline")
+                elif _is_model_missing(e):
+                    events.append(f"{name}: the 2B model is still missing; used the Standard pipeline")
+                else:
+                    events.append(f"{name}: the 2B model failed ({_one_line(e)}); used the Standard pipeline")
+                for ev in events[-1:]:
+                    TELEMETRY.warning("docling", ev)
+                break
+    try:
+        return run("standard"), "standard", events
+    except IngestError:
+        raise
+    except Exception as e:
+        if use_ocr and ("ocr" in str(e).lower()):
+            events.append(f"{name}: OCR failed ({_one_line(e)}); read again without OCR")
+            TELEMETRY.warning("docling", events[-1])
+            use_ocr = False
+            return run("standard"), "standard", events
+        raise IngestError(f"Docling couldn't read {name}: {_one_line(e)}") from e
+
+
+def parse_pdf_with_docling(pdf_path: str, mode: str = "auto"):
+    """The DoclingDocument for a PDF (see docling_parse for the fallbacks)."""
+    return docling_parse(Path(pdf_path), mode)[0]
+
+
+def _label(item) -> str:
+    lab = getattr(item, "label", "")
+    return str(getattr(lab, "value", lab) or "").lower()
+
+
+def _prov(item, doc) -> tuple[int | None, list[float] | None]:
+    """(page number, [x0, y0, x1, y1] in PDF points from the page's top-left) from a Docling item's provenance."""
+    prov = getattr(item, "prov", None) or []
+    if not prov:
+        return None, None
+    p = prov[0]
+    page = getattr(p, "page_no", None)
+    bb = getattr(p, "bbox", None)
+    if bb is None:
+        return page, None
+    try:
+        pages = getattr(doc, "pages", None) or {}
+        size = getattr(pages.get(page), "size", None) if hasattr(pages, "get") else None
+        if size is not None and hasattr(bb, "to_top_left_origin"):
+            bb = bb.to_top_left_origin(page_height=size.height)
+        box = [float(bb.l), float(bb.t), float(bb.r), float(bb.b)]
+        return page, [round(v, 1) for v in box]
+    except Exception:
+        return page, None
+
+
+def _caption(item, doc) -> str:
+    try:
+        return str(item.caption_text(doc) or "").strip()
+    except Exception:
+        return ""
+
+
+def _table_md(item, doc) -> str:
+    for call in (lambda: item.export_to_markdown(doc=doc), lambda: item.export_to_markdown()):
+        try:
+            md = str(call() or "").strip()
+            if md:
+                return md
+        except Exception:
+            continue
+    return str(getattr(item, "text", "") or "").strip()
+
+
+def docling_to_chunks(doc, source_path: str = "", parser: str = "docling_standard", size: int = 1000,
+                      overlap: int = 150) -> list[dict]:
+    """Typed chunks from a DoclingDocument: text (paragraphs, list items, under their headings), table (Markdown with
+    its caption and section as context) and figure (caption). Each carries type, text, page, bbox (PDF points from the
+    page's top-left), source_path, parser and heading_path. Page headers and footers are left out; consecutive text
+    on one page under one heading is joined up to `size` characters."""
+    out: list[dict] = []
+    heads: list[tuple[int, str]] = []  # (level, title) of the open headings
+    buf: dict | None = None
+
+    def path() -> list[str]:
+        return [t for _lv, t in heads]
+
+    def flush() -> None:
+        nonlocal buf
+        if buf and buf["parts"]:
+            body = "\n".join(buf["parts"])
+            ctx = " > ".join(buf["heading_path"])
+            for piece in _split(body, size, overlap):
+                if piece.strip():
+                    out.append({"type": "text", "text": (f"{ctx}\n{piece}" if ctx else piece), "page": buf["page"],
+                                "bbox": buf["bbox"], "source_path": source_path, "parser": parser,
+                                "heading_path": list(buf["heading_path"])})
+        buf = None
+
+    for entry in doc.iterate_items():
+        item = entry[0] if isinstance(entry, tuple) else entry
+        label = _label(item)
+        if label in ("page_header", "page_footer", "caption"):
+            continue  # captions are read from the table or figure they belong to
+        page, bbox = _prov(item, doc)
+        text = str(getattr(item, "text", "") or "").strip()
+        if label in ("title", "section_header"):
+            flush()
+            lv = 0 if label == "title" else int(getattr(item, "level", 1) or 1)
+            while heads and heads[-1][0] >= lv:
+                heads.pop()
+            if text:
+                heads.append((lv, text))
+            continue
+        if label == "table":
+            flush()
+            md, cap = _table_md(item, doc), _caption(item, doc)
+            if cap and md.startswith(cap):  # docling-core puts the caption above the Markdown table: say it once
+                md = md[len(cap):].lstrip()
+            ctx = " > ".join(path())
+            head = "Table" + (f": {cap}" if cap else "") + (f" (section: {ctx})" if ctx else "")
+            if md or cap:
+                out.append({"type": "table", "text": f"{head}\n{md}".strip(), "page": page, "bbox": bbox,
+                            "source_path": source_path, "parser": parser, "heading_path": path(),
+                            **({"caption": cap} if cap else {})})
+            continue
+        if label in ("picture", "chart"):
+            flush()
+            cap = _caption(item, doc)
+            ctx = " > ".join(path())
+            body = cap or text
+            out.append({"type": "figure", "text": ("Figure" + (f": {body}" if body else "")
+                                                   + (f" (section: {ctx})" if ctx else "")),
+                        "page": page, "bbox": bbox, "source_path": source_path, "parser": parser,
+                        "heading_path": path(), **({"caption": cap} if cap else {})})
+            continue
+        if not text:
+            continue
+        if label == "list_item":
+            marker = str(getattr(item, "marker", "") or "-").strip() or "-"
+            text = f"{marker} {text}"
+        if buf is None or buf["page"] != page or buf["heading_path"] != path():
+            flush()
+            buf = {"page": page, "bbox": bbox, "heading_path": path(), "parts": []}
+        elif bbox and buf["bbox"]:  # grow the box to cover the joined items
+            b = buf["bbox"]
+            buf["bbox"] = [min(b[0], bbox[0]), min(b[1], bbox[1]), max(b[2], bbox[2]), max(b[3], bbox[3])]
+        buf["parts"].append(text)
+    flush()
+    return out
+
+
+def compute_cache_key(sha256: str, mode: str, model_id: str | None = None) -> str:
+    """The parse cache key: file hash + parser mode + model id + chunker version, so a mode switch never reuses
+    another mode's chunks."""
+    model = model_id if model_id is not None else (DOCLING_VLM_PRESET if mode == "vlm_2b" else "standard")
+    raw = f"{sha256}|{mode}|{model}|chunker{DOCLING_CHUNKER_VERSION}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:40]
+
+
+def load_cached_parse(cache_dir: Path, key: str) -> list[dict] | None:
+    f = Path(cache_dir) / f"{key}.json.gz"
+    try:
+        data = json.loads(gzip.decompress(f.read_bytes()).decode("utf-8"))
+        return data["chunks"] if isinstance(data, dict) and isinstance(data.get("chunks"), list) else None
+    except (OSError, ValueError, KeyError, EOFError):
+        return None
+
+
+def save_cached_parse(cache_dir: Path, key: str, chunks: list[dict], meta: dict | None = None) -> None:
+    d = Path(cache_dir)
+    with contextlib.suppress(OSError):
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f"{key}.{os.getpid()}.part"
+        tmp.write_bytes(gzip.compress(json.dumps({"chunks": chunks, **(meta or {})}).encode("utf-8")))
+        os.replace(tmp, d / f"{key}.json.gz")
+
+
+def merge_docling_chunks(rel: str, docling: list[dict], pages: list[Page]) -> list[Chunk]:
+    """Store chunks for one manual from Docling's typed chunks plus what only the legacy reader has: the OCR'd
+    diagram labels (kind "diagram", e.g. relay and fuse numbers inside wiring pictures) and the legacy text of any page
+    Docling returned nothing for (so no page goes missing from search). chunk_idx counts per page."""
+    by_page: dict[int, list[Chunk]] = {}
+    covered = set()
+    for d in docling:
+        pg = d.get("page")
+        if not isinstance(pg, int) or not d.get("text", "").strip():
+            continue
+        covered.add(pg)
+        meta = {k: d.get(k) for k in ("type", "bbox", "parser", "heading_path", "caption") if d.get(k) is not None}
+        by_page.setdefault(pg, []).append(Chunk(rel, pg, 0, d["type"] if d.get("type") in CHUNK_KINDS else "text",
+                                                d["text"], meta))
+    for p in pages:
+        for c in chunk_page(p):
+            if c.kind == "diagram" or p.page not in covered:
+                c.meta = {"type": c.kind, "parser": "legacy"}
+                by_page.setdefault(p.page, []).append(c)
+    out: list[Chunk] = []
+    for pg in sorted(by_page):
+        for i, c in enumerate(by_page[pg]):
+            c.chunk_idx = i
+            out.append(c)
+    return out
+
+
 # ===== INDEX =====
 
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
@@ -1230,6 +1731,7 @@ class Hit:
     system: str = ""  # catalogue v2: the page's system (Rep. gr.) and zone on the car
     zone: str = ""
     systems_extra: list = field(default_factory=list)  # other systems the page covers (keyword layer, T10b.0b)
+    meta: dict = field(default_factory=dict)  # Docling chunk metadata: type, bbox, parser, heading_path, caption
 
 
 @dataclass
@@ -1388,6 +1890,7 @@ class ManualImport:
     chunks: list[Chunk]
     extras: dict[int, dict]  # page -> render, figures, legend, specs, tables, steps, meta (Task 4)
     media: list[tuple]  # media rows to record: (sha, root, ext, kind, bytes, width, height)
+    parser: dict = field(default_factory=lambda: {"parser": "legacy"})  # what made the chunks (sources.meta_json)
 
 
 def toc_sections(toc: list, n_pages: int) -> list[tuple[int, int, str, int, int]]:
@@ -1424,8 +1927,11 @@ class Library:
     and readers see the last committed state while an import runs."""
 
     def __init__(self, home: Path, embedder: Embedder, folder: Path | None = None,
-                 video_folder: Path | None = None) -> None:
+                 video_folder: Path | None = None, parser_mode: str = "auto", docling_ocr: str = "auto") -> None:
         self.home = Path(home)
+        self.parser_mode = parser_mode  # Settings.parser_mode (Core keeps it in step); see choose_docling_mode()
+        self.docling_ocr = docling_ocr
+        self.docling_factory: Callable | None = None  # test seam: (mode, models_dir, ocr) -> converter
         self.home.mkdir(parents=True, exist_ok=True)
         self.store_dir = Path(folder) if folder else self.home / "library"
         check_store_location(self.store_dir)
@@ -1439,10 +1945,16 @@ class Library:
         self._sdb, self.vec = connect_store(self.store_dir / STORE_FILE)
         self._wdb: sqlite3.Connection | None = None
         self.migrated: list[str] = []  # manuals the last index run took from v0.3's index.db (no OCR, no embedding)
+        self.parse_log: list[dict] = []  # per manual of the last index run: parser, seconds, chunks by type, fallbacks
 
     @property
     def db_path(self) -> Path:
         return self.store_dir / STORE_FILE
+
+    @property
+    def docling_cache_dir(self) -> Path:
+        """Parsed Docling output, one gzip JSON per (file hash, parser mode, model, chunker version)."""
+        return self.store_dir / "docling_cache"
 
     def _writer(self) -> sqlite3.Connection:
         if self._wdb is None:
@@ -1505,7 +2017,7 @@ class Library:
     # -- indexing ---------------------------------------------------------
 
     def index_folder(self, folder: Path, progress: Callable[..., None] | None = None,
-                     fitment: "Fitment | dict | None" = None) -> IndexReport:
+                     fitment: "Fitment | dict | None" = None, force: bool = False) -> IndexReport:
         """Index new and changed PDFs under `folder` and purge the ones that are gone.
 
         progress(file, done, total) is called after each file. A callback that also accepts
@@ -1513,15 +2025,17 @@ class Library:
         where `done` counts the files already finished and page 0 means the file was just opened.
         `fitment` (make, model, model code(s), years, engine code(s), gearbox) is saved for every manual
         this run writes; without it a re-imported manual keeps the fitment it had.
+        `force` re-reads every manual even when its file is unchanged: Re-index all, after the PDF parser setting
+        changed (the Docling parse cache keeps that fast for manuals already parsed in that mode).
         Raises IngestError, leaving the store unchanged, if the folder is missing, can't be fully
         listed, or holds no PDFs while the store has some. Each manual is written in one transaction."""
         folder = Path(folder)
         if not folder.is_dir():
             raise IngestError(f"PDF folder not found: {folder}")
         with self._index_lock:  # one run at a time (startup indexing vs the Index now button)
-            return self._index(folder, progress, fitment)
+            return self._index(folder, progress, fitment, force)
 
-    def _index(self, folder: Path, progress: Callable[..., None] | None, fitment) -> IndexReport:
+    def _index(self, folder: Path, progress: Callable[..., None] | None, fitment, force: bool = False) -> IndexReport:
         on_disk = _list_pdfs(folder)
         with self._lock:
             known = {r[0]: r[1:] for r in self._db.execute(
@@ -1538,11 +2052,11 @@ class Library:
             path, old = on_disk[rel], known.get(rel)
             try:  # an unreadable file is skipped; the rest of the run goes on
                 mtime = path.stat().st_mtime
-                digest = None if old and old[1] == mtime else _sha256(path)
+                digest = None if old and old[1] == mtime and not force else _sha256(path)
             except Exception as e:
                 report.skipped.append((rel, f"{type(e).__name__}: {e}"))
                 continue
-            if old and digest in (None, old[0]):  # same content: keep mtime and path current
+            if old and digest in (None, old[0]) and not force:  # same content: keep mtime and path current
                 if (old[1], old[2]) != (mtime, str(path)):  # e.g. the folder was moved or re-lettered
                     self._write_sql("UPDATE sources SET mtime=?, origin=? WHERE key=?", (mtime, str(path), rel))
                 continue
@@ -1551,6 +2065,7 @@ class Library:
         total = len(todo)
         old = _open_v03_index(self.home / "index.db")  # v0.3's index: its OCR text and embeddings are reused
         self.migrated = []
+        self.parse_log = []
         try:
             for done, (rel, path, digest, mtime, existed) in enumerate(todo):
                 on_page = None
@@ -1559,12 +2074,13 @@ class Library:
                         pages_cb(rel, done, total, page, pages)
                 try:
                     reuse = _v03_rows(old, rel, digest) if old is not None else None
-                    if reuse is not None:  # same PDF as v0.3 indexed: no OCR, no embedding
-                        imp = self._read_manual(path, rel, on_page, pages=reuse[0])
-                        imp.chunks, embs = reuse[1], reuse[2]
-                    else:
-                        imp = self._read_manual(path, rel, on_page)
+                    if reuse is not None and self.effective_parser() == "legacy":
+                        imp = self._read_manual(path, rel, on_page, pages=reuse[0], digest=digest)
+                        imp.chunks, embs = reuse[1], reuse[2]  # same PDF as v0.3 indexed: no OCR, no embedding
+                    else:  # Docling: v0.3's OCR'd pages are still reused, the chunks are new
+                        imp = self._read_manual(path, rel, on_page, pages=reuse[0] if reuse else None, digest=digest)
                         embs = self.embedder.embed_docs([c.text for c in imp.chunks])
+                        reuse = None
                     self._write_manual(rel, path, digest, mtime, imp, embs, fitment)
                 except Exception as e:  # one bad file must not stop the run (KeyboardInterrupt still propagates)
                     msg = str(e) if isinstance(e, IngestError) else f"{type(e).__name__}: {e}"
@@ -1607,7 +2123,7 @@ class Library:
             self._writer().execute(sql, args)
 
     def _read_manual(self, path: Path, rel: str, on_page: Callable | None,
-                     pages: list[Page] | None = None) -> ManualImport:
+                     pages: list[Page] | None = None, digest: str | None = None) -> ManualImport:
         """Read one PDF: page text + OCR (extract_pages, unless `pages` already holds them), bookmarks, printed
         labels and the per-page extras. Media files are written as they are made (content-addressed, so a failed
         import leaves only unused files); their rows are recorded with the rest in the write transaction."""
@@ -1648,8 +2164,63 @@ class Library:
             except Exception:
                 toc = []
             sections = toc_sections(toc, len(pages))
-        chunks = [c for p in pages for c in chunk_page(p)]
-        return ManualImport(pages, labels, sections, chunks, extras, media_rows)
+        chunks, parsed = self._manual_chunks(path, rel, pages, digest)
+        imp = ManualImport(pages, labels, sections, chunks, extras, media_rows)
+        imp.parser = parsed
+        return imp
+
+    def effective_parser(self) -> str:
+        """The parser this library runs now: choose_docling_mode(), except that Docling Standard needs its models in
+        SmolAgent's models folder (it would otherwise go online), so without them the legacy parser is used."""
+        mode = choose_docling_mode(self.parser_mode)
+        if self.docling_factory is not None or mode == "legacy" or docling_standard_ready():
+            return mode
+        return mode if mode == "vlm_2b" and docling_model_present() else "legacy"  # nothing downloaded yet
+
+    def _manual_chunks(self, path: Path, rel: str, pages: list[Page], digest: str | None) -> tuple[list[Chunk], dict]:
+        """The manual's chunks from the parser in use (Settings → PDF parser), and what produced them. Docling output
+        is cached by file hash + mode + model; any Docling failure falls back to the legacy chunks with a warning, so
+        a manual is never left out of the library."""
+        t0 = time.perf_counter()
+        mode = self.effective_parser()
+        legacy = [c for p in pages for c in chunk_page(p)]
+        info: dict = {"parser": "legacy", "setting": self.parser_mode, "fallbacks": []}
+        if mode == "legacy" and choose_docling_mode(self.parser_mode) != "legacy":
+            info["fallbacks"].append(f"{rel}: Docling's models aren't downloaded yet (Library → PDF parser → "
+                                     "Download/repair); used the legacy parser")
+        if mode != "legacy":
+            sha = digest or _sha256(path)
+            used = mode
+            dicts = load_cached_parse(self.docling_cache_dir, compute_cache_key(sha, mode))
+            cached = dicts is not None  # a 2B run that fell back is cached as Standard, so the next run tries the 2B again
+            if dicts is None:
+                try:
+                    doc, used, events = docling_parse(path, mode, ocr=self.docling_ocr,
+                                                      converter_factory=self.docling_factory, rel=rel)
+                    dicts = docling_to_chunks(doc, str(path), PARSER_IDS[used])
+                    info["fallbacks"] += events
+                    save_cached_parse(self.docling_cache_dir, compute_cache_key(sha, used), dicts,
+                                      {"file": rel, "mode": used, "requested": mode})
+                except Exception as e:  # corrupt, password-protected, Docling missing or broken: keep the manual
+                    msg = f"{rel}: Docling failed ({_one_line(e)}); used the legacy parser"
+                    info["fallbacks"].append(msg)
+                    TELEMETRY.warning("docling", msg)
+            if dicts is not None:
+                chunks = merge_docling_chunks(rel, dicts, pages)
+                info.update(parser=PARSER_IDS[used], cached=cached,
+                            model=DOCLING_VLM_PRESET if used == "vlm_2b" else "docling-standard")
+            else:
+                chunks = legacy
+        else:
+            chunks = legacy
+        counts: dict[str, int] = {}
+        for c in chunks:
+            counts[c.kind] = counts.get(c.kind, 0) + 1
+        info.update(seconds=round(time.perf_counter() - t0, 2), chunks=counts)
+        self.parse_log.append({"file": rel, **info})
+        TELEMETRY.app("docling", f"{rel}: {info['parser']} in {info['seconds']} s, chunks {counts}"
+                      + (" (cached)" if info.get("cached") else ""), lvl="detail", **info)
+        return chunks, info
 
     def _page_extras(self, pdf_page, page: Page, media_rows: list[tuple]) -> dict:
         """Per-page data made at import so no PDF is opened at question time."""
@@ -1686,8 +2257,9 @@ class Library:
         for j, c in enumerate(chunks):
             emb = embs[j].astype(np.float32).tobytes()  # IndexError when the embedder returned too few vectors
             cid = conn.execute(
-                "INSERT INTO chunks(source_id, kind, page, section_id, chunk_idx, text, emb) VALUES(?,?,?,?,?,?,?)",
-                (sid, c.kind, c.page, section_ids[j], c.chunk_idx, c.text, emb)).lastrowid
+                "INSERT INTO chunks(source_id, kind, page, section_id, chunk_idx, text, emb, meta_json) "
+                "VALUES(?,?,?,?,?,?,?,?)", (sid, c.kind, c.page, section_ids[j], c.chunk_idx, c.text, emb,
+                                            json.dumps(c.meta) if c.meta else None)).lastrowid
             if with_vec:
                 conn.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES(?,?)", (cid, emb))
             for code, kind in extract_codes(c.text):
@@ -1699,6 +2271,7 @@ class Library:
         conn = self._writer()
         now = datetime.now(timezone.utc).isoformat()
         rows = fitment_rows(fitment)
+        parser_json = json.dumps({k: v for k, v in imp.parser.items() if k in ("parser", "model", "setting")})
         with self._write_lock:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1707,13 +2280,14 @@ class Library:
                     sid = r[0]
                     self._clear_source(conn, sid, fitments=fitment is not None)
                     conn.execute("UPDATE sources SET title=?, origin=?, sha256=?, mtime=?, pages=?, indexed_at=?, "
-                                 "status='ok' WHERE id=?", (Path(rel).stem, str(path), digest, mtime,
-                                                            len(imp.pages), now, sid))
+                                 "status='ok', meta_json=? WHERE id=?", (Path(rel).stem, str(path), digest, mtime,
+                                                                         len(imp.pages), now, parser_json, sid))
                 else:
                     sid = conn.execute(
                         "INSERT INTO sources(kind, key, title, tier, origin, sha256, mtime, pages, added_at, "
-                        "indexed_at) VALUES('manual',?,?,'manual',?,?,?,?,?,?)",
-                        (rel, Path(rel).stem, str(path), digest, mtime, len(imp.pages), now, now)).lastrowid
+                        "indexed_at, meta_json) VALUES('manual',?,?,'manual',?,?,?,?,?,?,?)",
+                        (rel, Path(rel).stem, str(path), digest, mtime, len(imp.pages), now, now,
+                         parser_json)).lastrowid
                 conn.executemany("INSERT OR IGNORE INTO media(sha256, root, ext, mime, kind, bytes, width, height, "
                                  "added_at) VALUES(?,?,?,?,?,?,?,?,?)",
                                  [(sha, root, ext, _MIME.get(ext, "application/octet-stream"), kind, size, w, h, now)
@@ -2129,7 +2703,8 @@ class Library:
                 part = ids[i:i + 500]
                 for r in self._sdb.execute(
                         "SELECT c.id, c.source_id, c.page, c.kind, c.text, c.segment_id, s.key, s.title, s.tier, "
-                        "o.name, c.ref, p.system, p.zone, p.systems_extra FROM chunks c JOIN sources s ON s.id=c.source_id "
+                        "o.name, c.ref, p.system, p.zone, p.systems_extra, c.meta_json FROM chunks c "
+                        "JOIN sources s ON s.id=c.source_id "
                         "LEFT JOIN owners o ON o.id=s.owner_id LEFT JOIN pages p ON p.source_id=c.source_id AND "
                         f"p.page=c.page WHERE c.id IN ({','.join('?' * len(part))}) AND s.status='ok'", part):
                     rows[r[0]] = r
@@ -2176,7 +2751,7 @@ class Library:
                 ranked.sort(key=lambda rs: 1 if rs[0][12] and rs[0][12] not in want else 0)
         hits = []
         for rank, (r, sc) in enumerate(ranked[:k], 1):
-            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref, system, zone, extra = r
+            _cid, sid, page, kind, text, seg, key, title, tier, owner, ref, system, zone, extra, meta = r
             if page is not None:
                 ev, cite = f"pg:{sid}:{page}", f"({key}, p.{page})"
             elif ref:
@@ -2186,7 +2761,8 @@ class Library:
             hits.append(Hit(rank, key, page, kind, " ".join(text.split())[:SNIPPET_CHARS], sc,
                             evidence_id=ev, source_title=title or key, tier=tier, owner=owner or "",
                             attribution=f"{owner}" if owner else "", citation=cite, system=system or "",
-                            zone=zone or "", systems_extra=json.loads(extra or "[]")))
+                            zone=zone or "", systems_extra=json.loads(extra or "[]"),
+                            meta=json.loads(meta) if meta else {}))
         return hits
 
     # -- lookups ----------------------------------------------------------
@@ -2441,6 +3017,12 @@ class Library:
                 "chunks": q("SELECT COUNT(*) FROM chunks"),
                 "ocr_pages": q("SELECT COUNT(*) FROM pages WHERE diagram_text<>''"),
                 "last_indexed": q("SELECT MAX(indexed_at) FROM sources WHERE kind='manual'"),
+                "parsers": dict(self._db.execute(
+                    "SELECT COALESCE(json_extract(meta_json, '$.parser'), 'legacy'), COUNT(*) FROM sources "
+                    "WHERE kind='manual' GROUP BY 1").fetchall()),
+                "chunk_kinds": dict(self._db.execute(
+                    "SELECT c.kind, COUNT(*) FROM chunks c JOIN sources s ON s.id=c.source_id "
+                    "WHERE s.kind='manual' GROUP BY c.kind").fetchall()),
             }
 
 
@@ -2571,7 +3153,8 @@ CREATE TABLE IF NOT EXISTS steps(
 CREATE TABLE IF NOT EXISTS chunks(
     id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
     kind TEXT NOT NULL, page INTEGER, segment_id INTEGER, section_id INTEGER, chunk_idx INTEGER NOT NULL DEFAULT 0,
-    text TEXT NOT NULL, emb BLOB, ref TEXT);  -- ref: the evidence id of a chunk that isn't a page (dtc:VAG:P0300)
+    text TEXT NOT NULL, emb BLOB, ref TEXT,  -- ref: the evidence id of a chunk that isn't a page (dtc:VAG:P0300)
+    meta_json TEXT);  -- Docling: {"type", "bbox", "parser", "heading_path", "caption"}; NULL for older chunks
 CREATE INDEX IF NOT EXISTS chunks_source ON chunks(source_id, page);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     text, content='chunks', content_rowid='id', tokenize="unicode61 remove_diacritics 2");
@@ -2792,6 +3375,7 @@ def open_store(path: Path) -> sqlite3.Connection:
         conn.executescript(_STORE_SCHEMA)
         if "ref" not in {r[1] for r in conn.execute("PRAGMA table_info(chunks)")}:  # a store made before P2
             conn.execute("ALTER TABLE chunks ADD COLUMN ref TEXT")
+        _add_columns(conn, "chunks", {"meta_json": "TEXT"})  # Docling chunk metadata (type, bbox, heading path)
         got = dict(conn.execute("SELECT key, value FROM meta").fetchall())
         version = int(got.get("schema_version") or STORE_SCHEMA_VERSION)
         if version > STORE_SCHEMA_VERSION:
@@ -3854,9 +4438,9 @@ def _match_area(h, zones: set[str], systems: set[str], also: set[str] = frozense
 
 class SearchManualsTool(Tool):
     name = "search_manuals"
-    description = ("Search the user's repair manuals. Returns numbered hits as: [n] (File.pdf, p.N) [text|diagram] "
-                   "[source tier · evidence id] [system · zone] snippet. Cite pages exactly as written there: "
-                   "(File.pdf, p.N). Results keep to the area of the car the search words (or the question) are "
+    description = ("Search the user's repair manuals. Returns numbered hits as: [n] (File.pdf, p.N) [text|diagram|table|figure] "
+                   "[source tier · evidence id] [system · zone] [§ section] snippet. A table hit holds the table as "
+                   "Markdown with its caption. Cite pages exactly as written there: (File.pdf, p.N). Results keep to the area of the car the search words (or the question) are "
                    "about; the last line says which and how many pages from other areas were left out. For a job "
                    'step in another area, name it in the query or pass zone (e.g. "front" for the lock carrier on a '
                    'radiator job); zone="all" shows every area.')
@@ -3942,8 +4526,12 @@ class SearchManualsTool(Tool):
                 parts.append("also " + ", ".join(extra))
             return f" [{' · '.join(parts)}]" if parts else ""
 
+        def where_tag(h) -> str:  # Docling: the section a chunk sits in, so a table or figure can be cited by it
+            hp = (getattr(h, "meta", None) or {}).get("heading_path") or []
+            return f" [§ {' > '.join(hp[-3:])}]" if hp else ""
+
         lines = [f"[{h.rank}] {h.citation or f'({h.file}, p.{h.page})'} [{h.kind}] [{h.tier} · {h.evidence_id}]"
-                 + area_tag(h) + f" {h.snippet}" for h in hits]
+                 + area_tag(h) + where_tag(h) + f" {h.snippet}" for h in hits]
         wanted = ", ".join(sorted(systems) + [zone_label(z) for z in sorted(zones)])
         if relaxed:
             lines.append(f"(Nothing matched in {wanted}, so every area of the car is shown.)")
@@ -7742,7 +8330,7 @@ def find_figure(library: "Library", file: str, part: str, near: int | None = Non
         return None
     n = library.page_counts()[file]
     pages: list[int] = [p for p in range(near, max(0, near - 8), -1) if 1 <= p <= n] if near else []
-    for h in library.search(part, k=16, **({"kinds": ["text", "diagram"]} if isinstance(library, Library) else {})):
+    for h in library.search(part, k=16, **({"kinds": list(CHUNK_KINDS)} if isinstance(library, Library) else {})):
         if h.file == file and h.page not in pages:
             pages.append(h.page)
     code_re = re.compile(r"\b(?=[A-Z0-9-]*\d)(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{1,5}(?:-[A-Z0-9]{1,4})?\b")
@@ -9602,12 +10190,16 @@ class Core:
         video = Path(s.video_folder) if s.video_folder else None
         if s.library_folder:
             try:
-                return Library(self.home, embedder, folder=Path(s.library_folder), video_folder=video)
+                return Library(self.home, embedder, folder=Path(s.library_folder), video_folder=video,
+                               **self._parser_kw())
             except (StoreLocationError, OSError, sqlite3.Error) as e:
                 self.library_notice = (f"Couldn't open the library at {s.library_folder} ({_one_line(e)}); "
                                        "using the default folder.")
                 TELEMETRY.app("library", self.library_notice, lvl="warning")
-        return Library(self.home, embedder, video_folder=video)
+        return Library(self.home, embedder, video_folder=video, **self._parser_kw())
+
+    def _parser_kw(self) -> dict:
+        return {"parser_mode": self.settings.parser_mode, "docling_ocr": self.settings.docling_ocr}
 
     def library_info(self) -> dict:
         """The store's folder, database size and what it holds (Library screen)."""
@@ -9699,11 +10291,11 @@ class Core:
         video = Path(self.settings.video_folder) if self.settings.video_folder else None
         try:
             if (new / STORE_FILE).exists():
-                lib = Library(self.home, old.embedder, folder=new, video_folder=video)
+                lib = Library(self.home, old.embedder, folder=new, video_folder=video, **self._parser_kw())
             else:
                 before = old.stats()
                 old.backup(new)
-                lib = Library(self.home, old.embedder, folder=new, video_folder=video)
+                lib = Library(self.home, old.embedder, folder=new, video_folder=video, **self._parser_kw())
                 after = lib.stats()
                 if {k: after[k] for k in ("files", "pages", "chunks")} != {k: before[k] for k in ("files", "pages", "chunks")}:
                     lib.close()
@@ -9744,6 +10336,7 @@ class Core:
                 save_settings(s)
                 self.settings = s
                 self.engine.settings = s
+                self.library.parser_mode, self.library.docling_ocr = s.parser_mode, s.docling_ocr
                 self._role_models.clear()
                 changed = {f.name: [getattr(old, f.name), getattr(s, f.name)] for f in fields(Settings)
                            if getattr(old, f.name) != getattr(s, f.name)}
@@ -10126,8 +10719,10 @@ class Core:
         return Status(True, " · ".join([label, *parts]))
 
     # ---- library ----
-    def index_folder(self, folder: str, progress: Callable[[str, int, int], None] | None = None) -> IndexReport:
-        TELEMETRY.app("index", f"Indexing {folder}")
+    def index_folder(self, folder: str, progress: Callable[[str, int, int], None] | None = None,
+                     force: bool = False) -> IndexReport:
+        TELEMETRY.app("index", f"{'Re-indexing all manuals in' if force else 'Indexing'} {folder} with the "
+                      f"{PARSER_LABELS[choose_docling_mode(self.settings.parser_mode)]} parser")
         pages = progress is not None and _wants_pages(progress)
         last = [""]
 
@@ -10142,15 +10737,32 @@ class Core:
 
         t0 = time.perf_counter()
         try:
-            r = self.library.index_folder(Path(folder), prog if (progress or TELEMETRY.on("app", "detail")) else None)
+            r = self.library.index_folder(Path(folder), prog if (progress or TELEMETRY.on("app", "detail")) else None,
+                                          force=force)
         except Exception as e:
             TELEMETRY.error("index", f"Indexing failed: {_one_line(e)}", e, folder=folder)
             raise
         TELEMETRY.app("index", f"Indexing done in {time.perf_counter() - t0:.1f} s: {len(r.added)} added, "
                       f"{len(r.updated)} updated, {len(r.removed)} removed, {len(r.skipped)} skipped",
                       added=r.added, updated=r.updated, removed=r.removed, skipped=r.skipped,
-                      no_text_pages=len(r.no_text_pages), migrated_from_v03=list(self.library.migrated))
+                      no_text_pages=len(r.no_text_pages), migrated_from_v03=list(self.library.migrated),
+                      parsers=list(self.library.parse_log))
         return r
+
+    def docling_status(self) -> dict:
+        return docling_status(self.get_settings())
+
+    def ensure_docling(self, progress: Callable[[int, str], None] | None = None) -> dict:
+        """Download (or repair) Granite-Docling-v2-2B and record the outcome in the settings. Never raises: on failure
+        indexing goes on with Docling Standard (Auto on a GPU falls back per manual)."""
+        st = ensure_docling_models(progress)
+        status = {"present": "ready", "downloaded": "ready"}.get(st["status"], st["status"])
+        self.update_settings(lambda s: replace(s, docling_model_status=status,
+                                               docling_model_error=st.get("error") or ""))
+        if status != "ready":
+            TELEMETRY.warning("docling", f"Docling model not ready ({st.get('error')}); indexing uses Docling "
+                                         "Standard (or the legacy parser without Docling) until it is downloaded")
+        return st
 
     def library_stats(self) -> dict:
         return self.library.stats()
@@ -10431,7 +11043,7 @@ class Core:
         if len(_tokens(q)) < 2:
             return []
         out = []
-        for h in self.library.search(q, k=12, kinds=["text", "diagram"]):
+        for h in self.library.search(q, k=12, kinds=list(CHUNK_KINDS)):
             if len(out) >= n:
                 break
             if any(o[0] == h.file and o[1] == h.page for o in out):
@@ -13262,8 +13874,8 @@ TOKEN_HEADER = "X-SmolAgent-Token"
 def _settable() -> dict[str, type]:
     out: dict[str, type] = {}
     for f in fields(Settings):
-        if f.name in ("config_version", "gpus_known", "roles_set", "logs_folder",
-                      "chats_folder"):  # these two move files: /api/logs/location, /api/chats/location
+        if f.name in ("config_version", "gpus_known", "roles_set", "logs_folder", "docling_model_status",
+                      "docling_model_error", "chats_folder"):  # these two move files: /api/logs/location, /api/chats/location
             continue
         default = getattr(Settings(), f.name)
         out[f.name] = type(default) if default is not None else list
@@ -13291,6 +13903,7 @@ def state_dict(core: "Core", with_status: bool = True) -> dict:
                    "running": core.engine.running(), "url": core.engine.url if core.engine.running() else None,
                    "job": core.engine_job(), "models_dir": str(core.engine.models_dir())},
         "load_times": dict(core.load_times),
+        "docling": core.docling_status(),  # Library → PDF parser: installed, CUDA, 2B model, parser in use
     }
     if with_status:
         st = core.status()
@@ -13399,7 +14012,8 @@ _CHOICES = {"provider": ("engine", "ollama"), "kv_cache": ("f16", "q8_0"),
             "log_level_app": LOG_LEVELS, "log_level_models": LOG_LEVELS,
             "chat_mode_default": ("auto", "quick", "thorough"), "chat_cards": CARDS_MODES,
             "chat_thinking_view": ("compact", "expanded", "hidden"), "chat_activity_view": ("compact", "expanded", "hidden"),
-            "chat_text_size": ("small", "normal", "large"), "chat_density": ("roomy", "compact")}
+            "chat_text_size": ("small", "normal", "large"), "chat_density": ("roomy", "compact"),
+            "parser_mode": PARSER_MODES, "docling_ocr": DOCLING_OCR_MODES}
 
 
 class ChatRun:
@@ -14222,6 +14836,7 @@ class Server:
         self.engine_task: dict = {}  # {action, text, pct, error, finished}
         self.index_task: dict = {}  # {folder, text, pct, report, error, finished}
         self.setup_task: dict = {}  # {items: [{name, pct, status, error}], finished, error}
+        self.docling_task: dict = {}  # Download/repair Docling model: {pct, text, status, error, finished}
         self.pick_folder: Callable[[], str | None] | None = None  # set by main(): the Windows folder picker
         self.save_file: Callable[[str, str], str | None] | None = None  # set by main(): Save As (folder, name)
         self.notify: Callable[[], None] | None = None  # set by main(): flash the taskbar button (answer ready)
@@ -14229,7 +14844,8 @@ class Server:
         TELEMETRY.add_secret(self.token)
 
     # ---- Library and first-run setup (roadmap Stage 13) ----
-    def start_index(self, folder: str) -> str | None:
+    def start_index(self, folder: str, force: bool = False) -> str | None:
+        """Index the folder in the background; `force` re-reads every manual (Re-index all, after a parser change)."""
         folder = folder.strip().strip('"')
         if not folder or not Path(folder).is_dir():
             return "That folder doesn't exist. Pick the folder that holds your PDF manuals."
@@ -14248,7 +14864,7 @@ class Server:
 
         def run() -> None:
             try:
-                r = self.core.index_folder(folder, progress)
+                r = self.core.index_folder(folder, progress, force=force)
                 task["report"] = {"added": r.added, "updated": r.updated, "removed": r.removed,
                                   "skipped": [list(x) for x in r.skipped], "no_text_pages": len(r.no_text_pages)}
                 n = len(r.added) + len(r.updated)
@@ -14275,6 +14891,8 @@ class Server:
         want = list(dict.fromkeys(m for m in want if m))
         items = ([{"name": "engine", "pct": 0, "status": "waiting", "error": None}]
                  if s.provider == "engine" else []) + [{"name": m, "pct": 0, "status": "waiting", "error": None} for m in want]
+        if docling_available():  # the 2B is downloaded even on a CPU-only PC: it is the default for a later GPU
+            items.append({"name": DOCLING_SETUP_ITEM, "pct": 0, "status": "waiting", "error": None})
         task = {"items": items, "finished": False, "error": None}
         self.setup_task = task
 
@@ -14300,7 +14918,7 @@ class Server:
                 models = self.core.models()
                 have = {m.name for m in models.installed()}
                 for it in items:
-                    if it["name"] == "engine":
+                    if it["name"] in ("engine", DOCLING_SETUP_ITEM):
                         continue
                     if it["name"] in have or _tagged(it["name"]) in have:
                         it.update(pct=100, status="already downloaded")
@@ -14317,9 +14935,48 @@ class Server:
             except Exception as e:
                 task["error"] = _one_line(e)
             finally:
-                task["finished"] = True
+                try:  # after the local engine: never blocks the app, a failure only means Docling Standard
+                    for it in items:
+                        if it["name"] == DOCLING_SETUP_ITEM:
+                            self._docling_item(it)
+                finally:
+                    task["finished"] = True
 
         threading.Thread(target=run, name="setup-download", daemon=True).start()
+        return None
+
+    def _docling_item(self, it: dict) -> dict:
+        """Download the Docling 2B model into the progress row `it` ({pct, status, error})."""
+        it["status"] = "downloading"
+
+        def prog(pct: int, text: str) -> None:  # text: "Downloading Docling document-understanding model (2B)"
+            it.update(pct=max(it.get("pct") or 0, int(pct)), status="downloading" if pct < 100 else "downloaded",
+                      text=text)
+        st = self.core.ensure_docling(prog)
+        if st["status"] in ("present", "downloaded"):
+            it.update(pct=100, status="already downloaded" if st["status"] == "present" else "downloaded")
+        else:
+            it.update(status="failed", error=f"{st.get('error')} (SmolAgent uses Docling Standard)")
+        return st
+
+    def start_docling_download(self) -> str | None:
+        """Settings → Library: Download/repair Docling model, in the background."""
+        if self.docling_task and not self.docling_task.get("finished"):
+            return "The Docling model download is already running."
+        if not docling_available():
+            return "Docling isn't installed in this build (use Start SmolAgent.bat), so the legacy parser is used."
+        task = {"name": DOCLING_SETUP_ITEM, "pct": 0, "status": "starting", "error": None, "finished": False}
+        self.docling_task = task
+
+        def run() -> None:
+            try:
+                self._docling_item(task)
+            except Exception as e:
+                task.update(status="failed", error=_one_line(e))
+            finally:
+                task["finished"] = True
+
+        threading.Thread(target=run, name="docling-download", daemon=True).start()
         return None
 
     # ---- background work for Settings (roadmap Stage 8) ----
@@ -14665,7 +15322,7 @@ class Server:
                     if url.path == "/api/state":
                         return self._json({**state_dict(server.core), "engine_task": server.engine_task,
                                            "pulls": server.pulls, "index_task": server.index_task,
-                                           "setup_task": server.setup_task})
+                                           "setup_task": server.setup_task, "docling_task": server.docling_task})
                     if url.path == "/api/library":
                         return self._json({"folder": server.core.get_settings().pdf_folder,
                                            "manuals": server.core.library.manuals(),
@@ -14987,8 +15644,9 @@ class Server:
                                 TELEMETRY.app("ui", str(ev["action"])[:200], where=str(ev.get("where") or "")[:80])
                         return self._json({"ok": True})
                     return self._json({"error": "not found"}, 404)
-                if url.path == "/api/library/index":
-                    err = server.start_index(str(body.get("folder") or server.core.get_settings().pdf_folder or ""))
+                if url.path in ("/api/library/index", "/api/library/reindex"):  # reindex: every manual again
+                    err = server.start_index(str(body.get("folder") or server.core.get_settings().pdf_folder or ""),
+                                             force=url.path.endswith("reindex"))
                     return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
                 if url.path == "/api/pack/check":  # save the source (if sent), then check it in the background
                     patch = {k: body[k] for k in ("pack_source_kind", "pack_source") if k in body}
@@ -15021,6 +15679,9 @@ class Server:
                     if server.pick_folder is None:
                         return self._json({"error": "no folder picker here: type the folder path"}, 501)
                     return self._json({"folder": server.pick_folder()})
+                if url.path == "/api/docling/download":  # Settings → Library: Download/repair Docling model
+                    err = server.start_docling_download()
+                    return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
                 if url.path == "/api/setup/download":
                     err = server.start_setup_download()
                     return self._json({"error": err} if err else {"started": True}, 409 if err else 200)
@@ -15509,6 +16170,19 @@ def _selftest_body() -> None:
     _log_result(log, "selftest step cloud-imports OK")
     _server_roundtrip()
     _log_result(log, "selftest step server-roundtrip OK")
+    _log_result(log, "selftest step docling OK (" + _docling_selftest() + ")")
+
+
+def _docling_selftest() -> str:
+    """The PDF parser layer: what is installed and in use on this PC. With Docling installed, both converters build
+    from the presets this version verified (granite_docling_v2_2b); nothing is downloaded or converted."""
+    st = docling_status(load_settings())
+    if st["installed"]:
+        build_standard_converter(docling_models_dir())
+        build_vlm_converter(docling_models_dir())
+    return (f"docling {'installed' if st['installed'] else 'not installed: legacy parser'}, "
+            f"2B model {'present' if st['model_present'] else 'not downloaded'}, CUDA {st['cuda']}, "
+            f"parser {st['active']}")
 
 
 def _server_roundtrip() -> None:
@@ -15672,6 +16346,10 @@ def _background_startup(core: Core, index: Callable[[str], object]) -> None:
     if s.pdf_folder and Path(s.pdf_folder).is_dir():
         index(s.pdf_folder)
     threading.Thread(target=warm_job, name="warm-up", daemon=True).start()  # after the index task started
+    if docling_available() and not s.docling_model_status and not docling_model_present():
+        # first launch: fetch Granite-Docling-v2-2B in the background (even on CPU: it is the default for a later GPU).
+        # A failure is recorded and logged; the app and indexing go on with Docling Standard.
+        threading.Thread(target=core.ensure_docling, name="docling-download", daemon=True).start()
     core.start_pack_check()  # the diagnostic pack's live link: imports only when the pack changed
 
 

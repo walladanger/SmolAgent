@@ -49,6 +49,11 @@ if exist ".venv\requirements.installed" (
 if defined NEED (
   echo Installing the app's packages ^(first run or after an update; this takes a few minutes^)...
   "%VPY%" -m pip install --upgrade pip >>"%LOG%" 2>&1
+  rem Docling's 2B document model needs PyTorch with CUDA; plain pip gives the CPU-only build on Windows
+  nvidia-smi >nul 2>&1 && (
+    echo NVIDIA GPU found: installing PyTorch with CUDA for the Docling 2B model...
+    "%VPY%" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128 >>"%LOG%" 2>&1
+  )
   "%VPY%" -m pip install -r requirements.txt >>"%LOG%" 2>&1
   if errorlevel 1 (
     echo Package install failed. See launcher.log.
