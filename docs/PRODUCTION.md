@@ -193,7 +193,7 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 - [ ] T13.1 `docs/ACCEPTANCE-v0.4.md` written; owner acceptance; release (owner creates `v0.4.0`; PR to `main` only when he says)
 
 ### Docling PDF parser (owner request 2026-12-12, outside the stage order)
-- [w] TD.1 Docling as the PDF parser with Granite-Docling-v2-2B as the default VLM: setup download, Auto/VLM/Standard/Legacy setting, typed chunks with `chunks.meta_json`, parse cache, fallbacks, Re-index all (branch `claude/docling-granite-2b`, PR into `build/v0.4-stage2-agentloop`, 2026-12-12) → [w] owner: first launch from `Start SmolAgent.bat` on the GPU PC (2B download), Re-index all, ask for a torque table
+- [x] TD.1 Docling as the PDF parser with Granite-Docling-v2-2B as the default VLM: setup download, Auto/VLM/Standard/Legacy setting, typed chunks with `chunks.meta_json`, parse cache, fallbacks, Re-index all (done: PR #12 merged as c77c846, 2026-12-12) → [w] owner: first launch from `Start SmolAgent.bat` on the GPU PC (2B download), Re-index all, ask for a torque table
 
 ### Deferred by the owner (do not start unasked)
 - [ ] D-1 Donut glow (removed 2026-12-04, "we'll come back to another time")
