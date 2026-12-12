@@ -30,7 +30,7 @@ Current stage pointer: **Stage 15: owner acceptance** (`docs/ACCEPTANCE-v0.3.md`
 
 1. This file is the single source of truth for v0.3. The design reference is the clickable prototype in
    `docs/prototype/index.html`: open it in a browser. Every screen, control and behaviour in it is
-   agreed with the owner (Warwick) through about 60 review comments. When this roadmap and the
+   agreed with the owner through about 60 review comments. When this roadmap and the
    prototype disagree on *looks*, the prototype wins. When they disagree on *behaviour*, this file wins.
 2. The brake-pad demo in the prototype needs real manual page images that are not committed. Run
    `python docs/prototype/make_pages.py path/to/Brake_System.pdf` to create them.
@@ -55,7 +55,7 @@ Current stage pointer: **Stage 15: owner acceptance** (`docs/ACCEPTANCE-v0.3.md`
   framework: vanilla HTML/CSS/JS like the prototype.
 - Python 3.12, existing dependencies. New dependency budget for v0.3: **none required**. The web
   server uses the standard library (`http.server.ThreadingHTTPServer`). Gradio is removed in Stage 14.
-- Windows first (target PC: Windows 11, 2 × RTX 3090 + RTX 4070 driving the monitors, models on
+- Windows first (target PC: Windows 11, two compute GPUs plus a display GPU that drives the monitors, models on
   NVMe). Linux must keep passing CI tests.
 - Never hard-code the GPU setup. GPU detection stays `detect_gpus()` + `resolve_gpus()`; the default
   rule is "a GPU driving a monitor starts unticked when another GPU exists". A single-GPU PC works.
@@ -144,7 +144,7 @@ Settled with the owner (do not reopen):
     the tips/experiences with source links; cached per job. (Owner, 2026-11-30.)
 18. Pace: ~~stop after each stage for the owner's review~~ changed by the owner on 2026-11-30 (evening): work
     through to the end without stopping; keep committing and handing the branch over after every stage.
-16. Never involve the RTX 4070 by default on the target PC (it drives the monitors), but detection is
+16. Never involve the display GPU by default on the target PC (it drives the monitors), but detection is
     generic, not hard-coded.
 
 Rulings made while building (record here, carry on):
@@ -574,7 +574,7 @@ As built (2026-11-30):
   (amber "N unresolved"), or "Checked by B · N corrections"; the "How the two models agreed" / "How the answer
   was checked" block lists pages read, agreed steps, each settled difference with the quote, open ones.
 - GPU placement (ruling R15): one engine; Ollama's scheduler puts each model on a single card when it fits
-  (OLLAMA_SCHED_SPREAD unset), so 27B Q4 (18 GB) and Inkling (16 GB) land on separate 3090s. A second engine
+  (OLLAMA_SCHED_SPREAD unset), so 27B Q4 (18 GB) and Inkling (16 GB) land on separate compute GPUs. A second engine
   instance per card stays an option if the owner's nvidia-smi check shows otherwise.
 - Browser-checked on the real Brake manual: 35 Nm vs 30 Nm settled by "Guide pin to brake carrier 30 Nm"
   (manual p.42). 7 new tests (`tests/test_consensus.py`).
@@ -689,8 +689,8 @@ As built (2026-11-30):
   hover details).
 - Fixed on the way: the readout and meter ran before `DEMO` was declared (startup crash in real mode);
   both now key on their live data instead.
-- 6 new tests (`tests/test_meter.py`). Browser-checked with fake nvidia-smi rows: two ticked 3090s shown,
-  4070 left out; meter showed the engine count (24.9k / 32k · 76 %).
+- 6 new tests (`tests/test_meter.py`). Browser-checked with fake nvidia-smi rows: two ticked compute GPUs shown,
+  display GPU left out; meter showed the engine count (24.9k / 32k · 76 %).
 
 ---
 
@@ -762,10 +762,10 @@ As built (2026-11-30):
 
 ## Stage 15: Acceptance on the target PC and release  [ ]
 
-Checklist for the owner (Warwick) on his PC:
-- [ ] Install over v0.2; settings migrate; 4070 unticked; both 3090s ticked.
+Checklist for the owner on his PC:
+- [ ] Install over v0.2; settings migrate; display GPU unticked; both compute GPUs ticked.
 - [ ] Each preset loads where its card says (nvidia-smi): Large + small, Swap, Long context, One model
-      one GPU (untick a 3090), Dual model consensus.
+      one GPU (untick a compute GPU), Dual model consensus.
 - [ ] Brake pad question: 8 steps, real pages, rings in the right places, kit correct, Expand detail,
       web extras on/off.
 - [ ] Viewer: zoom/snap/pop-out/new window/expand.

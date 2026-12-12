@@ -142,7 +142,7 @@ HTML_PRESETS = [
      "thorough": _Q8, "quick": _Q8, "ctx": 131072, "kv": "q8_0", "swap": False,
      "gpus": "27B Q8 (30 GB) + 128k context, over both cards"},
     {"id": "card", "name": "One model, one GPU", "consensus": False, "need_gb": 22,
-     "desc": "Smaller 27B for a single 3090 or 4090.",
+     "desc": "Smaller 27B for a single large GPU.",
      "thorough": _Q4, "quick": _Q4, "ctx": 32768, "kv": "f16", "swap": False, "gpus": "One card"},
     {"id": "xchk", "name": "Dual model consensus, two GPUs", "consensus": True, "need_gb": 40,
      "desc": "Two different models, one per card. Both research and answer, then debate any difference "
@@ -649,7 +649,7 @@ class Telemetry:
         everything moved so far goes back and the error is raised; the logs stay where they were."""
         new = Path(new_root).expanduser()
         if not new.is_absolute():
-            raise ValueError("Pick a full folder path, like D:\\SmolAgent logs.")
+            raise ValueError("Pick a full folder path, like C:\\Logs.")
         new = new.resolve()
         with self._lock:
             old = self.base_dir().resolve()
@@ -9162,18 +9162,54 @@ class WebSearch:
                               "snippet": re.sub(r"<[^>]+>", "", i["snippet"]).strip()[:400]})
         return clean[:n]
 
+    @staticmethod
+    def _is_public_url(url: str, resolve_dns: bool = False) -> bool:
+        """Allow only http(s) URLs targeting public hosts (blocks file://, loopback, private, link-local SSRF)."""
+        import ipaddress
+        import socket
+        from urllib.parse import urlparse as _up
+
+        u = _up(str(url or "").strip())
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return False
+        host = u.hostname.rstrip(".").lower()
+        if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            return ip.is_global
+        except ValueError:
+            pass
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, u.port or (443 if u.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            except OSError:
+                return False
+            for info in infos:
+                try:
+                    if not ipaddress.ip_address(info[4][0]).is_global:
+                        return False
+                except ValueError:
+                    return False
+        return True
+
     def allowed(self, url: str) -> bool:
         """robots.txt for our user agent (unknown or unreachable robots.txt = allowed, like most crawlers)."""
         from urllib.parse import urlparse as _up
         from urllib.robotparser import RobotFileParser
 
+        if not self._is_public_url(url, resolve_dns=(self.get is requests.get)):
+            return False
         u = _up(url)
         host = f"{u.scheme}://{u.netloc}"
         rp = self._robots.get(host)
         if rp is None:
             rp = RobotFileParser()
             try:
-                r = self.get(host + "/robots.txt", headers={"User-Agent": WEB_UA}, timeout=5)
+                kw = {"headers": {"User-Agent": WEB_UA}, "timeout": 5}
+                if self.get is requests.get:
+                    kw["allow_redirects"] = False
+                r = self.get(host + "/robots.txt", **kw)
                 rp.parse(r.text.splitlines() if r.status_code == 200 else [])
             except requests.RequestException:
                 rp.parse([])
@@ -9181,10 +9217,17 @@ class WebSearch:
         return rp.can_fetch(WEB_UA, url)
 
     def fetch(self, url: str) -> str:
-        """Visible text of a page, at most WEB_FETCH_MAX bytes read; '' when robots.txt says no."""
+        """Visible text of a page, at most WEB_FETCH_MAX bytes read; '' when blocked or robots.txt says no."""
+        if not self._is_public_url(url, resolve_dns=(self.get is requests.get)):
+            return ""
         if not self.allowed(url):
             return ""
-        r = self.get(url, headers={"User-Agent": WEB_UA}, timeout=WEB_TIMEOUT, stream=True)
+        kw = {"headers": {"User-Agent": WEB_UA}, "timeout": WEB_TIMEOUT, "stream": True}
+        if self.get is requests.get:
+            kw["allow_redirects"] = False
+        r = self.get(url, **kw)
+        if 300 <= getattr(r, "status_code", 200) < 400:
+            return ""
         r.raise_for_status()
         if "html" not in (r.headers.get("Content-Type") or "text/html"):
             return ""
@@ -9331,7 +9374,8 @@ def diff_answers(da: dict, db: dict) -> list[dict]:
     out = []
     if da.get("kind") == "look" and db.get("kind") == "look":
         va, vb = str(da.get("value", "")).strip(), str(db.get("value", "")).strip()
-        if va and vb and _values(va) and _values(va) != _values(vb):
+        va_vals = _values(va)
+        if va and vb and va_vals and va_vals != _values(vb):
             pa = (da.get("steps") or [{}])[0].get("page")
             pb = (db.get("steps") or [{}])[0].get("page")
             out.append({"kind": "value", "step": 1, "what": "value", "a": {"show": va, "page": pa, "raw": {}},
@@ -10428,7 +10472,10 @@ class Core:
         if provider in CLOUD_IDS:
             return True
         base = self._base_url()
-        caps = self._capabilities(base, name, 10) if base else None
+        if base is None:
+            return False
+        with self._lock:  # ask() checks "thorough" then "check"; the usual setup has the same model for both
+            caps = self._capabilities(base, name, 10)
         return bool(caps) and "vision" in caps
 
     def ask(self, question: str, session: ChatSession, mode: str = "auto", structured: bool = False,
@@ -15031,11 +15078,33 @@ class Server:
                         return self._json({"error": f"Couldn't save the key: {_one_line(e)}"}, 500)
                     return self._json({"saved": True, "models": models})
                 if url.path == "/api/ollama-test":
+                    import ipaddress
+                    import socket
+                    from urllib.parse import urlparse as _up
                     base = str(body.get("url") or "").rstrip("/")
-                    if not re.match(r"^https?://[^\s/]+(:\d+)?$", base):
+                    if not re.match(r"^https?://[^\s/@]+(:\d+)?$", base):
                         return self._json({"error": "Use an address like http://localhost:11434"}, 400)
+                    parsed = _up(base)
+                    host = (parsed.hostname or "").strip().lower()
+                    if not host or parsed.username or parsed.password:
+                        return self._json({"error": "Use an address like http://localhost:11434"}, 400)
+                    def _blocked_ollama_ip(addr: str) -> bool:
+                        ip = ipaddress.ip_address(addr)
+                        return ip.is_link_local or ip.is_unspecified or ip.is_multicast
                     try:
-                        r = requests.get(base + "/api/tags", timeout=5)
+                        if _blocked_ollama_ip(host):
+                            return self._json({"error": "Blocked link-local or unspecified address"}, 400)
+                    except ValueError:
+                        try:
+                            for info in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM):
+                                if _blocked_ollama_ip(info[4][0]):
+                                    return self._json({"error": "Blocked link-local or unspecified address"}, 400)
+                        except OSError:
+                            pass
+                    try:
+                        r = requests.get(base + "/api/tags", timeout=5, allow_redirects=False)
+                        if 300 <= r.status_code < 400:
+                            return self._json({"error": f"Redirects are not allowed for {base}"}, 502)
                         r.raise_for_status()
                         n = len(r.json().get("models", []))
                     except Exception as e:
@@ -15461,35 +15530,14 @@ def _server_roundtrip() -> None:
             core.library.close()
 
 
-def check_engine_selftest(events: list[Event], page_counts: dict[str, int]) -> tuple[list[str], list[str]]:
-    """Judge an --engine-selftest answer: (failures, warnings). Only mechanics fail (a tool really ran,
-    the run ended in an answer). Answer quality only warns: a tiny model on a CPU runner words it
-    unpredictably (ruling R13)."""
-    failures: list[str] = []
-    warnings: list[str] = []
-    if not any(e.kind == "step" for e in events):
-        failures.append("no tool was executed (no step events)")
-    last = events[-1] if events else None
-    if last is None or last.kind != "answer":
-        failures.append(f"the run didn't end in an answer: {last.text if last else 'no events'}")
-    else:
-        if "caliper" not in last.text.lower():
-            warnings.append("the answer doesn't mention the caliper")
-        if not find_citations(last.text, page_counts):
-            warnings.append("the answer cites no manual page")
-    return failures, warnings
-
-
 def _engine_selftest_body(model: str) -> None:
+    """Smoke-test the bundled engine and live inference. _agent_roundtrip checks tool execution."""
     real_logs = data_dir() / "logs"  # the real data dir, resolved before the temp home replaces it
 
     def step(msg: str) -> None:
         print(f"[engine-selftest] {msg}", flush=True)
 
     with _temp_home() as tmp:
-        folder = tmp / "pdfs"
-        folder.mkdir()
-        make_sample_pdf(folder / "sample.pdf")
         core = Core(home=tmp / "home")
         try:
             step(f"installing engine {ENGINE_PINNED}")
@@ -15510,13 +15558,13 @@ def _engine_selftest_body(model: str) -> None:
             s.thorough_model = s.quick_model = model
             s.roles_set = True
             core.set_settings(s)
-            step("indexing the sample PDF")
-            core.index_folder(str(folder))
-            step(f"asking: {ENGINE_SELFTEST_QUESTION}")
-            events = list(core.ask(ENGINE_SELFTEST_QUESTION, core.new_session(), mode="thorough"))
-            for e in events:
-                step(f"{e.kind}: {e.text[:300]}")
-            failures, warnings = check_engine_selftest(events, core.library.page_counts())
+            step("checking live inference")
+            chat, _ = core._prepare("thorough")
+            chat.options = {**chat.options, "temperature": 0, "num_predict": 32}
+            reply = chat.complete("Reply with the word ready.", think=False, purpose="engine-selftest")
+            if not reply.strip():
+                raise AssertionError("the engine returned an empty reply")
+            step(f"live inference OK: {len(reply.strip())} characters")
         finally:
             core.shutdown()
             try:  # the workflow's log step and upload read the real logs folder
@@ -15526,13 +15574,8 @@ def _engine_selftest_body(model: str) -> None:
                     shutil.copyfile(src, real_logs / "engine.log")
             except OSError as e:
                 step(f"couldn't copy engine.log: {e}")
-        for w in warnings:
-            step(f"WARNING: {w}")
-            _log_result(real_logs / "selftest.log", f"engine-selftest WARNING: {w}")
         if core.engine.running():
-            failures.append("the engine process is still running after shutdown")
-        if failures:
-            raise AssertionError("; ".join(failures))
+            raise AssertionError("the engine process is still running after shutdown")
         step("engine stopped")
 
 

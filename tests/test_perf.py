@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_perf import FakePerf  # noqa: E402
 
 KEYS = {"openai": "k-openai", "anthropic": "k-anthropic", "gemini": "k-gemini"}
-NVSMI = ("0, GPU-aaa, NVIDIA GeForce RTX 3090, 18000, 24576, 97, 71, 305.20, 310.00, 1695, 2100\n"
-         "1, GPU-bbb, NVIDIA GeForce RTX 3090, 512, 24576, 0, 40, [N/A], 310.00, 210, 2100\n")
+NVSMI = ("0, GPU-aaa, NVIDIA GeForce Compute GPU, 18000, 24576, 97, 71, 305.20, 310.00, 1695, 2100\n"
+         "1, GPU-bbb, NVIDIA GeForce Compute GPU, 512, 24576, 0, 40, [N/A], 310.00, 210, 2100\n")
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def fake():
 
 
 def _cool():
-    return [{"index": 0, "name": "RTX 3090", "temp": 50.0, "sm_mhz": 1700.0, "used_mb": 1000.0}]
+    return [{"index": 0, "name": "compute GPU", "temp": 50.0, "sm_mhz": 1700.0, "used_mb": 1000.0}]
 
 
 def _test(fake, models, tests, **kw):
@@ -158,7 +158,7 @@ def test_r1_check_fails_when_local_models_take_turns():
 
 
 def test_temperature_abort(fake):
-    hot = lambda: [{"index": 1, "name": "RTX 3090", "temp": 91.0, "sm_mhz": 1700.0, "used_mb": 1.0}]  # noqa: E731
+    hot = lambda: [{"index": 1, "name": "compute GPU", "temp": 91.0, "sm_mhz": 1700.0, "used_mb": 1.0}]  # noqa: E731
     fake.delay = 0.3
     t = _test(fake, ["m1"], ["speed", "soak"], gpus=hot, minutes=1)
     rep = t.run()
@@ -205,7 +205,7 @@ def test_soak_reports_throttle_and_creep(fake):
 
     def gpus():
         i = next(seq)
-        return [{"index": 0, "name": "RTX 3090", "temp": 60.0, "sm_mhz": 1800.0 if i < 30 else 1400.0,
+        return [{"index": 0, "name": "compute GPU", "temp": 60.0, "sm_mhz": 1800.0 if i < 30 else 1400.0,
                  "used_mb": 1000.0 + i}]
 
     t = _test(fake, ["m1"], ["soak"], gpus=gpus, minutes=0.05, workloads=["short"])

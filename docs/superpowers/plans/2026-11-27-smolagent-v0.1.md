@@ -38,7 +38,7 @@ The UI only calls the Core API. Builds are PyInstaller onedir + Inno Setup on `w
   - Downloaded from `https://github.com/ollama/ollama/releases/download/<ver>/ollama-windows-amd64.zip`, plus `-rocm.zip` on AMD, and verified against `sha256sum.txt`.
 - Models are never pulled without a click. Search URL is `https://ollama.com/search?q=<q>&c=tools`.
 - Providers: `engine` (default), `ollama` (external, default `http://localhost:11434`), `cloud`. `num_ctx` **16384**. Cloud key in keyring service `SmolAgent`, user `cloud_api_key`.
-- Repo `walladanger/smolagent`, **private**. Installer `SmolAgent-Setup-<ver>.exe` (must stay < 2 GiB; target a few hundred MB).
+- Repo `walladanger/smolagent`, **public**. Installer `SmolAgent-Setup-<ver>.exe` (must stay < 2 GiB; target a few hundred MB).
 - Non-goals (spec §3): no VIN profiles, no safety/torque checks, no persisted chat, no app auto-update, no vision captions, no HF search in v0.1.
 
 ## Review Focus
@@ -60,7 +60,7 @@ The UI only calls the Core API. Builds are PyInstaller onedir + Inno Setup on `w
 
 **Interfaces:** Produces remote `walladanger/smolagent` `main`, which every later task pushes to.
 
-- [ ] **Step 1:** On Warwick's PC, open `https://github.com/new` in the desktop app's built-in browser. Owner `walladanger`, name `smolagent`, **Private**, no README/.gitignore/license. Ask Warwick to sign in if needed, and confirm with him before clicking Create.
+- [ ] **Step 1:** On the dev PC, open `https://github.com/new` in the desktop app's built-in browser. Owner `walladanger`, name `smolagent`, **Public**, no README/.gitignore/license. Ask the owner to sign in if needed, and confirm with him before clicking Create.
 - [ ] **Step 2:** Run `add_repo(owner="walladanger", repo="smolagent", access="push")` and configure the remote in `/home/claude/smolagent` as instructed.
 - [ ] **Step 3:** `git init -b main`, commit `docs: design spec and v0.1 plan`, push.
 - [ ] **Step 4: Verify:** `git ls-remote origin main` returns a SHA.
@@ -568,7 +568,7 @@ def test_selftest_survives_no_stdout(tmp_home, monkeypatch):
 - [ ] **Step 2:** `pytest tests/test_ui.py -v`. Expected: FAIL.
 - [ ] **Step 3:** Implement UI and ENTRY.
 - [ ] **Step 4:** `pytest -v`. Expected: all pass.
-- [ ] **Step 5: Manual check:** run `python app.py --no-window` here against `tests/fake_ollama.py` (provider External Ollama pointed at it). Screenshot Chat, Library and Settings (model manager with search results from a live ollama.com query, if reachable from here). Send them to Warwick.
+- [ ] **Step 5: Manual check:** run `python app.py --no-window` here against `tests/fake_ollama.py` (provider External Ollama pointed at it). Screenshot Chat, Library and Settings (model manager with search results from a live ollama.com query, if reachable from here). Send them to the owner.
 - [ ] **Step 6:** Commit `feat: Gradio UI with model manager in pywebview window`, push.
 
 ---
@@ -614,13 +614,13 @@ def test_selftest_survives_no_stdout(tmp_home, monkeypatch):
   - The `build` selftest passes.
   - `SmolAgent-Setup-0.0.0-dev.exe` exists and is < 600 MB (record the size).
   - `engine-smoke` passes, which proves the renamed `smolagent-engine.exe` serves and runs a model.
-  - If engine-smoke fails because of the rename, switch to the spec §7.6 fallback (keep `ollama.exe` inside SmolAgent's engine folder), re-run, and report this to Warwick.
+  - If engine-smoke fails because of the rename, switch to the spec §7.6 fallback (keep `ollama.exe` inside SmolAgent's engine folder), re-run, and report this to the owner.
 - [ ] **Step 4:** Commit `build: Windows installer via Actions + engine smoke test`, push.
 - [ ] **Step 5:** Tag `v0.1.0` and push it. Verify the Release has `SmolAgent-Setup-0.1.0.exe`.
 
 ---
 
-### Task 10: Acceptance on Warwick's PC
+### Task 10: Acceptance on the dev PC
 
 - [ ] **Step 1:** Install `SmolAgent-Setup-0.1.0.exe` and pick the PDF folder. The app opens, indexing runs, and the engine downloads. Record the index time, Library stats and engine download time.
 - [ ] **Step 2:** Click **Pull recommended model**. Then use search to find and pull one more tool model, switch to it, and switch back.
@@ -630,5 +630,5 @@ def test_selftest_survives_no_stdout(tmp_home, monkeypatch):
   - `ollama list` (normal) and SmolAgent's installed list are independent.
   - Closing SmolAgent ends `smolagent-engine.exe` and leaves normal Ollama running.
 - [ ] **Step 4:** Ask 5 real questions (2 diagnosis, 2 how-to, 1 diagram lookup). Pass means each answer is sensible, cites pages, and shows the correct thumbnails.
-- [ ] **Step 5:** Clone the repo to `D:\GitHub\smolagent`.
+- [ ] **Step 5:** Clone the repo to `<repo root>`.
 - [ ] **Step 6:** Log issues as GitHub issues for v0.1.x. Roadmap: HTML window, Hugging Face search tab.

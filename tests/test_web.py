@@ -161,3 +161,23 @@ def test_chat_turn_pushes_extras(tmp_path, monkeypatch, lib_with_sample):
     kinds = [e["kind"] for e in run.events]
     assert kinds[-2:] == ["extras", "done"] and run.messages[-1]["extras"]["engine"] == "FakeSearch"
     assert run.messages[-1]["extras"]["tips"]["1"][0][0].startswith("Use a 7 mm hex bit")
+
+
+def test_fetch_blocks_non_http_private_hosts_and_redirects():
+    calls = []
+
+    def get(url, headers=None, timeout=None, stream=False, params=None):
+        calls.append(url)
+        if url.endswith("/robots.txt"):
+            return _R("")
+        if "redirect" in url:
+            return _R("", status=302)
+        return _R("<html><p>Public page</p></html>")
+
+    ws = app.WebSearch(None, get)
+    for bad in ("file:///etc/passwd", "http://127.0.0.1:11434/api/tags",
+                "http://localhost:8080/", "http://169.254.169.254/latest/meta-data/"):
+        assert ws.fetch(bad) == ""
+    assert calls == []
+    assert ws.fetch("https://site.example/redirect") == ""
+    assert ws.fetch("https://site.example/ok") == "Public page"
