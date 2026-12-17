@@ -1,5 +1,7 @@
 name: Manual code checks
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -7,6 +9,7 @@ permissions:
 
 jobs:
   checks:
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -33,3 +36,21 @@ jobs:
         env:
           SMOLAGENT_MODEL_DIR: ${{ github.workspace }}\packaging\models
         run: python -m pytest -q
+
+  complexity:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Install pinned Ruff
+        run: python -m pip install --no-deps ruff==0.17.7
+      - name: Catch Python syntax errors
+        run: ruff check --isolated --select E9 .
+      - name: Report complexity baseline without blocking
+        run: ruff check --isolated --select C901 --exit-zero .
