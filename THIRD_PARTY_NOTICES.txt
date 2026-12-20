@@ -91,7 +91,20 @@ their own licenses, mostly MIT, BSD and Apache-2.0):
     mcp                      MIT
     pydantic                 MIT
     httpx                    BSD-3-Clause
+  docling, docling-core      MIT (PDF parser; installed by Start SmolAgent.bat, not in the installer build)
+    torch, torchvision       BSD-3-Clause
+    transformers             Apache-2.0
   PyInstaller (bootloader)   GPL-2.0 with the PyInstaller bootloader exception
+
+
+3a. Docling models (downloaded at runtime, not bundled)
+------------------------------------------------------
+On first launch (and from Library → PDF parser → Download/repair) SmolAgent
+downloads these into %LOCALAPPDATA%\SmolAgent\models\docling (Linux:
+~/.smolagent/models/docling). They are not part of the repository or the installer.
+  Granite-Docling-v2-2B (ibm-granite/granite-docling-v2-2b)   Apache-2.0, Copyright IBM
+  Docling layout, TableFormer and RapidOCR models               licensed as stated on each
+                                                                model card (docling-project)
 
 
 4. Bundled fonts (ui/fonts/)

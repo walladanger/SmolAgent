@@ -1,7 +1,7 @@
 # SmolAgent
 
-Local desktop app that answers car-repair questions from your own PDF workshop manuals (text and OCR'd
-diagrams) with its own agent loop and a knowledge-store database. It runs its own hidden Ollama engine, so nothing leaves your PC unless
+Local desktop app that answers car-repair questions from your own PDF workshop manuals (text, tables, figures
+and OCR'd diagrams, read with Docling) with its own agent loop and a knowledge-store database. It runs its own hidden Ollama engine, so nothing leaves your PC unless
 you pick a cloud model for a role or turn on the web extras.
 
 ## Install
@@ -42,6 +42,66 @@ The repo is private. Sign in to GitHub, open **Releases**, and download `SmolAge
   **GPU readout** (VRAM, load, temperature from `nvidia-smi`).
 - **Library screen**: choose the folder, index with progress, open any manual.
 - Fonts are bundled: the interface works fully offline.
+
+## PDF parser: Docling and Granite-Docling 2B
+
+SmolAgent reads manuals with [Docling](https://github.com/docling-project/docling), which keeps a manual's
+structure: tables (stored as Markdown with their caption and section), figures with their captions, headings,
+page numbers and the box on the page each piece came from. Answers can cite "the torque table on p.212" instead
+of a run of flattened text. Everything runs on your PC; nothing is sent anywhere.
+
+**Library → PDF parser** has four modes (setting `parser_mode` in `config.json`):
+
+| Mode | Setting | What it does |
+|---|---|---|
+| Auto (recommended) | `auto` | Docling VLM 2B on a PC with an NVIDIA (CUDA) GPU, Docling Standard otherwise |
+| Docling VLM 2B (GPU preferred) | `vlm_2b` | Granite-Docling-v2-2B reads each page image: the best tables and layout, but slow on CPU |
+| Docling Standard (CPU-friendly) | `standard` | Layout model + TableFormer (accurate mode) + OCR for scanned pages |
+| Legacy parser | `legacy` | The v0.3 reader: PyMuPDF page text and RapidOCR on diagram pages |
+
+- **The model.** The default VLM is **Granite-Docling-v2-2B** (2.2B parameters). In Docling 2.158 its preset id
+  is `granite_docling_v2_2b` (Hugging Face `ibm-granite/granite-docling-v2-2b`). SmolAgent asks for it by name;
+  Docling's own default is the smaller `granite_docling_v2_500m`, which SmolAgent never substitutes.
+- **First launch** downloads it (about 4.7 GB) in the background, and the setup wizard shows it as a download
+  row: *Downloading Docling document-understanding model (2B)*. It is downloaded even on a CPU-only PC, ready
+  for a GPU later. If the download fails, SmolAgent still starts, logs a warning and indexes with Docling
+  Standard. **Library → PDF parser → Download/repair Docling model** tries again.
+- **Where models live:** `%LOCALAPPDATA%\SmolAgent\models\docling` (Linux `~/.smolagent/models/docling`;
+  override with `SMOLAGENT_DOCLING_MODELS`). Docling is always pointed at this folder (`artifacts_path`), so
+  indexing never downloads anything. Model weights are never in the repository.
+- **CLI fallback** (same folder; the first line fetches Docling's default set used by the Standard pipeline):
+
+  ```
+  .venv\Scripts\docling-tools models download -o "%LOCALAPPDATA%\SmolAgent\models\docling"
+  .venv\Scripts\docling-tools models download granite_docling_v2_2b -o "%LOCALAPPDATA%\SmolAgent\models\docling"
+  ```
+
+  Docling 2.158 takes the model name as an argument; there is no `--vlm-model` flag.
+- **OCR** (`docling_ocr`): `auto` (default) turns OCR on only for PDFs with image-only (scanned) pages, `on`
+  always, `off` never. The labels inside wiring diagrams are still read by the legacy OCR and kept as
+  `diagram` chunks in every mode.
+- **CPU and GPU.** The 2B model wants an NVIDIA GPU with about 6 GB free; it shares the card with the chat
+  models while a manual is indexed. On CPU it is very slow, so Auto uses Docling Standard there. Docling only
+  runs while indexing, never while answering. `Start SmolAgent.bat` installs PyTorch with CUDA when it finds
+  `nvidia-smi` (plain pip installs a CPU-only PyTorch on Windows). On Linux the default PyTorch wheel already
+  has CUDA.
+- **Fallbacks.** CUDA out of memory: the manual is read again with Docling Standard. 2B model missing: one
+  download attempt per run, then Docling Standard. Corrupt or password-protected PDFs get a clear message in
+  the index report. Any other Docling failure: the manual is read with the legacy parser, so it is never
+  left out. Every fallback is in the App log (`docling` category), with the parse time and chunk counts per type.
+- **Cache.** Docling's output is cached in `<library>\docling_cache\`, keyed by the PDF's SHA-256, the
+  parser mode, the model id and the chunker version. Re-indexing an unchanged manual in the same mode doesn't
+  parse it again, and switching mode never reuses another mode's chunks.
+- **Existing manuals keep working.** Manuals indexed before this version keep their chunks and stay answerable.
+  Changing the parser applies to manuals indexed from then on; **Library → PDF parser → Re-index all** reads
+  every manual again with the parser in use. The panel says how many manuals were read with another parser.
+- **The installer build** (`SmolAgent-Setup-*.exe`) doesn't include Docling (PyTorch would add several GB),
+  so it uses the legacy parser. Run from source with `Start SmolAgent.bat` for Docling.
+
+Troubleshooting: *"Docling's models aren't downloaded yet"* in the index report means use Download/repair (or
+the CLI above). *"ran out of GPU memory"* means unload a chat model, or pick Docling Standard. The panel's
+status line shows whether Docling is installed, whether the 2B model is present, its folder, whether a CUDA GPU
+was found and which parser is in use.
 
 ## GPUs
 
@@ -130,13 +190,15 @@ runs start straight away and only reinstall packages when `requirements.txt` cha
 
 ## Run from source
 
-Python 3.12.
+Python 3.12. `requirements.txt` includes `docling[vlm]>=2.151.0` (verified with 2.158.0), which brings PyTorch
+and Transformers. With an NVIDIA GPU on Windows, install CUDA PyTorch first:
+`pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128`.
 
 ```
 pip install -r requirements.txt
 python app.py                 # opens the window
 python app.py --no-window     # prints a local URL to open in a browser
-python app.py --selftest      # sample PDF: index, search, agent, cloud imports, server, page render
+python app.py --selftest      # sample PDF: index, search, agent, cloud imports, server, page render, Docling status
 ```
 
 Open `ui/index.html` straight from disk to see the interface with sample data (demo mode).

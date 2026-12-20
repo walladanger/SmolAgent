@@ -56,7 +56,10 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
-    excludes=["tkinter", "torch", "matplotlib.tests", "pytest"],
+    # Docling (and torch/transformers under it) is left out of the installer build on purpose: it would add several
+    # GB. The frozen app finds no docling and uses the legacy parser; Start SmolAgent.bat installs the full Docling.
+    excludes=["tkinter", "torch", "torchvision", "transformers", "docling", "docling_core", "matplotlib.tests",
+              "pytest"],
 )
 pyz = PYZ(a.pure)
 exe = EXE(

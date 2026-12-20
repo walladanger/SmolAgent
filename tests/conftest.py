@@ -8,6 +8,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_docling_models(tmp_path_factory, monkeypatch):
+    """Tests run the legacy parser unless they opt in (tests/test_docling.py): Docling counts as not installed and its
+    models folder is empty, so no test uses models a developer downloaded or starts a multi-GB download."""
+    monkeypatch.setenv("SMOLAGENT_DOCLING_MODELS", str(tmp_path_factory.getbasetemp() / "no-docling-models"))
+    monkeypatch.setattr(app, "docling_available", lambda: False)  # and no first-run 2B download (tests opt in)
+
+
 @pytest.fixture
 def tmp_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
