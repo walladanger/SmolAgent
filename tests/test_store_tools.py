@@ -28,12 +28,13 @@ def lib(tmp_path, embedder, legend_pdf, _sample_pdf):  # noqa: F811
 
 def test_get_spec_returns_verbatim_with_citation(lib):
     out = app.GetSpecTool(lib).forward(query="guide pins")
-    first = out.splitlines()[0]
+    first = out.splitlines()[1]  # after the "Values found" heading
     assert first.startswith("[manual] (legend.pdf, p.1) 10 - Guide Pins: 30 Nm") and " spec:" in first
     rows = lib.get_spec("TORX bolt")
     assert rows[0]["value"] == "12 Nm" and rows[0]["citation"] == "(legend.pdf, p.1)" and rows[0]["checked"]
     assert lib.get_spec("wheel bolts")[0]["value"] == "120 Nm"
     assert app.GetSpecTool(lib).forward(query="flux capacitor").startswith('No specs found for "flux capacitor"')
+    assert app.GetSpecTool(lib).forward(query="").startswith("No specs found")
 
 
 def test_open_page_and_figure_evidence(lib):
@@ -100,3 +101,52 @@ def test_open_counts_as_reading_the_page(tmp_path, monkeypatch, embedder, _sampl
     step = evs[-1].data["steps"][0]
     assert step["page"] == {"file": "sample.pdf", "page": 1} and step["unverified"] is False
     core.library.close()
+
+
+@pytest.fixture
+def torque_lib(tmp_path, embedder):
+    """The page layouts behind the wrong answers of 2026-12-22 (wheel bolts "8 Nm", spark plugs "5-50 Nm")."""
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    pages = ["Wheel Speed Sensor\nInsert the speed sensor into the hole in the wheel bearing\n"
+             "housing and tighten the bolt to 8 Nm.",
+             "Tightening the Wheel Bolts\nTighten wheel bolts in diagonal sequence to the following\n"
+             "tightening torque.\nTightening specification: 120 Nm",
+             "2.0L TFSI Engines\nSpecial tools and workshop equipment required\nSpark Plug Removal Tool -3122 B-\n"
+             "Torque Wrench 5-50 Nm -VAG1331-\nFor spark plug tightening torque, refer to Engine Mechanical."]
+    doc = fitz.open()
+    for text in pages:
+        doc.new_page().insert_textbox(fitz.Rect(72, 72, 520, 400), text, fontsize=11)
+    doc.save(folder / "torque.pdf")
+    doc.close()
+    lib = app.Library(tmp_path / "home", embedder, parser_mode="legacy")
+    lib.index_folder(folder)
+    yield lib
+    lib.close()
+
+
+@pytest.mark.parametrize("query", ["wheel bolts", "wheel bolt torque", "tightening torque for the wheel bolts"])
+def test_get_spec_puts_the_named_part_first(torque_lib, query):
+    top = torque_lib.get_spec(query)[0]
+    assert (top["value"], top["page"]) == ("120 Nm", 2)
+    assert "Tighten wheel bolts" in top["context"]  # what the value is for travels with it
+    assert "[printed under: " in app.GetSpecTool(torque_lib).forward(query=query)
+
+
+def test_get_spec_never_offers_a_torque_wrench_range_or_engine_size(torque_lib):
+    rows = torque_lib.get_spec("spark plug torque wrench TFSI engine")
+    assert not {"5-50 Nm", "2.0L"} & {r["value"] for r in rows}
+
+
+def test_get_spec_tool_always_shows_the_best_pages(torque_lib):
+    out = app.GetSpecTool(torque_lib).forward(query="spark plug tightening torque")
+    pages = out[out.index("Manual pages that match best:"):]
+    assert "refer to Engine Mechanical" in pages and "(torque.pdf, p.3)" in pages
+    assert "if the manuals don't give the value, say so" in out
+
+
+def test_spec_filters_keep_real_values():
+    assert app._is_tool_range("Torque Wrench 5-50 Nm -VAG1331-", "5-50 Nm")
+    assert not app._is_tool_range("Tighten to 50 Nm with Torque Wrench 5-50 Nm", "50 Nm")
+    assert app._is_engine_size("Oil Filter, 2.0L TFSI", "2.0L", "L")
+    assert not app._is_engine_size("Oil capacity 4.6L with filter", "4.6L", "L")
