@@ -32,6 +32,14 @@
   unchanged). Older manuals keep working; re-index them to get Docling chunks.
 - Manual sources record the parser that read them (`sources.meta_json`).
 
+### Fixed
+- **Two-model check, Review: no more false all-clear.** An empty or unreadable reply from the checking model, or an
+  answer with no manual page to check against, was shown as "checked every value … found nothing to correct". It now
+  says "Not checked". "Partly checked" covers a page that had to be cut or has no text, a value without a cited page,
+  and an objection the checker couldn't prove from the page; the reasons are listed under the answer.
+- **The checker and the debate read whole pages.** They saw only the first 3,000 characters of each cited page. Pages
+  now go in whole, up to a limit set by the context size.
+
 ### Not changed
 - The legacy parser stays (Settings value `legacy`). It is also what the installer build uses: PyTorch and
   Docling are left out of the PyInstaller bundle because of their size.

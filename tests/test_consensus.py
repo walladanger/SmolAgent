@@ -132,3 +132,74 @@ def test_review_applies_only_quoted_corrections(torque_core):
     assert ag["mode"] == "review" and len(ag["corrections"]) == 1
     assert "30 Nm" in ans.data["steps"][1]["text"] and ans.data["steps"][1]["chips"] == ["30 Nm"]
     assert "wire" in ans.data["steps"][0]["text"] and "checked by partner-1" in ans.header
+
+
+def _review_ans(core):
+    return [e for e in _run(core) if e.kind == "answer"][0]
+
+
+@pytest.mark.parametrize("reply", ["", "The torque looks wrong to me.", "{}", '{"corrections": "none"}', '{"corrections": ['])
+def test_review_with_an_unusable_reply_is_not_an_all_clear(torque_core, reply):
+    ans = _review_ans(torque_core(Debater(_answer(35), []), Debater(_answer(35), [reply]), mode="review"))
+    ag = ans.data["agreement"]
+    assert ag["status"] == "none" and ag["corrections"] == [] and "not checked" in ag["notes"][0]
+    assert "not checked by partner-1" in ans.header
+
+
+def test_review_with_nothing_to_correct_is_a_full_check(torque_core):
+    b = Debater(_answer(30), ['{"corrections": []}'])
+    ans = _review_ans(torque_core(Debater(_answer(30), []), b, mode="review"))
+    assert ans.data["agreement"]["status"] == "full" and ans.data["agreement"]["notes"] == []
+    assert ans.header.endswith("· checked by partner-1") and "Guide pin to brake carrier" in b.prompts[0]
+
+
+def test_review_without_a_cited_page_is_not_a_check(torque_core):
+    a = Debater(json.dumps({"kind": "look", "title": "Torque", "value": "35 Nm", "steps": []}), [])
+    b = Debater(_answer(35), ['{"corrections": []}'])
+    ag = _review_ans(torque_core(a, b, mode="review")).data["agreement"]
+    assert ag["status"] == "none" and "no manual page" in ag["notes"][0] and b.prompts == []
+
+
+def test_review_reports_an_unproven_objection_and_an_uncited_value(torque_core):
+    extra = [{"title": "Fit the wheel", "text": "Tighten the wheel bolts to 120 Nm."}]
+    fix = {"corrections": [{"step": 2, "old": "35 Nm", "new": "30 Nm", "quote": "made up 30 Nm"}]}
+    a, b = Debater(_answer(35, extra_steps=extra), []), Debater(_answer(35), [json.dumps(fix)])
+    ans = _review_ans(torque_core(a, b, mode="review"))
+    ag = ans.data["agreement"]
+    assert ag["status"] == "partial" and ag["corrections"] == [] and "35 Nm" in ans.data["steps"][1]["text"]
+    assert any("Step 3" in n for n in ag["notes"]) and any("without proof" in n for n in ag["notes"])
+
+
+def test_review_sees_a_value_far_down_a_long_page(torque_core, monkeypatch):
+    page = "Clean the contact faces before fitting. " * 120 + "Guide pin to brake carrier: 30 Nm"  # past 3,000 chars
+    fix = {"corrections": [{"step": 2, "old": "35 Nm", "new": "30 Nm", "quote": "Guide pin to brake carrier: 30 Nm"}]}
+    b = Debater(_answer(35), [json.dumps(fix)])
+    core = torque_core(Debater(_answer(35), []), b, mode="review")
+    monkeypatch.setattr(core, "_page_texts", lambda refs: {("torque.pdf", 1): page})
+    ans = _review_ans(core)
+    assert "Guide pin to brake carrier: 30 Nm" in b.prompts[0] and "30 Nm" in ans.data["steps"][1]["text"]
+    assert ans.data["agreement"]["status"] == "full"
+
+
+def test_review_says_when_a_page_had_to_be_cut(torque_core, monkeypatch):
+    b = Debater(_answer(30), ['{"corrections": []}'])
+    core = torque_core(Debater(_answer(30), []), b, mode="review")
+    core.settings = app.replace(core.settings, num_ctx=2048)
+    monkeypatch.setattr(core, "_page_texts", lambda refs: {("torque.pdf", 1): "x" * 9000})
+    ag = _review_ans(core).data["agreement"]
+    assert ag["status"] == "partial" and "too long" in ag["notes"][0] and len(b.prompts[0]) < 5000
+
+
+def test_pages_block_shares_the_budget():
+    short, long = ("a.pdf", 1), ("b.pdf", 2)
+    text, cut = app.pages_block({long: "L" * 500, short: "S" * 50}, 1000)
+    assert cut == [] and "L" * 500 in text and "S" * 50 in text
+    text, cut = app.pages_block({long: "L" * 500, short: "S" * 50}, 200)
+    assert cut == [long] and "S" * 50 in text and text.count("L") == 150
+    assert app.pages_block({}, 200) == ("(no page text)", [])
+
+
+def test_debate_prompt_carries_the_whole_page():
+    d = app.diff_answers(json.loads(_answer(30)), json.loads(_answer(35)))[0]
+    texts = {("torque.pdf", 1): "filler " * 700 + "Guide pin to brake carrier: 30 Nm"}
+    assert "carrier: 30 Nm" in app.debate_prompt("q", d, texts, [], app.pages_budget(32768))
