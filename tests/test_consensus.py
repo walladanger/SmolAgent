@@ -203,3 +203,23 @@ def test_debate_prompt_carries_the_whole_page():
     d = app.diff_answers(json.loads(_answer(30)), json.loads(_answer(35)))[0]
     texts = {("torque.pdf", 1): "filler " * 700 + "Guide pin to brake carrier: 30 Nm"}
     assert "carrier: 30 Nm" in app.debate_prompt("q", d, texts, [], app.pages_budget(32768))
+
+
+def _lookup(value, *steps):
+    return json.dumps({"kind": "look", "title": "Guide pin torque", "value": value,
+                       "steps": [{"title": t, "text": x, "page": {"file": "torque.pdf", "page": 1}} for t, x in steps]})
+
+
+@pytest.mark.parametrize("value, steps, old, headline, status", [
+    ("35 Nm", [("Guide pin", "35 Nm")], "35 Nm", "30 Nm", "full"),
+    ("35 Nm", [("Guide pin", "35 Nm")], "35", "30 Nm", "full"),
+    ("35 Nm", [("Guide pin", "5 Nm")], "5 Nm", "35 Nm", "full"),  # part of another number: left alone
+    ("35 Nm", [("Guide pin", "35 Nm"), ("Carrier bolt", "35 Nm")], "35 Nm", "35 Nm", "partial"),  # whose value is it?
+])
+def test_review_corrects_the_lookup_headline(torque_core, value, steps, old, headline, status):
+    fix = {"corrections": [{"step": 1, "old": old, "new": "30" if old == "35" else "30 Nm",
+                            "quote": "Guide pin to brake carrier: 30 Nm"}]}
+    a = Debater(_lookup(value, *steps), [])
+    data = _review_ans(torque_core(a, Debater(_answer(30), [json.dumps(fix)]), mode="review")).data
+    assert data["steps"][0]["text"] == "30 Nm" and data["value"] == headline
+    assert data["agreement"]["status"] == status

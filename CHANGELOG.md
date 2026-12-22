@@ -39,6 +39,8 @@
   and an objection the checker couldn't prove from the page; the reasons are listed under the answer.
 - **The checker and the debate read whole pages.** They saw only the first 3,000 characters of each cited page. Pages
   now go in whole, up to a limit set by the context size.
+- **A corrected look-up shows the corrected value in its headline.** Review changed the step but left the old value in
+  large text above it.
 
 ### Not changed
 - The legacy parser stays (Settings value `legacy`). It is also what the installer build uses: PyTorch and

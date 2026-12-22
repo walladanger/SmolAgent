@@ -11790,6 +11790,12 @@ class Core:
             st["text"] = st["text"].replace(old, new)
             st["chips"] = [ch.replace(old, new) for ch in st.get("chips", [])]
             done.append({"step": n, "old": old, "new": new, "quote": quote})
+            whole = re.compile(rf"(?<![\w.,]){re.escape(old)}(?![.,]?\w)")  # "5 Nm" is not part of "35 Nm"
+            if out.get("kind") == "look" and whole.search(out.get("value") or ""):  # the headline repeats the step's value
+                if any(whole.search(_step_blob(s)) for s in out["steps"] if s is not st):
+                    notes.append(f"The headline still says “{old}”: another step gives that value too, so check it.")
+                else:
+                    out["value"] = whole.sub(lambda _: new, out["value"])
         if len(found) > 10:
             notes.append(f"{b_name} raised {len(found)} points; only the first 10 were looked at.")
         return finish("partial" if notes else "full", done, notes)
