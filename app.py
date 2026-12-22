@@ -2933,7 +2933,8 @@ class Library:
     def get_spec(self, query: str, vehicle: dict | None = None, k: int = 10) -> list[dict]:
         """Spec rows (values as printed) whose part, item, notes, nearby lines or section match the query's words, best
         match first. Words that sit next to each other in the query ("wheel bolts") count extra when the manual has them
-        together, so another bolt near a wheel doesn't win. A torque wrench's own range is never returned. Each:
+        together, so another bolt near a wheel doesn't win. A torque wrench's own range is never returned, and a torque
+        question gets only torques. Each:
         evidence_id, file, page, citation, part, item, value, unit, notes, context, section, checked, tier. context =
         the lines printed just above a value that was found in running text; they say what the value is for. section =
         the heading it is under, which often names the version ("Front Brakes FNR-G")."""
@@ -2968,6 +2969,8 @@ class Library:
                 continue
             if _is_tool_range(r[8], r[6]) or _is_engine_size(r[8], r[6], r[7]):
                 continue
+            if torque and r[7] not in SPEC_TORQUE_UNITS:
+                continue  # "30 mm" can't answer a torque question, and a small model read it as "305 Nm"
             context = _spec_context(lines.get((r[1], r[2]), []), r[8]) if r[13] == "text" else ""
             part, near = split(f"{r[3]} {r[4]}"), split(f"{context} {r[8]}")
             found.append((r, context, part, near, {*near, *split(f"{r[12]} {r[7]}")}))
@@ -2981,7 +2984,6 @@ class Library:
             if score:
                 together = pairs & {*zip(part, part[1:]), *zip(near, near[1:])}
                 score += sum(weight[x] + weight[y] for x, y in together)
-                score += 2 if torque and r[7] in SPEC_TORQUE_UNITS else 0
                 scored.append((score, r[9], -r[0], r, context))
         scored.sort(key=lambda t: (-t[0], -t[1], -t[2]))
         return [{"evidence_id": f"spec:{r[0]}", "file": r[10], "page": r[2], "citation": f"({r[10]}, p.{r[2]})",
@@ -4750,9 +4752,9 @@ class GetSpecTool(Tool):
         for n, r in enumerate(rows):
             if n == split_at:
                 out.append(f"Values NOT marked {' / '.join(codes)} (other versions or parts, or no version shown):")
-            # A page can hold several sections and a value gets only one of them, so the lines above it win.
-            near = (f" [printed under: {r['context']}]" if r["context"] else
-                    f" [section: {r['section']}]" if r["section"] else "")
+            # A page can hold several sections and a value in running text gets only one of them, hence "page section".
+            near = (f" [printed under: {r['context']}]" if r["context"] else "") + (
+                f" [{'page section' if r['context'] else 'section'}: {r['section']}]" if r["section"] else "")
             out.append(f"[{r['tier']}] {r['citation']} {' - '.join(x for x in (r['item'], r['part']) if x)}: {r['value']}"
                        + (f" ({' / '.join(ln for ln in (r['notes'] or '').splitlines() if ln)[:160]})" if r["notes"] else "")
                        + near + ("" if r["checked"] else " [unchecked]") + f" {r['evidence_id']}")

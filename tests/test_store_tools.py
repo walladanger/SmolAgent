@@ -162,6 +162,15 @@ def test_get_spec_tool_always_shows_the_best_pages(torque_lib):
     assert "if the manuals don't give the value, say so" in out
 
 
+def test_a_torque_question_gets_only_torques(torque_lib):
+    with torque_lib._lock:
+        sid = torque_lib._db.execute("SELECT id FROM sources WHERE status='ok'").fetchone()[0]
+        torque_lib._db.execute("INSERT INTO specs (source_id, page, item, part, value, unit, notes, checked, method) "
+                               "VALUES (?, 1, '', 'Cylinder head coil', '30 mm', 'mm', '', 1, 'legend')", (sid,))
+    assert "30 mm" in {r["value"] for r in torque_lib.get_spec("cylinder head coil")}
+    assert "30 mm" not in {r["value"] for r in torque_lib.get_spec("cylinder head coil torque")}
+
+
 def test_a_code_matches_only_as_its_own_word():
     assert app._names_code("Overview - Front Brakes FN 3", ["FN3"]) and app._names_code("Brakes FNR-G", ["FNR-G"])
     assert not app._names_code("Oil Filter, 2.0L TFSI", ["FSI"]) and not app._names_code("M140", ["M14"])

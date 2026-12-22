@@ -13,6 +13,7 @@
 - Each value shows the heading it is under, which often names the version ("Front Brakes FNR-G"), because the same bolt
   can have 200 Nm on one brake version and 190 Nm on another. "FN 3" in a manual now matches "FN3" in a question.
   When the question names a version, thread or engine code, its values come first and the rest are set apart.
+- A torque question gets only torque values, never a length or temperature.
 
 ## Unreleased: Docling PDF parser with Granite-Docling-v2-2B
 
