@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased: torque lookup
+
+### Fixed
+- **`get_spec` could answer with another part's torque.** On the owner's Brake System and Maintenance Procedures
+  manuals, "wheel bolts" returned 8 Nm (a wheel speed sensor bolt) instead of 120 Nm, and "spark plugs" returned
+  5-50 Nm (a torque wrench's range). Rows are now ranked on words the manual prints together, rarer words count more,
+  and a value found in running text carries the lines printed above it. Torque-wrench ranges and engine sizes
+  ("2.0L TFSI") are never offered as specs.
+- `get_spec` always adds the manual pages the normal search finds, and tells the model to use a value only when its
+  line or page names the part asked about. No re-indexing is needed.
+- Each value shows the heading it is under, which often names the version ("Front Brakes FNR-G"), because the same bolt
+  can have 200 Nm on one brake version and 190 Nm on another. "FN 3" in a manual now matches "FN3" in a question.
+  When the question names a version, thread or engine code, its values come first and the rest are set apart.
+- A torque question gets only torque values, never a length or temperature.
+
 ## Unreleased: Docling PDF parser with Granite-Docling-v2-2B
 
 ### Added
