@@ -3578,6 +3578,12 @@ def _is_engine_size(notes: str, value: str, unit: str) -> bool:
 SPEC_CODE_RE = re.compile(r"\b(?=[A-Z0-9-]*[A-Z])[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)*\b")
 
 
+def _names_code(text: str, codes: list[str]) -> bool:
+    """One of the codes is in the text as a word of its own: "FN 3" is FN3, but TFSI is not FSI."""
+    return any(re.search(r"(?<![A-Za-z0-9])" + r"[\s-]?".join(re.findall(r"[A-Z]+|\d+", c)) + r"(?![A-Za-z0-9])", text)
+               for c in codes)
+
+
 def _spec_context(lines: list[str], note: str) -> str:
     """The lines printed just above a value's own line ("Tighten wheel bolts in diagonal sequence to the following
     tightening torque." above "Tightening specification: 120 Nm"). "" when the line occurs more than once on the page."""
@@ -4734,10 +4740,8 @@ class GetSpecTool(Tool):
         out = [f'Values found for "{query}":' if rows else f'No specs found for "{query}" in the value list.']
         # A small model still took the FN3 torque for a question about FNR-G with both in one list, so values under
         # the version (or thread, engine ...) the query names are set apart from the rest.
-        plain = lambda t: re.sub(r"[\W_]+", "", t or "").upper()  # noqa: E731
         codes = [c for c in SPEC_CODE_RE.findall(query) if c not in SPEC_TORQUE_UNITS]
-        named = lambda r: any(plain(c) in plain(f"{r['section']} {r['context']} {r['part']} {r['notes']}")  # noqa: E731
-                              for c in codes)
+        named = lambda r: _names_code(f"{r['section']} {r['context']} {r['part']} {r['notes']}", codes)  # noqa: E731
         mine = [r for r in rows if named(r)]
         split_at = len(mine) if 0 < len(mine) < len(rows) else None
         if split_at:

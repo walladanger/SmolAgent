@@ -162,6 +162,11 @@ def test_get_spec_tool_always_shows_the_best_pages(torque_lib):
     assert "if the manuals don't give the value, say so" in out
 
 
+def test_a_code_matches_only_as_its_own_word():
+    assert app._names_code("Overview - Front Brakes FN 3", ["FN3"]) and app._names_code("Brakes FNR-G", ["FNR-G"])
+    assert not app._names_code("Oil Filter, 2.0L TFSI", ["FSI"]) and not app._names_code("M140", ["M14"])
+
+
 def test_spec_filters_keep_real_values():
     assert app._is_tool_range("Torque Wrench 5-50 Nm -VAG1331-", "5-50 Nm")
     assert not app._is_tool_range("Tighten to 50 Nm with Torque Wrench 5-50 Nm", "50 Nm")
