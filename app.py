@@ -3574,6 +3574,10 @@ def _is_engine_size(notes: str, value: str, unit: str) -> bool:
     return at >= 0 and _ENGINE_SIZE_RE.match(notes[at + len(value):]) is not None
 
 
+# A version, thread or engine code in a question: "FNR-G", "FN3", "C60", "M24", "TFSI".
+SPEC_CODE_RE = re.compile(r"\b(?=[A-Z0-9-]*[A-Z])[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)*\b")
+
+
 def _spec_context(lines: list[str], note: str) -> str:
     """The lines printed just above a value's own line ("Tighten wheel bolts in diagonal sequence to the following
     tightening torque." above "Tightening specification: 120 Nm"). "" when the line occurs more than once on the page."""
@@ -4728,7 +4732,20 @@ class GetSpecTool(Tool):
         if not rows and not hits:
             return f'No specs found for "{query}". Try search_manuals.'
         out = [f'Values found for "{query}":' if rows else f'No specs found for "{query}" in the value list.']
-        for r in rows:
+        # A small model still took the FN3 torque for a question about FNR-G with both in one list, so values under
+        # the version (or thread, engine ...) the query names are set apart from the rest.
+        plain = lambda t: re.sub(r"[\W_]+", "", t or "").upper()  # noqa: E731
+        codes = [c for c in SPEC_CODE_RE.findall(query) if c not in SPEC_TORQUE_UNITS]
+        named = lambda r: any(plain(c) in plain(f"{r['section']} {r['context']} {r['part']} {r['notes']}")  # noqa: E731
+                              for c in codes)
+        mine = [r for r in rows if named(r)]
+        split_at = len(mine) if 0 < len(mine) < len(rows) else None
+        if split_at:
+            out = [f'Values found for "{query}", marked {" / ".join(codes)}:']
+            rows = mine + [r for r in rows if not named(r)]
+        for n, r in enumerate(rows):
+            if n == split_at:
+                out.append(f"Values NOT marked {' / '.join(codes)} (other versions or parts, or no version shown):")
             # A page can hold several sections and a value gets only one of them, so the lines above it win.
             near = (f" [printed under: {r['context']}]" if r["context"] else
                     f" [section: {r['section']}]" if r["section"] else "")

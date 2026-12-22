@@ -146,6 +146,8 @@ def test_get_spec_shows_which_version_a_value_is_for(torque_lib):
         assert torque_lib.get_spec(query)[0]["value"] == value
         first = app.GetSpecTool(torque_lib).forward(query=query).splitlines()[1]
         assert f"{value} [section: Overview - Front Brakes {name}]" in first
+    out = app.GetSpecTool(torque_lib).forward(query="ribbed bolt FNR-G")
+    assert out.index("190 Nm") < out.index("Values NOT marked FNR-G") < out.index("200 Nm")
 
 
 def test_get_spec_never_offers_a_torque_wrench_range_or_engine_size(torque_lib):

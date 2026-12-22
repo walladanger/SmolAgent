@@ -12,6 +12,7 @@
   line or page names the part asked about. No re-indexing is needed.
 - Each value shows the heading it is under, which often names the version ("Front Brakes FNR-G"), because the same bolt
   can have 200 Nm on one brake version and 190 Nm on another. "FN 3" in a manual now matches "FN3" in a question.
+  When the question names a version, thread or engine code, its values come first and the rest are set apart.
 
 ## Unreleased: Docling PDF parser with Granite-Docling-v2-2B
 
