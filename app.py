@@ -2934,10 +2934,12 @@ class Library:
         """Spec rows (values as printed) whose part, item, notes, nearby lines or section match the query's words, best
         match first. Words that sit next to each other in the query ("wheel bolts") count extra when the manual has them
         together, so another bolt near a wheel doesn't win. A torque wrench's own range is never returned. Each:
-        evidence_id, file, page, citation, part, item, value, unit, notes, context, checked, tier. context = the lines
-        printed just above a value that was found in running text; they say what the value is for."""
+        evidence_id, file, page, citation, part, item, value, unit, notes, context, section, checked, tier. context =
+        the lines printed just above a value that was found in running text; they say what the value is for. section =
+        the heading it is under, which often names the version ("Front Brakes FNR-G")."""
         stem = lambda t: t[:-1] if t.endswith("s") and len(t) > 3 else t  # noqa: E731
-        split = lambda t: [stem(w) for w in re.split(r"[\W_]+", (t or "").lower()) if w]  # noqa: E731
+        join = lambda t: re.sub(r"\b([A-Z]{2,4}) (\d{1,2})\b", r"\1\2", t or "")  # noqa: E731 - "FN 3" is "FN3"
+        split = lambda t: [stem(w) for w in re.split(r"[\W_]+", join(t).lower()) if w]  # noqa: E731
         words = [w for w in split(query) if len(w) > 2 or w.isdigit()]
         torque = any(w in SPEC_TORQUE_WORDS for w in words)
         words = [w for w in words if w not in SPEC_GENERIC_WORDS] or words  # "torque" alone fits every bolt
@@ -2983,7 +2985,7 @@ class Library:
                 scored.append((score, r[9], -r[0], r, context))
         scored.sort(key=lambda t: (-t[0], -t[1], -t[2]))
         return [{"evidence_id": f"spec:{r[0]}", "file": r[10], "page": r[2], "citation": f"({r[10]}, p.{r[2]})",
-                 "item": r[3], "part": r[4], "value": r[6], "unit": r[7], "notes": r[8], "context": context,
+                 "item": r[3], "part": r[4], "value": r[6], "unit": r[7], "notes": r[8], "context": context, "section": r[12],
                  "checked": bool(r[9]), "tier": r[11]} for _s, _c, _i, r, context in scored[:k]]
 
     def tables_on(self, file: str, page: int) -> list[str]:
@@ -4727,14 +4729,18 @@ class GetSpecTool(Tool):
             return f'No specs found for "{query}". Try search_manuals.'
         out = [f'Values found for "{query}":' if rows else f'No specs found for "{query}" in the value list.']
         for r in rows:
-            near = f" [printed under: {r['context']}]" if r["context"] else ""
+            # A page can hold several sections and a value gets only one of them, so the lines above it win.
+            near = (f" [printed under: {r['context']}]" if r["context"] else
+                    f" [section: {r['section']}]" if r["section"] else "")
             out.append(f"[{r['tier']}] {r['citation']} {' - '.join(x for x in (r['item'], r['part']) if x)}: {r['value']}"
                        + (f" ({' / '.join(ln for ln in (r['notes'] or '').splitlines() if ln)[:160]})" if r["notes"] else "")
                        + near + ("" if r["checked"] else " [unchecked]") + f" {r['evidence_id']}")
         if hits:
             out.append("Manual pages that match best:")
             out += [f"{h.citation or f'({h.file}, p.{h.page})'} {h.snippet} {h.evidence_id}" for h in hits]
-        out.append("Use a value only if its line or page names the part asked about; other lines are for other parts. If "
+        out.append("Use a value only if its line or page names the part asked about; other lines are for other parts. When "
+                   "the same part has different values, use the one whose section names the version asked about; if "
+                   "the question names no version, give each value with its version. If "
                    "none does, open the best page, and if the manuals don't give the value, say so.")
         return "\n".join(out)
 

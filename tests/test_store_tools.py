@@ -133,6 +133,21 @@ def test_get_spec_puts_the_named_part_first(torque_lib, query):
     assert "[printed under: " in app.GetSpecTool(torque_lib).forward(query=query)
 
 
+def test_get_spec_shows_which_version_a_value_is_for(torque_lib):
+    """The same bolt has another torque on each brake version, and only the heading says which is which."""
+    with torque_lib._lock:
+        sid = torque_lib._db.execute("SELECT id FROM sources WHERE status='ok'").fetchone()[0]
+        for title, value in (("Overview - Front Brakes FN 3", "200 Nm"), ("Overview - Front Brakes FNR-G", "190 Nm")):
+            sec = torque_lib._db.execute("INSERT INTO sections (source_id, title, level) VALUES (?, ?, 1)",
+                                         (sid, title)).lastrowid
+            torque_lib._db.execute("INSERT INTO specs (source_id, section_id, page, item, part, value, unit, notes, "
+                                   "checked, method) VALUES (?, ?, 1, '7', 'Ribbed Bolt', ?, 'Nm', '', 1, 'legend')", (sid, sec, value))
+    for query, value, name in (("ribbed bolt FNR-G", "190 Nm", "FNR-G"), ("ribbed bolt FN3", "200 Nm", "FN 3")):
+        assert torque_lib.get_spec(query)[0]["value"] == value
+        first = app.GetSpecTool(torque_lib).forward(query=query).splitlines()[1]
+        assert f"{value} [section: Overview - Front Brakes {name}]" in first
+
+
 def test_get_spec_never_offers_a_torque_wrench_range_or_engine_size(torque_lib):
     rows = torque_lib.get_spec("spark plug torque wrench TFSI engine")
     assert not {"5-50 Nm", "2.0L"} & {r["value"] for r in rows}
