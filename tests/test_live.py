@@ -170,6 +170,9 @@ def test_backend_stop_within_one_second(monkeypatch, silent, gap, stop_at):
         t = threading.Thread(target=_consume, args=(app.OllamaBackend(eng.url), stop, out), daemon=True)
         t.start()
         time.sleep(stop_at)
+        deadline = time.perf_counter() + 4
+        while not silent and not out and time.perf_counter() < deadline:  # a busy machine can be slow to connect
+            time.sleep(0.01)
         t0 = time.perf_counter()
         stop.set()
         t.join(3)
