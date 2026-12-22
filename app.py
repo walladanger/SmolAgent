@@ -10023,14 +10023,32 @@ Decide which version the manual supports. Reply with JSON only:
 Copy the quote exactly; a version without a matching quote is rejected."""
 
 
-def debate_prompt(question: str, d: dict, texts: dict, history: list[str]) -> str:
+def pages_budget(num_ctx: int) -> int:
+    """Characters of page text a check prompt may hold: about 60 % of the context at 2.5 characters a token (torque
+    tables are dense), so the steps, the thinking and the reply still fit. Ollama drops what doesn't fit silently."""
+    return int(num_ctx * 1.5)
+
+
+def pages_block(texts: dict, budget: int) -> tuple[str, list[tuple[str, int]]]:
+    """The cited pages for a check prompt, whole when they fit `budget` characters together; otherwise the longest
+    are cut to an equal share. Returns the text and the pages that were cut."""
+    left, cap = budget, {}
+    for i, k in enumerate(sorted(texts, key=lambda k: len(texts[k]))):
+        cap[k] = min(len(texts[k]), left // (len(texts) - i))
+        left -= cap[k]
+    cut = [k for k in texts if cap[k] < len(texts[k])]
+    return "\n".join(f"--- {f} p.{p} ---\n{t[:cap[(f, p)]]}" for (f, p), t in texts.items()) or "(no page text)", cut
+
+
+def debate_prompt(question: str, d: dict, texts: dict, history: list[str], budget: int) -> str:
     cite = lambda r: f"{r['file']} p.{r['page']}" if r else "no page"  # noqa: E731
-    pages = "\n".join(f"--- {f} p.{p} ---\n{t[:3000]}" for (f, p), t in texts.items()) or "(no page text)"
+    pages, _ = pages_block(texts, budget)
     hist = ("Earlier replies:\n" + "\n".join(history[-4:])) if history else ""
     return DEBATE_PROMPT.format(question=question[:500], what=d["what"], a=d["a"]["show"], b=d["b"]["show"],
                                 pa=cite(d["a"].get("page")), pb=cite(d["b"].get("page")), pages=pages, history=hist)
 
 
+REVIEW_HEADER = {"full": "checked by", "partial": "partly checked by", "none": "not checked by"}  # agreement status
 REVIEW_PROMPT = """Check this answer to a repair question against the manual pages it cites.
 Question: {question}
 Answer steps:
@@ -10043,11 +10061,10 @@ For every number, size or part name that the cited page contradicts, give a corr
 Reply {{"corrections": []}} when everything matches the pages."""
 
 
-def review_prompt(question: str, data: dict, texts: dict) -> str:
+def review_prompt(question: str, data: dict, pages: str) -> str:
     steps = "\n".join(f"{i}. {s.get('title', '')}: {_step_blob(s)} "
                       f"({s['page']['file']} p.{s['page']['page']})" if s.get("page") else f"{i}. {s.get('title', '')}: {_step_blob(s)}"
                       for i, s in enumerate(data.get("steps", []), 1))
-    pages = "\n".join(f"--- {f} p.{p} ---\n{t[:3000]}" for (f, p), t in texts.items()) or "(no page text)"
     return REVIEW_PROMPT.format(question=question[:500], steps=steps, pages=pages)
 
 
@@ -11644,7 +11661,7 @@ class Core:
                 data = self._review(question, data, b, b_name)
             session.ctx_used = self._last_usage
             session.history.append((question[-300:], f"{data['title']}: {data['intro'][:200]}"))
-            yield Event("answer", data["intro"] or data["title"], [], f"{header} · checked by {b_name}", data)
+            yield Event("answer", data["intro"] or data["title"], [], f"{header} · {REVIEW_HEADER[data['agreement']['status']]} {b_name}", data)
         except Exception as e:
             yield Event("error", self._answer_error(role_name, e))
 
@@ -11680,7 +11697,7 @@ class Core:
                 yield Event("step", f"debating step {d['step']} ({d['what']}), round {rnd}")
                 votes = []
                 for m, lab in ((a, labels[0]), (b, labels[1])):
-                    prompt = debate_prompt(question, d, texts, history)
+                    prompt = debate_prompt(question, d, texts, history, pages_budget(self.settings.num_ctx))
                     try:
                         with TELEMETRY.context(purpose="debate", member=lab):
                             reply = _json_blob(_model_text(m, prompt)) or {}
@@ -11733,33 +11750,55 @@ class Core:
 
     def _review(self, question: str, data: dict, b: "ChatModel", b_name: str) -> dict:
         """Review mode: the second model checks each value against the cited page; a correction is applied
-        only when it quotes the page."""
-        refs = [s["page"] for s in data.get("steps", []) if s.get("page")]
-        texts = self._page_texts(refs)
+        only when it quotes the page. `agreement.status` says what was really checked: "full", "partial" (some of
+        it couldn't be; the notes say what) or "none" (no usable reply, or no page to check against)."""
+        cited = list(dict.fromkeys((s["page"]["file"], s["page"]["page"]) for s in data.get("steps", []) if s.get("page")))
+        texts = {k: t for k, t in self._page_texts(cited).items() if t}
         out = json.loads(json.dumps(data))
-        prompt = review_prompt(question, data, texts)
-        try:
-            reply = _json_blob(_model_text(b, prompt)) or {}
-        except Exception as e:  # noqa: BLE001
-            out["agreement"] = {"mode": "review", "models": [b_name], "corrections": [],
-                                "notes": [f"{b_name} couldn't check the answer: {_one_line(e)}"]}
+
+        def finish(status: str, done: list[dict], notes: list[str]) -> dict:
+            out["agreement"] = {"mode": "review", "models": [b_name], "status": status, "corrections": done, "notes": notes}
+            TELEMETRY.model("council", f"{b_name}: review {status}, {len(done)} correction(s)", member=b_name,
+                            status=status, notes=notes)
             return out
+
+        if not texts:
+            return finish("none", [], [f"{b_name} couldn't check the answer: it has no manual page to check against."])
+        pages, cut = pages_block(texts, pages_budget(self.settings.num_ctx))
+        try:
+            reply = _json_blob(_model_text(b, review_prompt(question, data, pages)))
+        except Exception as e:  # noqa: BLE001
+            return finish("none", [], [f"{b_name} couldn't check the answer: {_one_line(e)}"])
+        found = reply.get("corrections") if reply else None
+        if not isinstance(found, list):  # an empty or unreadable reply is not an all-clear
+            return finish("none", [], [f"{b_name} didn't give a usable reply, so this answer was not checked."])
+        notes = [f"{f} p.{p} has no readable text, so it wasn't checked." for f, p in cited if (f, p) not in texts]
+        notes += [f"{f} p.{p} is too long for the context size, so only its first part was checked." for f, p in cut]
+        notes += [f"Step {i} gives a value but cites no page, so it wasn't checked."
+                  for i, s in enumerate(data["steps"], 1) if not s.get("page") and _values(_step_blob(s))]
         done = []
-        for c in (reply.get("corrections") or [])[:10]:
-            if not isinstance(c, dict):
-                continue
+        for c in found[:10]:
+            c = c if isinstance(c, dict) else {}
             n, old, new, quote = c.get("step"), str(c.get("old") or ""), str(c.get("new") or ""), str(c.get("quote") or "")
-            if not isinstance(n, int) or not 1 <= n <= len(out["steps"]) or not old or not new:
-                continue
-            st = out["steps"][n - 1]
-            page = st.get("page") and texts.get((st["page"]["file"], st["page"]["page"]), "")
-            if not page or not _quoted(quote, page) or new not in quote or old not in st["text"]:
+            st = out["steps"][n - 1] if isinstance(n, int) and 1 <= n <= len(out["steps"]) else None
+            page = st and st.get("page") and texts.get((st["page"]["file"], st["page"]["page"]), "")
+            if not old or not new or not page or not _quoted(quote, page) or new not in quote or old not in st["text"]:
+                notes.append(f"{b_name} questioned step {n} (“{old}” to “{new}”) without proof from the cited page, "
+                             "so nothing was changed." if st and old and new else
+                             f"{b_name} raised a point that couldn't be read, so nothing was changed.")
                 continue
             st["text"] = st["text"].replace(old, new)
             st["chips"] = [ch.replace(old, new) for ch in st.get("chips", [])]
             done.append({"step": n, "old": old, "new": new, "quote": quote})
-        out["agreement"] = {"mode": "review", "models": [b_name], "corrections": done, "notes": []}
-        return out
+            whole = re.compile(rf"(?<![\w.,]){re.escape(old)}(?![.,]?\w)")  # "5 Nm" is not part of "35 Nm"
+            if out.get("kind") == "look" and whole.search(out.get("value") or ""):  # the headline repeats the step's value
+                if any(whole.search(_step_blob(s)) for s in out["steps"] if s is not st):
+                    notes.append(f"The headline still says “{old}”: another step gives that value too, so check it.")
+                else:
+                    out["value"] = whole.sub(lambda _: new, out["value"])
+        if len(found) > 10:
+            notes.append(f"{b_name} raised {len(found)} points; only the first 10 were looked at.")
+        return finish("partial" if notes else "full", done, notes)
 
 
 # ===== PERF =====
