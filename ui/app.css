@@ -359,6 +359,18 @@ body.pointing .chrow .cxw{display:none}
 .stepper span{flex:1;min-width:90px;padding:8px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--line);font-size:13px;color:var(--mute)}
 .stepper span.on{border-color:var(--acc);color:var(--ink);font-weight:600}
 .stepper span.done{color:var(--ok)}
+.mico{flex:none;display:inline-grid;place-items:center;width:32px;height:32px;border-radius:8px;color:#fff;font:700 14px "Barlow Semi Condensed",sans-serif}
+.mlist{list-style:none;margin:0;padding:0;max-height:380px;overflow-y:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.mdrow{display:grid;grid-template-columns:32px minmax(0,1fr) 90px 170px auto;gap:4px 12px;align-items:center;padding:8px 12px}
+.mdrow+.mdrow{border-top:1px solid var(--line)}
+.mdname{display:grid}.mdname code{overflow-wrap:anywhere}.mdname small{color:var(--mute);font-size:12px;overflow-wrap:anywhere}
+.msize{text-align:right;font-variant-numeric:tabular-nums}
+.mq{display:flex;align-items:center;gap:8px;font-size:13px}.mq.mute{color:var(--mute)}
+.qbar{display:inline-flex;gap:2px;flex:none}.qbar i{width:5px;height:14px;border-radius:2px;background:var(--line)}.qbar i.on{background:var(--ok)}
+.mpick{display:flex;gap:4px}.mpick button{padding:4px 10px;font-size:13px}.mpick button.on{background:var(--sel);border-color:var(--acc);color:var(--acc-ink);font-weight:600}
+.mprov{margin:4px 0 -4px;font-size:14px;color:var(--mute)}
+.mpre summary{cursor:pointer;font-weight:600;padding:6px 0}
+@media (max-width:760px){.mdrow{grid-template-columns:32px minmax(0,1fr) auto}.mdrow .mq{grid-column:2}.mdrow .mpick{grid-column:2/-1}}
 .wnav{display:flex;justify-content:space-between;margin-top:20px;gap:8px}
 .lib{width:100%;border-collapse:collapse}
 .lib th{text-align:left;font-size:13px;color:var(--mute);font-weight:500;padding:8px;border-bottom:1px solid var(--line)}

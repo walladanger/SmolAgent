@@ -195,6 +195,9 @@ Status: `[ ]` open · `[~]` in progress (who, date, where stopped) · `[x]` done
 ### Docling PDF parser (owner request 2026-12-12, outside the stage order)
 - [x] TD.1 Docling as the PDF parser with Granite-Docling-v2-2B as the default VLM: setup download, Auto/VLM/Standard/Legacy setting, typed chunks with `chunks.meta_json`, parse cache, fallbacks, Re-index all (done: PR #12 merged as c77c846, 2026-12-12) → [w] owner: first launch from `Start SmolAgent.bat` on the GPU PC (2B download), Re-index all, ask for a torque table
 
+### First-run setup rework (owner request 2026-12-28, outside the stage order)
+- [~] SU.1 Setup order Providers → Models → Engine → GPUs → Download → Ready; the user's own GGUF model folder (linked, not copied); icon, size and quality per model, local first then cloud (Claude, 2026-12-28, branch `claude/project-thread-loxmh9`, in review) → [w] owner: pick `D:\Models`, add Qwen4 and ask a question
+
 ### Deferred by the owner (do not start unasked)
 - [ ] D-1 Donut glow (removed 2026-12-04, "we'll come back to another time")
 - [ ] D-2 Per-donut monitor settings: colours, styles, function ("we'll work on specifications later")

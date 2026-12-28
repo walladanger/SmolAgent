@@ -12,7 +12,8 @@ The repo is private. Sign in to GitHub, open **Releases**, and download `SmolAge
    the app.
 2. Windows SmartScreen may warn that the app is unrecognized (it is unsigned). Click **More info**, then
    **Run anyway**.
-3. The first launch opens **Set up SmolAgent**: engine → GPUs → model setup → download → your manuals folder.
+3. The first launch opens **Set up SmolAgent**: cloud providers (optional) → models → engine → GPUs → download → your manuals
+   folder. Already have GGUF models on this PC? Choose their folder on the Models step and nothing is downloaded.
    The engine (about 1.5 GB) and the models download with progress bars; then SmolAgent reads your PDFs once.
    You can run the wizard again from Settings.
 

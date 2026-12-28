@@ -66,6 +66,7 @@ class Settings:
     provider: str = "engine"  # local backend: engine | ollama
     engine_port: int = 11435
     engine_models_dir: str = ""  # "" means data_dir()/models
+    model_folder: str = ""  # the user's own folder of GGUF files, listed under "On this PC"; "" = none picked
     ollama_url: str = "http://localhost:11434"
     num_ctx: int = 32768
     thorough_provider: str = "local"  # local | anthropic | openai | gemini
@@ -6894,6 +6895,7 @@ AGENT_LOOPS: dict[str, tuple[str, Callable[..., Any]]] = {
 # ===== ENGINE =====
 import shutil  # noqa: E402
 import socket  # noqa: E402
+import struct  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -7492,6 +7494,7 @@ class ModelInfo:
     name: str
     size_bytes: int
     tools: bool | None
+    quant: str = ""  # e.g. Q4_K_M, as the backend reports it
 
 
 @dataclass
@@ -7576,6 +7579,125 @@ def parse_library_search(html: str) -> list[LibraryModel]:
     return out
 
 
+# ---- the user's own model folder (GGUF files) ----
+_GGUF_SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}  # value type -> bytes
+_GGUF_FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M",
+                    18: "Q6_K", 32: "BF16"}
+_QUANT_RE = re.compile(r"(?i)(?<![a-z0-9])((?:ud-)?i?q\d(?:_[a-z0-9]+)*|bf16|f16|f32)(?![a-z0-9])")
+_SHARD_RE = re.compile(r"(?i)-(\d{5})-of-(\d{5})$")
+_HELPER_RE = re.compile(r"(?i)(^|[-_. ])(mtp|dflash\d*|draft|mmproj|embedding|encoder|reranker)([-_. ]|$)")
+_HELPER_ARCH = re.compile(r"(?i)clip|dflash|bert|t5|encoder|embedding")
+
+
+@dataclass
+class LocalModel:
+    """One chat model found in the user's model folder."""
+    name: str  # the name the engine will know it by, made from the file name
+    files: list[Path]  # every part, in order, then the vision projector
+    size_bytes: int  # all parts, without the projector
+    quant: str
+    vision: bool
+    error: str = ""  # why it can't be used (a part is missing)
+
+
+def gguf_header(path: Path) -> dict:
+    """The general.* and split.* values of a GGUF file, plus "chat": it has a tokenizer. {} when it isn't GGUF.
+    Stops at the tokenizer, so a 60 GB file is read in a millisecond."""
+    out: dict = {}
+
+    def num(f, fmt: str) -> int:
+        return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+
+    def text(f) -> str:
+        n = num(f, "<Q")
+        if n > 1 << 24:
+            raise ValueError("string too long")
+        return f.read(n).decode("utf-8", "replace")
+
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF" or num(f, "<I") < 2:
+                return {}
+            num(f, "<Q")
+            for _ in range(min(num(f, "<Q"), 10_000)):
+                key, kind = text(f), num(f, "<I")
+                if key.startswith("tokenizer."):
+                    out["chat"] = True
+                    break
+                if kind == 8:
+                    val: object = text(f)
+                elif kind == 9:
+                    val, item, n = None, num(f, "<I"), num(f, "<Q")
+                    if item == 8:
+                        for _ in range(n):
+                            text(f)
+                    else:
+                        f.seek(_GGUF_SCALAR[item] * n, 1)
+                else:
+                    val = int.from_bytes(f.read(_GGUF_SCALAR[kind]), "little")
+                if key.startswith(("general.", "split.")):
+                    out[key] = val
+    except (OSError, ValueError, KeyError, struct.error):
+        return {}
+    return out
+
+
+def _model_slug(text: str) -> str:
+    return re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9._-]+", "-", text.lower())).strip("-._")
+
+
+def scan_model_folder(folder: str | Path) -> list[LocalModel]:
+    """Chat models (GGUF) in `folder` and its subfolders. Parts of a split model are one entry; helper files
+    (vision projectors, draft models, encoders, image models) aren't listed. The same model in two places is
+    listed once. The files are only read, never changed."""
+    paths = sorted((Path(d) / n for d, _, names in os.walk(folder) for n in names if n.lower().endswith(".gguf")),
+                   key=lambda p: (len(p.parts), str(p).lower()))
+    projectors: dict[Path, list[Path]] = {}
+    for p in paths:
+        if "mmproj" in p.name.lower():
+            projectors.setdefault(p.parent, []).append(p)
+    found: list[LocalModel] = []
+    for p in paths:
+        shard = _SHARD_RE.search(p.stem)
+        stem = p.stem[:shard.start()] if shard else p.stem
+        if (shard and int(shard[1]) != 1) or _HELPER_RE.search(stem):
+            continue
+        head = gguf_header(p)
+        if (not head.get("chat") or head.get("general.type", "model") != "model"
+                or _HELPER_ARCH.search(str(head.get("general.architecture") or ""))):
+            continue
+        parts, error = [p], ""
+        if shard:
+            parts = [p.with_name(f"{stem}-{i:05d}-of-{shard[2]}{p.suffix}") for i in range(1, int(shard[2]) + 1)]
+            gone = [i for i, x in enumerate(parts, 1) if not x.is_file()]
+            if gone:
+                error = f"Part {gone[0]} of {len(parts)} is missing from the folder."
+                parts = [x for x in parts if x.is_file()]
+        try:
+            size = sum(x.stat().st_size for x in parts)
+        except OSError:
+            continue
+        q = _QUANT_RE.search(stem)
+        quant = q[1].upper() if q else _GGUF_FILE_TYPES.get(head.get("general.file_type"), "")
+        base = _model_slug(stem[:q.start()] + "-" + stem[q.end():] if q else stem) or "model"
+        eye = None
+        for m in projectors.get(p.parent, []):  # the projector named after this model, or one with no model name
+            own = _model_slug(_QUANT_RE.sub("", re.sub(r"(?i)mmproj", "", m.stem)))
+            if own in base and (eye is None or len(own) > eye[0]):
+                eye = (len(own), m)
+        found.append(LocalModel(f"{base}:{quant.lower() or 'latest'}", parts + ([eye[1]] if eye else []), size, quant,
+                                eye is not None, error))
+    out: dict[str, LocalModel] = {}
+    for m in found:
+        name, n = m.name, 2
+        while name in out and out[name].size_bytes != m.size_bytes:  # same file name, another model
+            name, n = f"{m.name}-{n}", n + 1
+        if name not in out or (out[name].error and not m.error) or (m.vision and not out[name].vision and not m.error):
+            m.name = name
+            out[name] = m
+    return sorted(out.values(), key=lambda m: m.name)
+
+
 class Models:
     """Model manager for any Ollama-compatible base URL."""
 
@@ -7598,7 +7720,8 @@ class Models:
             except Exception:
                 _mlog.debug("show failed for %s", name, exc_info=True)
                 tools = None
-            out.append(ModelInfo(name, int(m.get("size") or 0), tools))
+            out.append(ModelInfo(name, int(m.get("size") or 0), tools,
+                                 str((m.get("details") or {}).get("quantization_level") or "")))
         return out
 
     def pull(self, name: str, cancel: threading.Event | None = None) -> Iterator[PullProgress]:
@@ -7640,6 +7763,69 @@ class Models:
                     return
         finally:
             r.close()
+
+    def add_local(self, m: LocalModel, store: Path | None) -> Iterator[PullProgress]:
+        """Make a model from the user's folder known to the backend. `store` is the backend's models folder, when
+        known: on the same drive the files are linked into it, so nothing is copied; otherwise they are copied.
+        The user's own files are never changed, and deleting the model in the app leaves them where they are."""
+        if m.error:
+            raise ModelError(m.error)
+        total, done, digests = sum(f.stat().st_size for f in m.files), 0, []
+        TELEMETRY.app("model", f"Adding {m.name} from the model folder")
+        for f in m.files:
+            h = hashlib.sha256()
+            with open(f, "rb") as fh:
+                while chunk := fh.read(8 << 20):
+                    h.update(chunk)
+                    done += len(chunk)
+                    yield PullProgress("checking the file", done, total)
+            digests.append(h.hexdigest())
+        made: list[Path] = []  # added to the store by this call: taken out again if the backend refuses the model
+        try:
+            for f, digest in zip(m.files, digests):
+                url = f"{self.base}/api/blobs/sha256:{digest}"
+                if requests.head(url, timeout=30).status_code == 200:
+                    continue
+                blob = store / "blobs" / f"sha256-{digest}" if store else None
+                if blob and not blob.exists():
+                    made.append(blob)
+                    try:
+                        blob.parent.mkdir(parents=True, exist_ok=True)
+                        os.link(f, blob)
+                        if requests.head(url, timeout=30).status_code == 200:
+                            continue
+                        blob.unlink()  # not the folder this backend uses
+                        made.remove(blob)
+                    except OSError:  # another drive, or one without links
+                        pass
+                size = f.stat().st_size
+                if blob and shutil.disk_usage(blob.parent).free < size + (2 << 30):
+                    raise ModelError(f"Not enough space: {f.name} has to be copied to {store} ({size / 1e9:.0f} GB). "
+                                     "Put the engine's models folder on the same drive as your model folder "
+                                     "(Settings → Engine) and nothing is copied.")
+                yield PullProgress("copying to the engine", total, total)
+                with open(f, "rb") as fh:
+                    requests.post(url, data=fh, timeout=(10, None)).raise_for_status()
+            r = requests.post(f"{self.base}/api/create", stream=True, timeout=(10, None),
+                              json={"model": m.name, "files": {f.name: f"sha256:{d}" for f, d in zip(m.files, digests)}})
+            with contextlib.closing(r):
+                last = {}
+                for line in r.iter_lines():
+                    if line:
+                        last = json.loads(line)
+                        if last.get("error"):
+                            raise ModelError(str(last["error"]))
+                        yield PullProgress(str(last.get("status", "")), total, total)
+                r.raise_for_status()
+            if last.get("status") != "success":
+                raise ModelError("The engine didn't finish adding the model.")
+        except Exception as e:
+            for blob in made:
+                with contextlib.suppress(OSError):
+                    blob.unlink()
+            TELEMETRY.error("model", f"Adding {m.name} failed: {_one_line(e)}", e)
+            raise
+        TELEMETRY.app("model", f"Added {m.name} from the model folder")
 
     def delete(self, name: str) -> None:
         r = requests.delete(f"{self.base}/api/delete", json={"model": name}, timeout=10)
@@ -10585,6 +10771,27 @@ class Core:
         if base is None:
             raise EngineError(self.status().text)
         return Models(base)
+
+    def local_models(self) -> list[LocalModel]:
+        """The chat models in the user's model folder; [] when none is picked or it's gone."""
+        folder = self.get_settings().model_folder
+        return scan_model_folder(folder) if folder and Path(folder).is_dir() else []
+
+    def _model_store(self) -> Path | None:
+        """The folder the local backend keeps its models in, or None when it isn't on this PC."""
+        s = self.get_settings()
+        if s.provider == "engine":
+            return self.engine.models_dir()
+        if (urlparse(s.ollama_url).hostname or "") not in ("localhost", "127.0.0.1", "::1"):
+            return None
+        store = Path(os.environ.get("OLLAMA_MODELS") or Path.home() / ".ollama" / "models")
+        return store if store.is_dir() else None
+
+    def fetch_model(self, name: str) -> Iterator[PullProgress]:
+        """Get a model ready to use: from the user's model folder when it's there, else by download."""
+        models = self.models()
+        mine = next((m for m in self.local_models() if m.name == name), None)
+        yield from models.add_local(mine, self._model_store()) if mine else models.pull(name)
 
     def _local_role_models(self) -> list[str]:
         """Distinct models of the roles that run on the local backend, in role order."""
@@ -13939,11 +14146,21 @@ def models_dict(core: "Core") -> dict:
         out = []
         for m in Models(base).installed():
             caps = core._capabilities(base, m.name) or []
-            out.append({"name": m.name, "gb": round(m.size_bytes / 1e9, 1), "tools": "tools" in caps,
+            out.append({"name": m.name, "gb": round(m.size_bytes / 1e9, 1), "quant": m.quant, "tools": "tools" in caps,
                         "vision": "vision" in caps, "thinking": "thinking" in caps})
         return {"models": out}
     except Exception as e:
         return {"models": [], "error": f"Couldn't list models: {_one_line(e)}"}
+
+
+def local_models_dict(core: "Core") -> dict:
+    """The user's model folder and the chat models in it, for the setup wizard."""
+    folder = core.get_settings().model_folder
+    if folder and not Path(folder).is_dir():
+        return {"folder": folder, "models": [], "error": "That folder isn't there any more. Choose it again."}
+    return {"folder": folder, "models": [
+        {"name": m.name, "gb": round(m.size_bytes / 1e9, 1), "quant": m.quant, "vision": m.vision, "error": m.error,
+         "file": str(m.files[0].relative_to(folder))} for m in core.local_models()]}
 
 
 def apply_settings_patch(s: Settings, patch: dict) -> Settings:
@@ -13972,6 +14189,10 @@ def apply_settings_patch(s: Settings, patch: dict) -> Settings:
             raise ValueError(f"{k} must be a list of names")
         if k in _CHOICES and v not in _CHOICES[k]:
             raise ValueError(f"{k} must be one of: {', '.join(_CHOICES[k])}")
+        if k == "model_folder":
+            v = v.strip().strip('"')
+            if v and not Path(v).is_dir():
+                raise ValueError("That folder doesn't exist. Pick the folder that holds your model files.")
         if k == "num_ctx" and not 2048 <= v <= 1048576:
             raise ValueError("num_ctx must be between 2048 and 1048576")
         if k == "perf_temp_limit" and not 50 <= v <= 100:
@@ -14917,6 +15138,7 @@ class Server:
                     it.update(pct=100, status="running")
                 models = self.core.models()
                 have = {m.name for m in models.installed()}
+                mine = {m.name for m in self.core.local_models()}  # in the user's own folder: added, not downloaded
                 for it in items:
                     if it["name"] in ("engine", DOCLING_SETUP_ITEM):
                         continue
@@ -14925,10 +15147,12 @@ class Server:
                         continue
                     it["status"] = "downloading"
                     try:
-                        for pr in models.pull(it["name"]):
+                        for pr in self.core.fetch_model(it["name"]):
+                            it["status"] = pr.status if pr.status in ("checking the file", "copying to the engine") \
+                                else "downloading"
                             if pr.total:
                                 it["pct"] = max(it["pct"], int(pr.completed * 100 / pr.total))
-                        it.update(pct=100, status="downloaded")
+                        it.update(pct=100, status="ready" if it["name"] in mine else "downloaded")
                     except Exception as e:
                         it.update(status="failed", error=_one_line(e))
                 self.core.preload_async()
@@ -14988,7 +15212,7 @@ class Server:
         if any(not p["finished"] for p in self.pulls.values()):
             return "Another download is still running."
         try:
-            models = self.core.models()
+            self.core.models()
         except EngineError as e:
             return str(e)
         job = {"done": 0, "total": 0, "status": "starting", "error": None, "finished": False}
@@ -14996,7 +15220,7 @@ class Server:
 
         def run() -> None:
             try:
-                for pr in models.pull(name):
+                for pr in self.core.fetch_model(name):
                     job.update(status=pr.status, done=max(job["done"], pr.completed), total=max(job["total"], pr.total))
                 self.core.model_pulled(name)
             except Exception as e:  # shown next to the model in Settings
@@ -15331,6 +15555,8 @@ class Server:
                                            "pack": server.core.pack_status()})
                     if url.path == "/api/models":
                         return self._json(models_dict(server.core))
+                    if url.path == "/api/local-models":
+                        return self._json(local_models_dict(server.core))
                     if url.path == "/api/gpu":
                         st = server.core.get_settings()
                         if st.cpu_only:
