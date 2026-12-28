@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased: first-run setup with providers, your own models, sizes and quality
+
+### Added
+- **Your model folder**: choose a folder of GGUF files (LM Studio, Unsloth, Hugging Face) on the Models or
+  Download step. SmolAgent lists the chat models in it, joins split files into one entry, finds the vision
+  projector and leaves out helper files (draft models, projectors, image models).
+- Picking one of those models downloads nothing. On the same drive as the engine's models the files are linked,
+  not copied; on another drive they are copied after a free-space check. Your own files are never changed.
+- **Models step**: every model with an icon, file size, and quality (from its quantization), local models first,
+  then the cloud models of each connected provider. Pick one for Thorough and one for Quick.
+
+### Changed
+- The setup steps are now Providers, Models, Engine, GPUs, Download, Ready. The ready-made setups moved into the
+  Models step.
+
 ## Unreleased: Docling PDF parser with Granite-Docling-v2-2B
 
 ### Added
