@@ -1,7 +1,6 @@
 """Minimal fake Ollama server (stdlib only): python fake_ollama.py <port>."""
 import hashlib
 import json
-import os
 import sys
 from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,8 +9,9 @@ MODELS: dict[str, dict] = {}  # name -> {"size", "modified_at", "capabilities"}
 REQUESTS: list[str] = []  # "METHOD /path" of every request except GET /_requests
 CHAT_BODIES: list[dict] = []  # every /api/chat request body, for on-the-wire checks (GET /_chat_bodies)
 LOADED: dict[str, int] = {}  # name -> size_vram, in load order
-STATE: dict = {"vram": None, "store": None}  # VRAM budget in bytes (None = unlimited); models folder on disk
-BLOBS: dict[str, int] = {}  # digest -> size, uploaded through /api/blobs
+STATE: dict = {"vram": None, "sees_links": False}  # VRAM budget in bytes (None = unlimited); finds linked files
+BLOBS: dict[str, int] = {}  # digest -> size, uploaded through /api/blobs or found as a link
+ASKED: set[str] = set()  # digests asked for once with HEAD
 GENERATES: list[list] = []  # [model, keep_alive] of every /api/generate, in order
 LAST: dict[str, dict] = {}  # request path -> last JSON body received
 CHAT_ANSWER = "Loosen the guide bolts (sample.pdf, p.1)."
@@ -49,12 +49,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _has_blob(self, digest: str) -> bool:
-        store = STATE["store"]
-        return digest in BLOBS or bool(store) and os.path.exists(os.path.join(store, "blobs", digest.replace(":", "-")))
-
     def do_HEAD(self):
-        self.send_response(200 if self._has_blob(self.path.rsplit("/", 1)[1]) else 404)
+        """Is this file in the store? With "sees_links" the first ask says no and the next one yes, as when the
+        app links the file in between (the tests check the link itself on disk)."""
+        digest = self.path.rsplit("/", 1)[1]
+        if STATE["sees_links"] and digest in ASKED:
+            BLOBS.setdefault(digest, 0)
+        ASKED.add(digest)
+        self.send_response(200 if digest in BLOBS else 404)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -95,8 +97,8 @@ class Handler(BaseHTTPRequestHandler):
             b = self._body()
             if "vram" in b:
                 STATE["vram"] = b["vram"]
-            if "store" in b:
-                STATE["store"] = b["store"]
+            if "sees_links" in b:
+                STATE["sees_links"] = bool(b["sees_links"])
             for n, m in (b.get("models") or {}).items():
                 MODELS.setdefault(n, {"size": 1000, "modified_at": "2026-01-01T00:00:00Z",
                                       "capabilities": ["completion", "tools"]}).update(m)
@@ -135,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"capabilities": MODELS[name]["capabilities"]})
         elif self.path == "/api/create":
             b = self._body()
-            if b["model"].startswith("broken") or not all(self._has_blob(d) for d in b["files"].values()):
+            if b["model"].startswith("broken") or not all(d in BLOBS for d in b["files"].values()):
                 return self._json({"error": "unsupported model"}, 400)
             MODELS[b["model"]] = {"size": 5000, "modified_at": "2026-01-01T00:00:00Z",
                                   "capabilities": ["completion", "tools"]}

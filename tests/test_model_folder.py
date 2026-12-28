@@ -103,7 +103,7 @@ def test_setup_links_the_users_file(folder_server):
     core, base, h, folder, store, fake = folder_server
     f = gguf(folder / "granite-Q4_K_M.gguf")
     before = f.read_bytes()
-    requests.post(fake + "/_config", json={"store": str(store)}, timeout=5)
+    requests.post(fake + "/_config", json={"sees_links": True}, timeout=5)
     it = _pick(base, h, folder, "granite:q4_k_m")
     assert it["status"] == "ready" and it["pct"] == 100 and it["error"] is None
     blob, = (store / "blobs").iterdir()
@@ -115,7 +115,7 @@ def test_setup_links_the_users_file(folder_server):
 def test_setup_copies_when_the_store_is_elsewhere(folder_server):
     core, base, h, folder, store, fake = folder_server
     gguf(folder / "granite-Q4_K_M.gguf")
-    it = _pick(base, h, folder, "granite:q4_k_m")  # the fake doesn't look in `store`
+    it = _pick(base, h, folder, "granite:q4_k_m")  # the fake doesn't find the link
     assert it["status"] == "ready"
     assert "POST /api/blobs" in requests.get(fake + "/_requests", timeout=5).json()["requests"]
     assert list((store / "blobs").iterdir()) == []
@@ -124,7 +124,7 @@ def test_setup_copies_when_the_store_is_elsewhere(folder_server):
 def test_refused_model_leaves_nothing_behind(folder_server):
     core, base, h, folder, store, fake = folder_server
     f = gguf(folder / "broken-Q8_0.gguf")
-    requests.post(fake + "/_config", json={"store": str(store)}, timeout=5)
+    requests.post(fake + "/_config", json={"sees_links": True}, timeout=5)
     it = _pick(base, h, folder, "broken:q8_0")
     assert it["status"] == "failed" and "unsupported model" in it["error"]
     assert list((store / "blobs").iterdir()) == [] and f.exists()
